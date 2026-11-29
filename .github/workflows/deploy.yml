@@ -72,6 +72,12 @@ jobs:
   publish-manifests:
     needs: [verify, publish, publish-amd64]
     runs-on: ubuntu-latest
+    # Serialized so the current-main check below can't race a newer run and
+    # move main/latest back to older images.
+    concurrency:
+      group: publish-manifests-${{ github.ref }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
