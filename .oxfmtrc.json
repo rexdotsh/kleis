@@ -17,7 +17,6 @@
   "embeddedLanguageFormatting": "off",
   "ignorePatterns": [
     "bun.lock",
-    "vercel.json",
     "**/*.md",
     "**/*.mdx",
     "**/_generated/",

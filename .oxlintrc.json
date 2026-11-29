@@ -13,7 +13,6 @@
   "globals": { "Bun": "readonly" },
   "ignorePatterns": [
     "bun.lock",
-    "vercel.json",
     "**/_generated/",
     "**/*.gen.*",
     "**/.next/",
