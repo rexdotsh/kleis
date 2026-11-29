@@ -2,6 +2,8 @@
 
 FROM oven/bun:1.4.4 AS base
 WORKDIR /usr/src/app
+# Mount point for a local SQLite database; a fresh volume inherits this owner.
+RUN install -d -o bun -g bun data
 
 FROM base AS prod-deps
 COPY package.json bun.lock ./

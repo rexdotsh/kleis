@@ -75,7 +75,7 @@ Usage, rate limits, and token health for every account and key.
 
 ## Setup
 
-Needs [Bun](https://bun.sh) (version pinned in `package.json`) and a [Turso](https://turso.tech) database.
+Needs [Bun](https://bun.sh) (version pinned in `package.json`) and a database. [Turso](https://turso.tech) is recommended: it's free and hosted, so the data outlives the server.
 
 ```sh
 bun install
@@ -89,12 +89,14 @@ The admin panel is at `http://localhost:3003/admin/`.
 | Variable | Required | What it does |
 |---|---|---|
 | `ADMIN_TOKEN` | yes | Bearer token for the admin panel and API. |
-| `TURSO_CONNECTION_URL` | yes | `libsql://<db>.<region>.turso.io` |
-| `TURSO_AUTH_TOKEN` | yes | Turso auth token. |
+| `TURSO_CONNECTION_URL` | yes | `libsql://<db>.<region>.turso.io`, or `file:./data/kleis.db` for local SQLite. |
+| `TURSO_AUTH_TOKEN` | Turso only | Turso auth token. |
 | `PORT` | no | Listen port. Default `3003`. |
 | `CODEX_WEBSOCKET_ENABLED` | no | `true` turns on the experimental Codex WebSocket transport. |
 | `PROVIDER_REFRESH_INTERVAL_HOURS` | no | Hours before an idle Codex account is refreshed. Default `24`; `0` turns it off. |
 | `DRAIN_GRACE_MS`, `DRAIN_TIMEOUT_MS` | no | Shutdown drain timing on `SIGTERM`. Defaults 6 s and 14 min. |
+
+**Local SQLite.** Set `TURSO_CONNECTION_URL=file:./data/kleis.db` and leave `TURSO_AUTH_TOKEN` unset. With Docker, `docker-compose.yml` keeps `./data` in the `data` volume. Backups are on you, and only one Kleis process can use the file at a time, so it doesn't work with the blue/green deploy below.
 
 ---
 
