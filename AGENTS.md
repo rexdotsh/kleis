@@ -85,3 +85,5 @@ A test exists to catch a bug that would hurt: lost or leaked credentials, a requ
 ## Pull Requests
 
 **UI changes**: always attach screenshots of every changed screen, desktop and phone, to the PR description. Use `gh pr create --attach` or `gh pr edit --attach`, and reference each file in the body as `![alt](./file.png)` so it is placed inline. The repo is public, so screenshots must use fake data: never real account emails, IDs, keys or labels.
+
+**README changes**: need the owner's explicit approval before they're included.

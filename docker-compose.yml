@@ -6,6 +6,8 @@ services:
     env_file:
       - path: .env
         required: false
+    volumes:
+      - data:/usr/src/app/data
     restart: "no"
 
   app:
@@ -18,6 +20,8 @@ services:
     env_file:
       - path: .env
         required: false
+    volumes:
+      - data:/usr/src/app/data
     init: true
     ports:
       - "127.0.0.1:3003:3003"
@@ -34,3 +38,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+volumes:
+  data:
