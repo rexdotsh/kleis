@@ -185,12 +185,21 @@ const claimRefreshLock = async (
   return acquired ? token : null;
 };
 
+// Checked again once the refresh lock is held; an account that fails either
+// is returned as it is.
+type RefreshPrecondition = {
+  // The stored token is still the one upstream rejected.
+  failedAccessToken?: string;
+  // No refresh was recorded, successful or failed, at or after this time.
+  ifRefreshedBefore?: number;
+};
+
 const refreshProviderAccountWithLock = async (
   database: Database,
   accountId: string,
   lockToken: string,
   forceRefresh: boolean,
-  failedAccessToken?: string
+  only: RefreshPrecondition = {}
 ): Promise<ProviderAccountRecord | null> => {
   try {
     const account = await findProviderAccountById(database, accountId);
@@ -201,8 +210,17 @@ const refreshProviderAccountWithLock = async (
     assertProviderRefreshAllowed(account);
 
     if (
-      failedAccessToken !== undefined &&
-      account.accessToken !== failedAccessToken
+      only.failedAccessToken !== undefined &&
+      account.accessToken !== only.failedAccessToken
+    ) {
+      return account;
+    }
+
+    // Another process may have refreshed the account, or failed to, since
+    // the caller found it due.
+    if (
+      only.ifRefreshedBefore !== undefined &&
+      (account.lastRefreshAt ?? account.createdAt) >= only.ifRefreshedBefore
     ) {
       return account;
     }
@@ -396,7 +414,7 @@ const refreshRejectedProviderAccount = async (
       account.id,
       lockToken,
       true,
-      failedAccessToken
+      { failedAccessToken }
     );
   }
 
@@ -670,17 +688,32 @@ export const refreshProviderAccount = (
   now: number,
   input?: {
     force?: boolean;
+    ifRefreshedBefore?: number;
   }
-): Promise<ProviderAccountRecord | null> =>
-  shareInFlightRefresh(accountId, () =>
-    refreshProviderAccountOnce(database, accountId, now, input?.force ?? false)
+): Promise<ProviderAccountRecord | null> => {
+  const force = input?.force ?? false;
+  const ifRefreshedBefore = input?.ifRefreshedBefore;
+  if (ifRefreshedBefore === undefined) {
+    return shareInFlightRefresh(accountId, () =>
+      refreshProviderAccountOnce(database, accountId, now, force, {})
+    );
+  }
+  // A guarded attempt can return an expired token, so it may join an attempt
+  // in flight but requests never join it.
+  return (
+    inFlightRefreshes.get(accountId) ??
+    refreshProviderAccountOnce(database, accountId, now, force, {
+      ifRefreshedBefore,
+    })
   );
+};
 
 const refreshProviderAccountOnce = async (
   database: Database,
   accountId: string,
   now: number,
-  forceRefresh: boolean
+  forceRefresh: boolean,
+  only: RefreshPrecondition
 ): Promise<ProviderAccountRecord | null> => {
   const account = await findProviderAccountById(database, accountId);
   if (!account) {
@@ -703,7 +736,8 @@ const refreshProviderAccountOnce = async (
       database,
       account.id,
       lockToken,
-      forceRefresh
+      forceRefresh,
+      only
     );
   }
 
@@ -736,7 +770,8 @@ const refreshProviderAccountOnce = async (
     database,
     account.id,
     retryLockToken,
-    forceRefresh
+    forceRefresh,
+    only
   );
 };
 
