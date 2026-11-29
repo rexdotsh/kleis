@@ -190,8 +190,8 @@ const claimRefreshLock = async (
 type RefreshPrecondition = {
   // The stored token is still the one upstream rejected.
   failedAccessToken?: string;
-  // The account was last refreshed before this time, or its token expired.
-  ifRefreshedBefore?: number | undefined;
+  // No refresh was recorded, successful or failed, at or after this time.
+  ifRefreshedBefore?: number;
 };
 
 const refreshProviderAccountWithLock = async (
@@ -216,12 +216,11 @@ const refreshProviderAccountWithLock = async (
       return account;
     }
 
-    // Another process may have refreshed the account since the caller found
-    // it due.
+    // Another process may have refreshed the account, or failed to, since
+    // the caller found it due.
     if (
       only.ifRefreshedBefore !== undefined &&
-      (account.lastRefreshAt ?? account.createdAt) >= only.ifRefreshedBefore &&
-      account.expiresAt > Date.now()
+      (account.lastRefreshAt ?? account.createdAt) >= only.ifRefreshedBefore
     ) {
       return account;
     }
@@ -691,18 +690,23 @@ export const refreshProviderAccount = (
     force?: boolean;
     ifRefreshedBefore?: number;
   }
-): Promise<ProviderAccountRecord | null> =>
-  shareInFlightRefresh(accountId, () =>
-    refreshProviderAccountOnce(
-      database,
-      accountId,
-      now,
-      input?.force ?? false,
-      {
-        ifRefreshedBefore: input?.ifRefreshedBefore,
-      }
-    )
+): Promise<ProviderAccountRecord | null> => {
+  const force = input?.force ?? false;
+  const ifRefreshedBefore = input?.ifRefreshedBefore;
+  if (ifRefreshedBefore === undefined) {
+    return shareInFlightRefresh(accountId, () =>
+      refreshProviderAccountOnce(database, accountId, now, force, {})
+    );
+  }
+  // A guarded attempt can return an expired token, so it may join an attempt
+  // in flight but requests never join it.
+  return (
+    inFlightRefreshes.get(accountId) ??
+    refreshProviderAccountOnce(database, accountId, now, force, {
+      ifRefreshedBefore,
+    })
   );
+};
 
 const refreshProviderAccountOnce = async (
   database: Database,

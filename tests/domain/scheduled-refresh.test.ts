@@ -1,5 +1,5 @@
 import { createClient } from "@libsql/client";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
@@ -25,6 +25,7 @@ describe("scheduled provider account refresh", () => {
     lastRefreshAt: number | null;
     lastRefreshStatus?: string;
     createdAt?: number;
+    expiresAt?: number;
   }) => {
     const now = Date.now();
     return database.insert(providerAccounts).values({
@@ -34,7 +35,7 @@ describe("scheduled provider account refresh", () => {
       label: input.id,
       accessToken: `${input.id}-access`,
       refreshToken: `${input.id}-refresh`,
-      expiresAt: now + 3 * DAY_MS,
+      expiresAt: input.expiresAt ?? now + 3 * DAY_MS,
       lastRefreshAt: input.lastRefreshAt,
       lastRefreshStatus: input.lastRefreshStatus ?? null,
       createdAt: input.createdAt ?? now - 30 * DAY_MS,
@@ -113,19 +114,46 @@ describe("scheduled provider account refresh", () => {
     });
   });
 
-  test("does not refresh again an account another process refreshed after it was found due", async () => {
-    const now = Date.now();
-    await insertAccount({
-      id: "raced",
-      lastRefreshAt: now - HOUR_MS,
-      lastRefreshStatus: "success",
-    });
+  test.each([
+    ["refreshed it", 200, 3 * DAY_MS],
+    ["failed to refresh its expired token", 503, -HOUR_MS],
+  ] as const)(
+    "a second scheduler that found an account due after another %s makes no token request",
+    async (_name, status, expiresIn) => {
+      const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+      const now = Date.now();
+      await insertAccount({
+        id: "raced",
+        lastRefreshAt: now - 2 * DAY_MS,
+        lastRefreshStatus: "success",
+        expiresAt: now + expiresIn,
+      });
+      const refreshAttempts: string[] = [];
+      globalThis.fetch = (() => {
+        refreshAttempts.push("raced");
+        return Promise.resolve(
+          status === 200
+            ? Response.json({
+                access_token: "raced-new-access",
+                refresh_token: "raced-rotated",
+                expires_in: 864_000,
+              })
+            : new Response("unavailable", { status })
+        );
+      }) as unknown as typeof fetch;
 
-    await refreshProviderAccount(database, "raced", now, {
-      force: true,
-      ifRefreshedBefore: now - DAY_MS,
-    });
+      try {
+        // Both schedulers listed the account as due; the first one runs first.
+        await refreshDueProviderAccounts(database, { now, intervalMs: DAY_MS });
+        await refreshProviderAccount(database, "raced", Date.now(), {
+          force: true,
+          ifRefreshedBefore: now - DAY_MS,
+        });
+      } finally {
+        warn.mockRestore();
+      }
 
-    expect(refreshedTokens).toEqual([]);
-  });
+      expect(refreshAttempts).toEqual(["raced"]);
+    }
+  );
 });
