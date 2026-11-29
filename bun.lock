@@ -7,6 +7,7 @@
       "dependencies": {
         "@hono/zod-validator": "^0.7.6",
         "@libsql/client": "^0.15.15",
+        "@libsql/core": "^0.15.15",
         "drizzle-orm": "^0.45.1",
         "hono": "^4.12.2",
         "ws": "8.21.0",
