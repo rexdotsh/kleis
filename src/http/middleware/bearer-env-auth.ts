@@ -32,4 +32,3 @@ const requireBearerEnvAuth = (envVar: string, label: string) =>
   });
 
 export const requireAdminAuth = requireBearerEnvAuth("ADMIN_TOKEN", "admin");
-export const requireCronAuth = requireBearerEnvAuth("CRON_SECRET", "cron");

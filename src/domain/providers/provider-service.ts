@@ -185,12 +185,21 @@ const claimRefreshLock = async (
   return acquired ? token : null;
 };
 
+// Checked again once the refresh lock is held; an account that fails either
+// is returned as it is.
+type RefreshPrecondition = {
+  // The stored token is still the one upstream rejected.
+  failedAccessToken?: string;
+  // The account was last refreshed before this time, or its token expired.
+  ifRefreshedBefore?: number | undefined;
+};
+
 const refreshProviderAccountWithLock = async (
   database: Database,
   accountId: string,
   lockToken: string,
   forceRefresh: boolean,
-  failedAccessToken?: string
+  only: RefreshPrecondition = {}
 ): Promise<ProviderAccountRecord | null> => {
   try {
     const account = await findProviderAccountById(database, accountId);
@@ -201,8 +210,18 @@ const refreshProviderAccountWithLock = async (
     assertProviderRefreshAllowed(account);
 
     if (
-      failedAccessToken !== undefined &&
-      account.accessToken !== failedAccessToken
+      only.failedAccessToken !== undefined &&
+      account.accessToken !== only.failedAccessToken
+    ) {
+      return account;
+    }
+
+    // Another process may have refreshed the account since the caller found
+    // it due.
+    if (
+      only.ifRefreshedBefore !== undefined &&
+      (account.lastRefreshAt ?? account.createdAt) >= only.ifRefreshedBefore &&
+      account.expiresAt > Date.now()
     ) {
       return account;
     }
@@ -396,7 +415,7 @@ const refreshRejectedProviderAccount = async (
       account.id,
       lockToken,
       true,
-      failedAccessToken
+      { failedAccessToken }
     );
   }
 
@@ -670,17 +689,27 @@ export const refreshProviderAccount = (
   now: number,
   input?: {
     force?: boolean;
+    ifRefreshedBefore?: number;
   }
 ): Promise<ProviderAccountRecord | null> =>
   shareInFlightRefresh(accountId, () =>
-    refreshProviderAccountOnce(database, accountId, now, input?.force ?? false)
+    refreshProviderAccountOnce(
+      database,
+      accountId,
+      now,
+      input?.force ?? false,
+      {
+        ifRefreshedBefore: input?.ifRefreshedBefore,
+      }
+    )
   );
 
 const refreshProviderAccountOnce = async (
   database: Database,
   accountId: string,
   now: number,
-  forceRefresh: boolean
+  forceRefresh: boolean,
+  only: RefreshPrecondition
 ): Promise<ProviderAccountRecord | null> => {
   const account = await findProviderAccountById(database, accountId);
   if (!account) {
@@ -703,7 +732,8 @@ const refreshProviderAccountOnce = async (
       database,
       account.id,
       lockToken,
-      forceRefresh
+      forceRefresh,
+      only
     );
   }
 
@@ -736,7 +766,8 @@ const refreshProviderAccountOnce = async (
     database,
     account.id,
     retryLockToken,
-    forceRefresh
+    forceRefresh,
+    only
   );
 };
 

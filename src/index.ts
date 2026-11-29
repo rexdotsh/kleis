@@ -10,7 +10,6 @@ import { adminAccountsRoutes } from "./http/routes/admin-accounts";
 import { adminKeysRoutes } from "./http/routes/admin-keys";
 import { adminUiRoutes } from "./http/routes/admin-ui";
 import { adminUsageRoutes } from "./http/routes/admin-usage";
-import { cronRoutes } from "./http/routes/cron";
 import { healthRoutes } from "./http/routes/health";
 import { createLimitsRoutes } from "./http/routes/limits";
 import { modelsRoutes } from "./http/routes/models";
@@ -26,6 +25,7 @@ import {
   restoreProviderAccountSnapshots,
   warmProviderAccountQuotas,
 } from "./domain/providers/provider-account-tracking";
+import { scheduleProviderAccountRefresh } from "./domain/providers/scheduled-refresh";
 import { gracefulShutdown } from "./http/graceful-shutdown";
 import { resolveRequestIdleTimeout } from "./http/utils/request-timeout";
 import { errorLogFields, logWarn } from "./utils/log";
@@ -40,7 +40,6 @@ app.get("/", (context) => context.redirect("/admin"));
 
 app.route("/", healthRoutes);
 app.route("/", modelsRoutes);
-app.route("/", cronRoutes);
 app.route("/", adminUiRoutes);
 app.route("/", reauthRoutes);
 
@@ -61,10 +60,12 @@ app.route("/", proxyRoutes);
 
 const accountSnapshots = createAccountSnapshotStore(db);
 const restoredAccounts = restoreProviderAccountSnapshots(db, accountSnapshots);
+const stopProviderAccountRefresh = scheduleProviderAccountRefresh(db);
 
 gracefulShutdown.beforeExit(flushProxyUsage);
 gracefulShutdown.beforeExit(accountSnapshots.flush);
 gracefulShutdown.beforeExit(flushProxyFailureLogs);
+gracefulShutdown.beforeExit(stopProviderAccountRefresh);
 gracefulShutdown.install();
 
 setTimeout(() => {
