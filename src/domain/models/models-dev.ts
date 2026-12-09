@@ -72,89 +72,129 @@ const fetchModelsDevJson = async (url: string): Promise<JsonObject> => {
   return value;
 };
 
-// Kleis proxies only chat models. OpenCode treats an empty list as missing.
-// https://github.com/anomalyco/opencode/blob/v2.5.0/packages/core/src/models-dev.ts#L223-L232
+// Like OpenCode, rejects the whole list when an entry is malformed and treats
+// an empty list as missing. Kleis proxies only chat models.
+// https://github.com/anomalyco/opencode/blob/v2.5.0/packages/core/src/models-dev.ts#L177-L188
 const parseCodexModelIds = (
   provider: JsonObject
 ): ReadonlySet<string> | null => {
+  const models = getObjectProperty(provider, "models");
+  if (!models) {
+    return null;
+  }
+
   const ids = new Set<string>();
-  for (const [id, model] of Object.entries(
-    getObjectProperty(provider, "models") ?? {}
-  )) {
-    if (!isObjectRecord(model) || model.type !== "chat") {
+  for (const model of Object.values(models)) {
+    if (!isObjectRecord(model) || typeof model.id !== "string" || !model.id) {
+      return null;
+    }
+    const { experimental } = model;
+    if (experimental !== undefined && !isObjectRecord(experimental)) {
+      return null;
+    }
+    const modes = experimental?.modes;
+    if (modes !== undefined && !isObjectRecord(modes)) {
+      return null;
+    }
+    if (model.type !== "chat") {
       continue;
     }
 
-    ids.add(id);
-    for (const mode of Object.keys(
-      getObjectProperty(getObjectProperty(model, "experimental"), "modes") ?? {}
-    )) {
-      ids.add(`${id}-${mode}`);
+    ids.add(model.id);
+    for (const mode of Object.keys(modes ?? {})) {
+      ids.add(`${model.id}-${mode}`);
     }
   }
 
   return ids.size > 0 ? ids : null;
 };
 
-let cachedModelsDevCatalog: ModelsDevCatalog | null = null;
-let cachedModelsDevCatalogExpiresAt = 0;
-let inFlightModelsDevCatalogRequest: Promise<ModelsDevCatalog> | null = null;
+let cachedModelsDevRegistry: ModelsDevRegistry | null = null;
+let cachedModelsDevRegistryExpiresAt = 0;
+let inFlightModelsDevRegistryRequest: Promise<ModelsDevRegistry> | null = null;
 
-const fetchCodexModelIds = async (): Promise<ReadonlySet<string> | null> => {
-  try {
-    return parseCodexModelIds(await fetchModelsDevJson(MODELS_DEV_CODEX_URL));
-  } catch (error) {
-    logWarn("models_dev_codex_list_fetch_failed", errorLogFields(error));
-    return null;
-  }
-};
-
-const fetchModelsDevCatalogFromUpstream =
-  async (): Promise<ModelsDevCatalog> => {
-    const [registry, codexModelIds] = await Promise.all([
-      fetchModelsDevJson(MODELS_DEV_URL),
-      fetchCodexModelIds(),
-    ]);
-    return {
-      registry,
-      codexModelIds:
-        codexModelIds ?? cachedModelsDevCatalog?.codexModelIds ?? null,
-    };
-  };
-
-export const fetchModelsDevCatalog = async (options?: {
+const fetchModelsDevRegistry = async (options?: {
   forceRefresh?: boolean;
-}): Promise<ModelsDevCatalog> => {
+}): Promise<ModelsDevRegistry> => {
   if (options?.forceRefresh) {
-    cachedModelsDevCatalogExpiresAt = 0;
+    cachedModelsDevRegistryExpiresAt = 0;
   }
 
   const now = Date.now();
-  if (cachedModelsDevCatalog && now < cachedModelsDevCatalogExpiresAt) {
-    return cachedModelsDevCatalog;
+  if (cachedModelsDevRegistry && now < cachedModelsDevRegistryExpiresAt) {
+    return cachedModelsDevRegistry;
   }
 
-  if (!inFlightModelsDevCatalogRequest) {
-    inFlightModelsDevCatalogRequest = fetchModelsDevCatalogFromUpstream()
-      .then((catalog) => {
-        cachedModelsDevCatalog = catalog;
-        cachedModelsDevCatalogExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
-        return catalog;
+  if (!inFlightModelsDevRegistryRequest) {
+    inFlightModelsDevRegistryRequest = fetchModelsDevJson(MODELS_DEV_URL)
+      .then((registry) => {
+        cachedModelsDevRegistry = registry;
+        cachedModelsDevRegistryExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
+        return registry;
       })
       .finally(() => {
-        inFlightModelsDevCatalogRequest = null;
+        inFlightModelsDevRegistryRequest = null;
       });
   }
 
   try {
-    return await inFlightModelsDevCatalogRequest;
+    return await inFlightModelsDevRegistryRequest;
   } catch (error) {
-    if (cachedModelsDevCatalog) {
-      return cachedModelsDevCatalog;
+    if (cachedModelsDevRegistry) {
+      return cachedModelsDevRegistry;
     }
 
     throw error;
   }
+};
+
+let codexModelIds: ReadonlySet<string> | null = null;
+let codexModelIdsExpiresAt = 0;
+let inFlightCodexModelIdsRefresh: Promise<void> | null = null;
+
+// Catalog requests never wait for this: they use the last good list, or the
+// fallback rule until one arrives. Resolves when the refresh in flight ends.
+export const refreshCodexModelIds = (force = false): Promise<void> => {
+  if (force) {
+    codexModelIdsExpiresAt = 0;
+  }
+  if (!inFlightCodexModelIdsRefresh && Date.now() >= codexModelIdsExpiresAt) {
+    inFlightCodexModelIdsRefresh = fetchModelsDevJson(MODELS_DEV_CODEX_URL)
+      .then((provider) => {
+        const ids = parseCodexModelIds(provider);
+        if (!ids) {
+          throw new Error("models.dev openai-codex list is malformed or empty");
+        }
+        codexModelIds = ids;
+      })
+      .catch((error: unknown) => {
+        logWarn("models_dev_codex_list_refresh_failed", errorLogFields(error));
+      })
+      .finally(() => {
+        codexModelIdsExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
+        inFlightCodexModelIdsRefresh = null;
+      });
+  }
+
+  return inFlightCodexModelIdsRefresh ?? Promise.resolve();
+};
+
+let cachedModelsDevCatalog: ModelsDevCatalog | null = null;
+
+export const fetchModelsDevCatalog = async (options?: {
+  forceRefresh?: boolean;
+}): Promise<ModelsDevCatalog> => {
+  refreshCodexModelIds(options?.forceRefresh).catch(() => undefined);
+  const registry = await fetchModelsDevRegistry(options);
+  // A new object whenever either part changes, so callers can cache by it.
+  if (
+    cachedModelsDevCatalog?.registry !== registry ||
+    cachedModelsDevCatalog.codexModelIds !== codexModelIds
+  ) {
+    cachedModelsDevCatalog = { registry, codexModelIds };
+  }
+
+  return cachedModelsDevCatalog;
 };
 
 const normalizeOrigin = (value: string): string => value.replace(/\/+$/u, "");
