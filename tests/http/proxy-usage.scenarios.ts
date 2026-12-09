@@ -787,6 +787,15 @@ test("Codex instructions lead the input as a developer message", async () => {
         { input: [{ role: "system", content: "sys" }, user] },
         [{ role: "system", content: "sys" }, user],
       ],
+      [
+        {
+          previous_response_id: "resp_fake",
+          instructions: "New",
+          input: [user],
+        },
+        [developer("New"), user],
+      ],
+      [{ previous_response_id: "resp_fake", input: [user] }, [user]],
     ] as const) {
       const response = await app.request("/openai/v1/responses", {
         method: "POST",
@@ -794,7 +803,16 @@ test("Codex instructions lead the input as a developer message", async () => {
       });
       expect(response.status).toBe(200);
       await response.text();
-      expect(forwarded).toEqual({ model: "gpt-fake", input, store: false });
+      const { instructions: _instructions, ...sent } = {
+        instructions: undefined,
+        ...body,
+      };
+      expect(forwarded).toEqual({
+        model: "gpt-fake",
+        ...sent,
+        input,
+        store: false,
+      });
     }
     await flushProxyUsage();
   } finally {

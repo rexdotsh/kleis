@@ -105,20 +105,20 @@ export const mergeHeaderValue = (
   headers.set(name, values.join(","));
 };
 
-const isInstructionItem = (item: unknown): boolean =>
+export const isCodexInstructionItem = (item: unknown): boolean =>
   isObjectRecord(item) && (item.role === "system" || item.role === "developer");
+
+export const isCodexContinuation = (body: JsonObject): boolean =>
+  Boolean(trimString(body.previous_response_id));
 
 // GPT-6.2 models never cache top-level `instructions`, so they lead `input` as
 // a developer message, as Codex and OpenCode send them. Requests without any
-// instruction context get the bundled defaults. A continuation already holds
-// the previous request's instructions.
+// instruction context get the bundled defaults; a continuation inherits the
+// previous request's instead.
 // https://github.com/openai/codex/issues/62312
 // https://github.com/anomalyco/opencode/blob/7d1900c27b1e838970d1c8360990ef7bde981236/packages/ai/src/protocols/open-responses.ts#L776-L786
 const withInstructionMessage = (bodyJson: JsonObject): JsonObject => {
   const { instructions, ...body } = bodyJson;
-  if (trimString(body.previous_response_id)) {
-    return body;
-  }
   const input =
     typeof body.input === "string"
       ? [{ type: "message", role: "user", content: body.input }]
@@ -128,7 +128,7 @@ const withInstructionMessage = (bodyJson: JsonObject): JsonObject => {
   const content =
     typeof instructions === "string" && instructions.trim()
       ? instructions
-      : input.some(isInstructionItem)
+      : isCodexContinuation(body) || input.some(isCodexInstructionItem)
         ? null
         : CODEX_DEFAULT_INSTRUCTIONS;
   if (content === null) {
