@@ -138,3 +138,34 @@ test("removes unsupported reasoning modes by their request body, only in the pro
     models: { "gpt-99-test": { experimental: { modes } } },
   });
 });
+
+test("caps Codex windows at ChatGPT plan limits without raising them", () => {
+  const apiLimit = { context: 1_050_000, input: 922_000, output: 128_000 };
+  const smallLimit = { context: 300_000, input: 200_000, output: 100_000 };
+  const upstream = {
+    "gpt-6.2-sol": apiLimit,
+    "gpt-6.2-astra": apiLimit,
+    "gpt-6.3-sol": smallLimit,
+  };
+  const registry = build({
+    upstreamRegistry: {
+      openai: {
+        models: Object.fromEntries(
+          Object.entries(upstream).map(([id, limit]) => [id, { id, limit }])
+        ),
+      },
+    },
+    configuredProviders: ["codex"],
+  });
+  const limits = Object.fromEntries(
+    Object.keys(upstream).map((id) => [
+      id,
+      (models(registry)[id] as unknown as { limit: unknown }).limit,
+    ])
+  );
+  expect(limits).toEqual({
+    "gpt-6.2-sol": { context: 628_000, input: 500_000, output: 128_000 },
+    "gpt-6.2-astra": { context: 400_000, input: 272_000, output: 128_000 },
+    "gpt-6.3-sol": smallLimit,
+  });
+});

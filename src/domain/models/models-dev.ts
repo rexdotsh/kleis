@@ -164,11 +164,47 @@ const removeProReasoningModes = (model: JsonObject): void => {
   }
 };
 
-// ChatGPT's Codex models endpoint (context_window) and OpenCode's ChatGPT
-// OAuth transform: GPT-6.1 Sol has a 500k input window, every other model 272k.
-const DEFAULT_CODEX_LIMITS = { context: 400_000, input: 272_000 };
-const CODEX_SUBSCRIPTION_LIMITS: Record<string, typeof DEFAULT_CODEX_LIMITS> = {
-  "gpt-6.1-sol": { context: 628_000, input: 500_000 },
+type GptVersion = { major: number; minor: number };
+
+const parseGptVersion = (modelId: string): GptVersion | null => {
+  const match = /^gpt-(\d+)(?:\.(\d+))?/u.exec(modelId);
+  return match
+    ? { major: Number(match[1]), minor: Number(match[2] ?? 0) }
+    : null;
+};
+
+const isVersionAtLeast = (version: GptVersion, major: number, minor: number) =>
+  version.major > major || (version.major === major && version.minor >= minor);
+
+// ChatGPT plans cap the input window at 500k from gpt-6.1 on and 272k before
+// it, and at 272k for astra models in every version. OpenCode only ever lowers
+// models.dev's window and adds the output limit to get the context window.
+// Matches Codex's models.json context_window.
+// https://github.com/anomalyco/opencode/blob/v2.5.0/packages/core/src/plugin/provider/openai-context-caps.ts
+const CODEX_LEGACY_INPUT_LIMIT = 272_000;
+const CODEX_INPUT_LIMIT = 500_000;
+
+const getCodexInputLimit = (modelId: string): number => {
+  const version = parseGptVersion(modelId);
+  if (!version) {
+    return CODEX_INPUT_LIMIT;
+  }
+
+  return !modelId.includes("-astra") && isVersionAtLeast(version, 6, 1)
+    ? CODEX_INPUT_LIMIT
+    : CODEX_LEGACY_INPUT_LIMIT;
+};
+
+const applyCodexLimits = (model: JsonObject, modelId: string): void => {
+  const limit = getObjectProperty(model, "limit") ?? {};
+  const input = getCodexInputLimit(modelId);
+  const upstreamInput = limit.input || limit.context;
+  if (typeof upstreamInput === "number" && upstreamInput <= input) {
+    return;
+  }
+
+  const output = typeof limit.output === "number" ? limit.output : 0;
+  model.limit = { ...limit, input, context: input + output };
 };
 
 const mergeKleisProviderModels = (input: {
@@ -219,11 +255,7 @@ const mergeKleisProviderModels = (input: {
 
       const model = cloneJsonValue(modelValue);
       if (mapping.internalProvider === "codex") {
-        // Preserve models.dev's output limit while applying subscription limits.
-        model.limit = {
-          ...getObjectProperty(model, "limit"),
-          ...(CODEX_SUBSCRIPTION_LIMITS[modelId] ?? DEFAULT_CODEX_LIMITS),
-        };
+        applyCodexLimits(model, modelId);
         removeProReasoningModes(model);
       }
       model.id = proxyModelId;
