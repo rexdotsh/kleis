@@ -114,29 +114,24 @@ test("preserves existing aggregate models when appending proxy models", () => {
   expect(Object.keys(models(registry))).toHaveLength(2);
 });
 
-test("removes unsupported reasoning modes by their request body, only in the proxy copy", () => {
+test("without models.dev's ChatGPT plan list, keeps only Codex speed modes, only in the proxy copy", () => {
   const modes = {
-    speedy: { provider: { body: { service_tier: "priority" } } },
-    unsupported: { provider: { body: { reasoning: { mode: "pro" } } } },
+    fast: { provider: { body: { service_tier: "priority" } } },
+    flex: { provider: { body: { service_tier: "flex" } } },
+    pro: { provider: { body: { reasoning: { mode: "pro" } } } },
   };
-  const registry = build({
-    upstreamRegistry: {
-      openai: { models: { "gpt-99-test": { experimental: { modes } } } },
-    },
-  });
-  expect(models(registry)["gpt-99-test"]).toMatchObject({
-    experimental: { modes: { speedy: modes.speedy } },
-  });
+  const upstream = {
+    openai: { models: { "gpt-99-test": { experimental: { modes } } } },
+  };
+  const registry = build({ upstreamRegistry: upstream });
   expect(
     (
       models(registry)["gpt-99-test"] as unknown as {
         experimental: { modes: unknown };
       }
     ).experimental.modes
-  ).not.toHaveProperty("unsupported");
-  expect(registry.openai).toEqual({
-    models: { "gpt-99-test": { experimental: { modes } } },
-  });
+  ).toEqual({ fast: modes.fast });
+  expect(registry.openai).toEqual(upstream.openai);
 });
 
 test("caps Codex windows at ChatGPT plan limits without raising them", () => {

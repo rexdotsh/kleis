@@ -39,8 +39,10 @@ afterAll(() => {
 
 test("public models discovery cannot force a new upstream fetch", async () => {
   let fetchCount = 0;
-  globalThis.fetch = ((_url, init) => {
-    fetchCount++;
+  globalThis.fetch = ((url, init) => {
+    if (String(url) === "https://models.dev/api.json") {
+      fetchCount++;
+    }
     expect(init?.signal).toBeInstanceOf(AbortSignal);
     return Promise.resolve(
       Response.json({ anthropic: { id: "anthropic", models: {} } })
@@ -88,7 +90,7 @@ const serveUpstream = (claudeName: string) => {
         },
         openai: {
           id: "openai",
-          models: { "gpt-6": { id: "gpt-6", name: "GPT Fake" } },
+          models: { "gpt-6-fake": { id: "gpt-6-fake", name: "GPT Fake" } },
         },
       })
     )) as typeof fetch;
@@ -188,7 +190,7 @@ test("one key's ETag never revalidates another key's catalog", async () => {
     claudeEtag
   );
   expect(codexWithClaudeEtag.status).toBe(200);
-  expect(await kleisModelIds(codexWithClaudeEtag)).toEqual(["gpt-6"]);
+  expect(await kleisModelIds(codexWithClaudeEtag)).toEqual(["gpt-6-fake"]);
 
   const claudeWithCodexEtag = await requestScoped(
     claudeKey.modelsDiscoveryToken,
@@ -198,4 +200,65 @@ test("one key's ETag never revalidates another key's catalog", async () => {
   expect(await kleisModelIds(claudeWithCodexEtag)).toEqual([
     "anthropic/claude-fake",
   ]);
+});
+
+test("the Codex catalog offers the models and modes of models.dev's ChatGPT plan list", async () => {
+  const modes = (...names: string[]) => ({
+    experimental: {
+      modes: Object.fromEntries(names.map((name) => [name, {}])),
+    },
+  });
+  const openai = {
+    id: "openai",
+    models: {
+      "gpt-6.2-sol": modes("fast", "flex", "ultrafast"),
+      "gpt-6.1-terra": modes("fast", "flex", "ultrafast"),
+      "gpt-6.2-sol-healthcare": modes("fast"),
+    },
+  };
+  const codexList = {
+    id: "openai-codex",
+    models: {
+      "gpt-6.2-sol": { type: "chat", ...modes("fast", "ultrafast") },
+      "gpt-6.1-terra": { type: "chat", ...modes("fast") },
+      "gpt-image-2": { type: "image" },
+    },
+  };
+  const serve = (listResponse: () => Response) => {
+    globalThis.fetch = ((url) =>
+      Promise.resolve(
+        String(url).endsWith("/openai-codex.json")
+          ? listResponse()
+          : Response.json({ openai })
+      )) as typeof fetch;
+    return app.request(
+      `http://localhost/api/${codexKey.modelsDiscoveryToken}/api.json?refresh=1`,
+      {
+        headers: { Authorization: "Bearer test-admin-token" },
+      }
+    );
+  };
+  const offered = async (response: Response) => {
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      kleis: { models: Record<string, ReturnType<typeof modes>> };
+    };
+    return Object.fromEntries(
+      Object.entries(body.kleis.models).map(([id, model]) => [
+        id,
+        Object.keys(model.experimental.modes),
+      ])
+    );
+  };
+  const expected = {
+    "gpt-6.2-sol": ["fast", "ultrafast"],
+    "gpt-6.1-terra": ["fast"],
+  };
+
+  expect(await offered(await serve(() => Response.json(codexList)))).toEqual(
+    expected
+  );
+  expect(
+    await offered(await serve(() => new Response("down", { status: 503 })))
+  ).toEqual(expected);
 });

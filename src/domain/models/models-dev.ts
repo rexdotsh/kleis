@@ -1,6 +1,7 @@
 import type { Provider } from "../../db/schema";
 import { isModelInScope } from "../../http/proxy-routing";
 import { proxyProviderMappings } from "../../providers/proxy-provider";
+import { errorLogFields, logWarn } from "../../utils/log";
 import { readResponseJson } from "../../utils/response-json";
 import { normalizeStringList } from "../../utils/string-list";
 import {
@@ -11,6 +12,13 @@ import {
 
 type ModelsDevRegistry = JsonObject;
 
+export type ModelsDevCatalog = {
+  registry: ModelsDevRegistry;
+  // `<model>` and `<model>-<mode>` IDs ChatGPT accounts get through Codex, or
+  // null when models.dev's list is unavailable.
+  codexModelIds: ReadonlySet<string> | null;
+};
+
 type ApiKeyScopes = {
   providerScopes: readonly string[] | null;
   modelScopes: readonly string[] | null;
@@ -18,6 +26,7 @@ type ApiKeyScopes = {
 
 type BuildProxyModelsRegistryInput = {
   upstreamRegistry: ModelsDevRegistry;
+  codexModelIds?: ReadonlySet<string> | null;
   baseOrigin: string;
   configuredProviders: readonly Provider[];
   apiKeyScopes?: ApiKeyScopes;
@@ -29,14 +38,33 @@ const KLEIS_PROVIDER_ID = "kleis";
 const KLEIS_PROVIDER_NAME = "Kleis";
 const PROXY_API_KEY_ENV = "KLEIS_API_KEY";
 const MODELS_DEV_URL = "https://models.dev/api.json";
+// The ChatGPT plan model list that OpenCode gates ChatGPT OAuth models with.
+// models.dev serves it only on its v2 API.
+// https://github.com/anomalyco/opencode/blob/v2.5.0/packages/core/src/plugin/provider/openai.ts#L271-L302
+const MODELS_DEV_CODEX_URL =
+  "https://models.dev/experimental/v2.0/providers/openai-codex.json";
 const MODELS_DEV_CACHE_TTL_MS = 5 * 60 * 1000;
-// Match OpenCode's ChatGPT OAuth model gate: Codex rejects gpt-5.5 and older
-// models, including gpt-5.3-codex-spark, for ChatGPT accounts.
-// https://github.com/anomalyco/opencode/blob/8bb7fab26e593d3fdb69226f667221e666c4d006/packages/core/src/plugin/provider/openai.ts#L28-L29
-const CODEX_DISALLOWED_OPENAI_MODEL_IDS = new Set(["gpt-5.6"]);
-const CODEX_DYNAMIC_GPT_VERSION_THRESHOLD = { major: 5, minor: 5 };
+// Without the list, offer the models Codex's models.json lists for ChatGPT
+// accounts, `gpt-<version>-<family>` from GPT-5.6 on, and only the speed modes
+// OpenCode offers them. Bare IDs like gpt-5.6 and -healthcare variants are
+// API-only.
+const CODEX_FALLBACK_MODEL_ID_PATTERN = /^gpt-[\d.]+-[a-z]+$/u;
+const CODEX_FALLBACK_MODES = new Set(["fast", "ultrafast"]);
 
-const parseRegistry = (value: unknown): ModelsDevRegistry => {
+const fetchModelsDevJson = async (url: string): Promise<JsonObject> => {
+  const response = await fetch(url, {
+    method: "GET",
+    signal: AbortSignal.timeout(10_000),
+    headers: {
+      accept: "application/json",
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(`models.dev request failed with status ${response.status}`);
+  }
+
+  const value = await readResponseJson(response, "models.dev response");
   if (!isObjectRecord(value)) {
     throw new Error("models.dev payload is not an object");
   }
@@ -44,60 +72,85 @@ const parseRegistry = (value: unknown): ModelsDevRegistry => {
   return value;
 };
 
-let cachedModelsDevRegistry: ModelsDevRegistry | null = null;
-let cachedModelsDevRegistryExpiresAt = 0;
-let inFlightModelsDevRegistryRequest: Promise<ModelsDevRegistry> | null = null;
-
-const fetchModelsDevRegistryFromUpstream =
-  async (): Promise<ModelsDevRegistry> => {
-    const response = await fetch(MODELS_DEV_URL, {
-      method: "GET",
-      signal: AbortSignal.timeout(10_000),
-      headers: {
-        accept: "application/json",
-      },
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `models.dev request failed with status ${response.status}`
-      );
+// Kleis proxies only chat models. OpenCode treats an empty list as missing.
+// https://github.com/anomalyco/opencode/blob/v2.5.0/packages/core/src/models-dev.ts#L223-L232
+const parseCodexModelIds = (
+  provider: JsonObject
+): ReadonlySet<string> | null => {
+  const ids = new Set<string>();
+  for (const [id, model] of Object.entries(
+    getObjectProperty(provider, "models") ?? {}
+  )) {
+    if (!isObjectRecord(model) || model.type !== "chat") {
+      continue;
     }
 
-    return parseRegistry(
-      await readResponseJson(response, "models.dev response")
-    );
+    ids.add(id);
+    for (const mode of Object.keys(
+      getObjectProperty(getObjectProperty(model, "experimental"), "modes") ?? {}
+    )) {
+      ids.add(`${id}-${mode}`);
+    }
+  }
+
+  return ids.size > 0 ? ids : null;
+};
+
+let cachedModelsDevCatalog: ModelsDevCatalog | null = null;
+let cachedModelsDevCatalogExpiresAt = 0;
+let inFlightModelsDevCatalogRequest: Promise<ModelsDevCatalog> | null = null;
+
+const fetchCodexModelIds = async (): Promise<ReadonlySet<string> | null> => {
+  try {
+    return parseCodexModelIds(await fetchModelsDevJson(MODELS_DEV_CODEX_URL));
+  } catch (error) {
+    logWarn("models_dev_codex_list_fetch_failed", errorLogFields(error));
+    return null;
+  }
+};
+
+const fetchModelsDevCatalogFromUpstream =
+  async (): Promise<ModelsDevCatalog> => {
+    const [registry, codexModelIds] = await Promise.all([
+      fetchModelsDevJson(MODELS_DEV_URL),
+      fetchCodexModelIds(),
+    ]);
+    return {
+      registry,
+      codexModelIds:
+        codexModelIds ?? cachedModelsDevCatalog?.codexModelIds ?? null,
+    };
   };
 
-export const fetchModelsDevRegistry = async (options?: {
+export const fetchModelsDevCatalog = async (options?: {
   forceRefresh?: boolean;
-}): Promise<ModelsDevRegistry> => {
+}): Promise<ModelsDevCatalog> => {
   if (options?.forceRefresh) {
-    cachedModelsDevRegistryExpiresAt = 0;
+    cachedModelsDevCatalogExpiresAt = 0;
   }
 
   const now = Date.now();
-  if (cachedModelsDevRegistry && now < cachedModelsDevRegistryExpiresAt) {
-    return cachedModelsDevRegistry;
+  if (cachedModelsDevCatalog && now < cachedModelsDevCatalogExpiresAt) {
+    return cachedModelsDevCatalog;
   }
 
-  if (!inFlightModelsDevRegistryRequest) {
-    inFlightModelsDevRegistryRequest = fetchModelsDevRegistryFromUpstream()
-      .then((registry) => {
-        cachedModelsDevRegistry = registry;
-        cachedModelsDevRegistryExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
-        return registry;
+  if (!inFlightModelsDevCatalogRequest) {
+    inFlightModelsDevCatalogRequest = fetchModelsDevCatalogFromUpstream()
+      .then((catalog) => {
+        cachedModelsDevCatalog = catalog;
+        cachedModelsDevCatalogExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
+        return catalog;
       })
       .finally(() => {
-        inFlightModelsDevRegistryRequest = null;
+        inFlightModelsDevCatalogRequest = null;
       });
   }
 
   try {
-    return await inFlightModelsDevRegistryRequest;
+    return await inFlightModelsDevCatalogRequest;
   } catch (error) {
-    if (cachedModelsDevRegistry) {
-      return cachedModelsDevRegistry;
+    if (cachedModelsDevCatalog) {
+      return cachedModelsDevCatalog;
     }
 
     throw error;
@@ -116,35 +169,30 @@ const cloneJsonValue = <T>(value: T): T => {
 
 const isModelSupportedByProxyProvider = (
   internalProvider: ProxyMapping["internalProvider"],
-  modelId: string
+  modelId: string,
+  codexModelIds: ReadonlySet<string> | null
 ): boolean => {
   if (internalProvider !== "codex") {
     return true;
   }
-
-  const normalizedModelId = modelId.toLowerCase();
-  if (CODEX_DISALLOWED_OPENAI_MODEL_IDS.has(normalizedModelId)) {
-    return false;
+  if (codexModelIds) {
+    return codexModelIds.has(modelId);
   }
 
-  const gptVersion = normalizedModelId.match(/^gpt-(\d+)(?:\.(\d+))?/u);
-  if (!gptVersion) {
-    return false;
-  }
-
-  const major = Number(gptVersion[1]);
-  const minor = Number(gptVersion[2] ?? 0);
+  const version = parseGptVersion(modelId);
   return (
-    major > CODEX_DYNAMIC_GPT_VERSION_THRESHOLD.major ||
-    (major === CODEX_DYNAMIC_GPT_VERSION_THRESHOLD.major &&
-      minor > CODEX_DYNAMIC_GPT_VERSION_THRESHOLD.minor)
+    version !== null &&
+    CODEX_FALLBACK_MODEL_ID_PATTERN.test(modelId) &&
+    isVersionAtLeast(version, 5, 6)
   );
 };
 
-// OpenCode turns models.dev experimental modes into separate `<model>-<mode>`
-// models and disables pro reasoning mode for ChatGPT OAuth accounts.
-// https://github.com/anomalyco/opencode/blob/4617210822/packages/core/src/plugin/provider/openai.ts#L279-L282
-const removeProReasoningModes = (model: JsonObject): void => {
+// OpenCode offers each models.dev experimental mode as a `<model>-<mode>` model.
+const removeUnsupportedCodexModes = (
+  model: JsonObject,
+  modelId: string,
+  codexModelIds: ReadonlySet<string> | null
+): void => {
   const modes = getObjectProperty(
     getObjectProperty(model, "experimental"),
     "modes"
@@ -153,12 +201,11 @@ const removeProReasoningModes = (model: JsonObject): void => {
     return;
   }
 
-  for (const [mode, options] of Object.entries(modes)) {
-    const body = getObjectProperty(
-      getObjectProperty(options, "provider"),
-      "body"
-    );
-    if (getObjectProperty(body, "reasoning")?.mode === "pro") {
+  for (const mode of Object.keys(modes)) {
+    const supported = codexModelIds
+      ? codexModelIds.has(`${modelId}-${mode}`)
+      : CODEX_FALLBACK_MODES.has(mode);
+    if (!supported) {
       delete modes[mode];
     }
   }
@@ -209,6 +256,7 @@ const applyCodexLimits = (model: JsonObject, modelId: string): void => {
 
 const mergeKleisProviderModels = (input: {
   upstreamRegistry: ModelsDevRegistry;
+  codexModelIds: ReadonlySet<string> | null;
   baseOrigin: string;
   mappings: readonly ProxyMapping[];
   modelScopes: readonly string[] | null;
@@ -232,7 +280,11 @@ const mergeKleisProviderModels = (input: {
       getObjectProperty(sourceProvider, "models") ?? {}
     )) {
       if (
-        !isModelSupportedByProxyProvider(mapping.internalProvider, modelId) ||
+        !isModelSupportedByProxyProvider(
+          mapping.internalProvider,
+          modelId,
+          input.codexModelIds
+        ) ||
         !isModelInScope({
           model: modelId,
           route,
@@ -256,7 +308,7 @@ const mergeKleisProviderModels = (input: {
       const model = cloneJsonValue(modelValue);
       if (mapping.internalProvider === "codex") {
         applyCodexLimits(model, modelId);
-        removeProReasoningModes(model);
+        removeUnsupportedCodexModes(model, modelId, input.codexModelIds);
       }
       model.id = proxyModelId;
       model.name =
@@ -290,6 +342,7 @@ export const buildProxyModelsRegistry = (
   const registry = cloneJsonValue(input.upstreamRegistry);
   const generatedModels = mergeKleisProviderModels({
     upstreamRegistry: input.upstreamRegistry,
+    codexModelIds: input.codexModelIds ?? null,
     baseOrigin: normalizeOrigin(input.baseOrigin),
     mappings,
     modelScopes,
