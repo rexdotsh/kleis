@@ -16,6 +16,10 @@ const JSON_PARSE_ERRORS = [
 // Like Claude Code, one rejection turns gzip off for the rest of the process.
 let gzipRejected = false;
 
+export const resetClaudeGzipForTests = (): void => {
+  gzipRejected = false;
+};
+
 const padGzipBody = (bodyText: string): string =>
   `${bodyText}\n${Array.from({ length: randomInt(257) }, () =>
     Math.random() < 0.5 ? " " : "\t"

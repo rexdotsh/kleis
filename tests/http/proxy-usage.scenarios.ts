@@ -38,6 +38,8 @@ const { proxyRoutes, flushProxyUsage, flushProxyFailureLogs } =
 const { adminUsageRoutes } = await import("../../src/http/routes/admin-usage");
 const { namespaceCodexKey } =
   await import("../../src/providers/proxies/codex-proxy");
+const { resetClaudeGzipForTests } =
+  await import("../../src/providers/proxies/claude-request-gzip");
 
 const app = new Hono();
 installErrorHandler(app);
@@ -2246,6 +2248,7 @@ const withLocalClaudeUpstream = async (
   respond: (request: ClaudeUpstreamRequest) => Response,
   run: (received: ClaudeUpstreamRequest[]) => Promise<void>
 ) => {
+  resetClaudeGzipForTests();
   const received: ClaudeUpstreamRequest[] = [];
   const server = Bun.serve({
     port: 0,
@@ -2313,8 +2316,6 @@ test("large Claude bodies reach Anthropic as gzip that decodes to the same reque
   });
 });
 
-// One rejection turns gzip off for the process, so this stays the last test
-// that sends a large Claude body.
 test("only a rejected gzip body is resent, once and uncompressed, and later bodies stay uncompressed", async () => {
   const anthropicError = (message: string) =>
     Response.json(
