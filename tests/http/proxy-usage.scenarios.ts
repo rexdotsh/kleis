@@ -2277,6 +2277,12 @@ test("Claude session, prompt and tools-used headers follow the conversation like
         { role: "assistant", content: "ok" },
         userTurn("next"),
       ],
+      // Two compactions, each followed by the same prompt.
+      ...["first", "second"].map((summary) => [
+        userTurn(summary),
+        { role: "assistant", content: "ok" },
+        userTurn("continue"),
+      ]),
     ]) {
       sent.push(await sendClaude({ messages }, headers));
     }
@@ -2290,11 +2296,26 @@ test("Claude session, prompt and tools-used headers follow the conversation like
       new Set(ids.flatMap((id) => [id.session, id.userSession])).size
     ).toBe(1);
     expect(ids[1]?.prompt).toBe(ids[0]?.prompt);
-    expect(ids[2]?.prompt).not.toBe(ids[0]?.prompt);
+    expect(new Set(ids.map((id) => id.prompt)).size).toBe(4);
     expect(ids.map((id) => id.toolsUsed)).toEqual([
       "[]",
       '[{"name":"mcp_Read"}]',
       '[{"name":"mcp_Read"}]',
+      "[]",
+      "[]",
     ]);
   }
+});
+
+test("Claude Fable 5.1 gets Claude Code's per-turn and tool-change betas", async () => {
+  const { headers } = await sendClaude({
+    model: "claude-fable-5-1",
+    messages: [userTurn("hi")],
+  });
+  expect(headers["anthropic-beta"]?.split(",")).toEqual(
+    expect.arrayContaining([
+      "per-turn-control-2026-07-01",
+      "mid-conversation-tool-changes-2026-07-01",
+    ])
+  );
 });

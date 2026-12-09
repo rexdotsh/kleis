@@ -390,14 +390,16 @@ const mergeBetaHeaders = (headers: Headers, required: readonly string[]) => {
   return [...new Set([...required, ...incoming])].join(",");
 };
 
-const readClaudeBetas = (model: unknown, cacheFound: boolean): string[] => [
-  ...CLAUDE_BETA_HEADERS.filter(
-    (entry) =>
-      !entry.models || entry.models.test(typeof model === "string" ? model : "")
-  ).map((entry) => entry.beta),
-  ...(cacheFound ? [CLAUDE_EXTENDED_CACHE_TTL_BETA_HEADER] : []),
-  CLAUDE_CACHE_DIAGNOSIS_BETA_HEADER,
-];
+const readClaudeBetas = (model: unknown, cacheFound: boolean): string[] => {
+  const undated = typeof model === "string" ? model.replace(/-\d{8}$/, "") : "";
+  return [
+    ...CLAUDE_BETA_HEADERS.filter((entry) => entry.when?.(undated) ?? true).map(
+      (entry) => entry.beta
+    ),
+    ...(cacheFound ? [CLAUDE_EXTENDED_CACHE_TTL_BETA_HEADER] : []),
+    CLAUDE_CACHE_DIAGNOSIS_BETA_HEADER,
+  ];
+};
 
 const readClaudeSessionHeader = (headers: Headers): string | undefined =>
   CLAUDE_SESSION_HEADERS.map((name) => headers.get(name)?.trim()).find(Boolean);
@@ -405,7 +407,7 @@ const readClaudeSessionHeader = (headers: Headers): string | undefined =>
 const sha256Hex = (value: string): string =>
   new Bun.CryptoHasher("sha256").update(value).digest("hex");
 
-// Shaped like the random v4 UUIDs Claude Code sends as session and prompt IDs.
+// Shaped like the random v4 UUIDs Claude Code sends as session IDs.
 const hashUuid = (value: string): string => {
   const hex = sha256Hex(value);
   const variant = "89ab".charAt(Number.parseInt(hex.charAt(16), 16) % 4);
@@ -435,12 +437,52 @@ const isUserPrompt = (message: unknown): boolean =>
     (block) => !(isObjectRecord(block) && block.type === "tool_result")
   );
 
-// Claude Code keeps one prompt ID for a user prompt and its tool loop. The
-// prompt's text is part of the key so a prompt after compaction, when the
-// count starts over, never reuses an earlier ID.
-const readPromptKey = (messages: unknown[]): string => {
-  const prompts = messages.filter(isUserPrompt);
-  return `${prompts.length}:${readMessageText(prompts.at(-1))}`;
+const HEADERLESS_SESSION_IDLE_MS = 60 * 60_000;
+const MAX_PROMPT_IDS = 5000;
+const headerlessSessions = new Map<string, { id: string; at: number }>();
+const promptIds = new Map<string, string>();
+
+// Claude Code keeps one session ID while it runs. A client that sends no
+// session header gets one per API key and account until it idles for an hour,
+// so compaction keeps it, and concurrent conversations share it.
+const readHeaderlessSessionId = (sessionKey: string): string => {
+  const now = Date.now();
+  const session = headerlessSessions.get(sessionKey);
+  const id =
+    session && now - session.at < HEADERLESS_SESSION_IDLE_MS
+      ? session.id
+      : crypto.randomUUID();
+  headerlessSessions.set(sessionKey, { id, at: now });
+  return id;
+};
+
+// Claude Code draws a random prompt ID for each user prompt and keeps it for
+// the tool calls that answer it. A request ending in a prompt draws a new one;
+// later requests find it by the conversation's text up to that prompt.
+const readPromptId = (sessionId: string, messages: unknown[]): string => {
+  let promptEnd = messages.length;
+  while (promptEnd > 0 && !isUserPrompt(messages[promptEnd - 1])) {
+    promptEnd -= 1;
+  }
+  const key = sha256Hex(
+    JSON.stringify([
+      sessionId,
+      ...messages
+        .slice(0, promptEnd)
+        .map((message) => [
+          isObjectRecord(message) ? message.role : null,
+          readMessageText(message),
+        ]),
+    ])
+  );
+  const known = promptIds.get(key);
+  const id = known && promptEnd < messages.length ? known : crypto.randomUUID();
+  promptIds.delete(key);
+  promptIds.set(key, id);
+  if (promptIds.size > MAX_PROMPT_IDS) {
+    promptIds.delete(promptIds.keys().next().value ?? "");
+  }
+  return id;
 };
 
 // Claude Code lists the tools the session has called, as {name} objects, in
@@ -507,11 +549,9 @@ export const prepareClaudeProxyRequest = (
   // between keys or accounts.
   const sessionKey = `${input.apiKeyId ?? ""}:${input.providerAccountId ?? ""}`;
   const clientSession = readClaudeSessionHeader(incoming);
-  const sessionId = hashUuid(
-    clientSession
-      ? `${sessionKey}:session:${clientSession}`
-      : `${sessionKey}:message:${readMessageText(messages[0])}`
-  );
+  const sessionId = clientSession
+    ? hashUuid(`${sessionKey}:session:${clientSession}`)
+    : readHeaderlessSessionId(sessionKey);
   const { payload, toolNames } = mapClaudeRequestToolNames(input.bodyJson);
   let transformedPayload = isObjectRecord(payload)
     ? {
@@ -570,7 +610,7 @@ export const prepareClaudeProxyRequest = (
   input.headers.set("x-claude-1p-request-class", "main");
   input.headers.set(
     "x-claude-code-prompt-id",
-    hashUuid(`${sessionId}:${readPromptKey(messages)}`)
+    readPromptId(sessionId, messages)
   );
   input.headers.set("x-claude-code-request-class", "main");
   input.headers.set(
