@@ -26,9 +26,7 @@ const ERROR_CODES = new Set([
 const readErrorCode = (value: unknown): string | null =>
   typeof value === "string" && ERROR_CODES.has(value) ? value : null;
 
-export const readUpstreamErrorFields = (
-  payload: unknown
-): { errorType: string | null; errorCode: string | null } => {
+const readErrorObject = (payload: unknown) => {
   const body = isObjectRecord(payload) ? payload : null;
   const response = isObjectRecord(body?.response) ? body.response : null;
   const error = isObjectRecord(body?.error)
@@ -36,6 +34,19 @@ export const readUpstreamErrorFields = (
     : isObjectRecord(response?.error)
       ? response.error
       : null;
+  return { body, error };
+};
+
+// Unfiltered upstream text: redact it before logging.
+export const readUpstreamErrorMessage = (payload: unknown): unknown => {
+  const { body, error } = readErrorObject(payload);
+  return error?.message ?? body?.detail ?? body?.message ?? null;
+};
+
+export const readUpstreamErrorFields = (
+  payload: unknown
+): { errorType: string | null; errorCode: string | null } => {
+  const { body, error } = readErrorObject(payload);
   return {
     errorType: readErrorCode(error?.type),
     errorCode: readErrorCode(error?.code ?? body?.code),

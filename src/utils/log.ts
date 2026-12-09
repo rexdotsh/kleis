@@ -86,3 +86,29 @@ export const errorLogFields = (
     errorMessage: String(error),
   };
 };
+
+const MAX_LOGGED_TEXT_LENGTH = 300;
+const REDACTIONS: readonly [RegExp, string][] = [
+  [/\bBearer\s+\S+/gi, "Bearer [redacted]"],
+  [/\b(?:sk-|sk_|kleis_)[\w-]+/gi, "[redacted]"],
+  [/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "[email]"],
+  // JWTs and other dot-separated tokens.
+  [/[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/g, "[redacted]"],
+  // Long base64 or hex runs, such as API keys and session IDs.
+  [/(?=[\w+/=-]*\d)[\w+/=-]{32,}/g, "[redacted]"],
+];
+
+// Upstream error messages can echo request input, so credentials and emails
+// are removed before one is logged.
+export const redactLogText = (value: unknown): string | null => {
+  if (typeof value !== "string" || !value) {
+    return null;
+  }
+  let text = value;
+  for (const [pattern, replacement] of REDACTIONS) {
+    text = text.replace(pattern, replacement);
+  }
+  return text.length > MAX_LOGGED_TEXT_LENGTH
+    ? `${text.slice(0, MAX_LOGGED_TEXT_LENGTH)}…`
+    : text;
+};

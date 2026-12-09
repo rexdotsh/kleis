@@ -32,9 +32,13 @@ import {
 import { tryProxyCodexWebSocket } from "../../providers/proxies/codex-websocket";
 import {
   readUpstreamErrorFields,
+  readUpstreamErrorMessage,
   readUpstreamErrorPayload,
 } from "../../providers/proxies/upstream-error";
-import { rewriteUsageLimitResponse } from "../../providers/proxies/usage-limit-response";
+import {
+  rewriteUsageLimitResponse,
+  type LimitResponseMode,
+} from "../../providers/proxies/usage-limit-response";
 import {
   createPromptCacheTracker,
   readPromptCacheRequest,
@@ -47,10 +51,10 @@ import {
   type TokenUsage,
 } from "../../usage/token-usage";
 import { isObjectRecord, readBooleanField } from "../../utils/object";
-import { hashLogId, logWarn } from "../../utils/log";
+import { hashLogId, logWarn, redactLogText } from "../../utils/log";
 import { sendWithAuthReplay } from "../auth-replay";
 import { createUpstreamProxyHeaders } from "../proxy-headers";
-import { createUpstreamFailureLogger } from "../upstream-failure-log";
+import { createFailureLogger } from "../upstream-failure-log";
 import {
   parseModelForProxyRoute,
   proxyRouteTable,
@@ -93,30 +97,60 @@ const createCodexSseHeaderTimeout = (): {
 
 const usageBuffer = createUsageBuffer(db);
 const promptCacheTracker = createPromptCacheTracker();
-const upstreamFailureLogger = createUpstreamFailureLogger();
+const failureLogger = createFailureLogger();
 
-const logUpstreamResponse = async (
-  response: Response,
-  route: ProxyRoute,
-  providerAccountId: string,
-  startedAt: number
-): Promise<unknown> => {
-  if (response.ok) {
-    return null;
-  }
-  const payload = await readUpstreamErrorPayload(response);
-  upstreamFailureLogger.log({
-    provider: route.provider,
-    providerAccountId,
-    endpoint: route.endpoint,
-    status: response.status,
-    elapsedMs: Date.now() - startedAt,
-    requestIdHash: hashLogId(
-      response.headers.get("x-request-id") ?? response.headers.get("request-id")
-    ),
-    ...readUpstreamErrorFields(payload),
-  });
-  return payload;
+const logUpstreamFailure = (input: {
+  route: ProxyRoute;
+  model: string;
+  apiKeyId: string;
+  providerAccountId: string;
+  response: Response;
+  payload: unknown;
+  startedAt: number;
+  limitOutcome: LimitResponseMode | "passthrough" | undefined;
+}): void => {
+  const { status, headers } = input.response;
+  failureLogger.log(
+    "proxy_upstream_response_failed",
+    status >= 500 ? "error" : status === 429 ? "info" : "warn",
+    {
+      provider: input.route.provider,
+      endpoint: input.route.endpoint,
+      model: input.model,
+      status,
+      ...readUpstreamErrorFields(input.payload),
+      errorMessage: redactLogText(readUpstreamErrorMessage(input.payload)),
+      providerAccountIdHash: hashLogId(input.providerAccountId),
+      apiKeyIdHash: hashLogId(input.apiKeyId),
+      requestIdHash: hashLogId(
+        headers.get("x-request-id") ?? headers.get("request-id")
+      ),
+      elapsedMs: Date.now() - input.startedAt,
+      limitOutcome: input.limitOutcome,
+    }
+  );
+};
+
+const logAccountUnavailable = (input: {
+  route: ProxyRoute;
+  model: string;
+  apiKeyId: string;
+  status: number;
+  errorType: string;
+}): void => {
+  failureLogger.log(
+    "proxy_account_unavailable",
+    input.status >= 500 ? "warn" : "info",
+    {
+      provider: input.route.provider,
+      endpoint: input.route.endpoint,
+      model: input.model,
+      status: input.status,
+      errorType: input.errorType,
+      errorCode: null,
+      apiKeyIdHash: hashLogId(input.apiKeyId),
+    }
+  );
 };
 
 export const flushProxyUsage = (): Promise<void> => usageBuffer.flush();
@@ -124,7 +158,7 @@ export const flushProxyUsage = (): Promise<void> => usageBuffer.flush();
 export const readPromptCacheMissTotals = () => promptCacheTracker.missTotals();
 
 export const flushProxyFailureLogs = (): Promise<void> =>
-  Promise.resolve(upstreamFailureLogger.flush());
+  Promise.resolve(failureLogger.flush());
 
 type BunFetchRequestInit = RequestInit & {
   timeout?: number | false;
@@ -324,14 +358,26 @@ const proxyRequest = async (
       allowedAccountIds: accountScopeIds,
     });
   } catch (error) {
+    const reauthorize =
+      error instanceof ProviderAccountNeedsReauthorizationError;
+    const errorType = reauthorize
+      ? "account_reauthorization_required"
+      : "token_refresh_failed";
     usageRecorder.recordImmediate(502);
+    logAccountUnavailable({
+      route,
+      model: usageModel,
+      apiKeyId,
+      status: 502,
+      errorType,
+    });
     return context.json(
-      error instanceof ProviderAccountNeedsReauthorizationError
-        ? proxyErrorResponse(error.message, "account_reauthorization_required")
-        : proxyErrorResponse(
-            `Failed to refresh ${route.provider} account token`,
-            "token_refresh_failed"
-          ),
+      proxyErrorResponse(
+        reauthorize
+          ? error.message
+          : `Failed to refresh ${route.provider} account token`,
+        errorType
+      ),
       502
     );
   }
@@ -340,15 +386,26 @@ const proxyRequest = async (
     const isAccountScoped =
       (await findPinnedProviderAccounts(db, route.provider, accountScopeIds))
         .length > 0;
-    usageRecorder.recordImmediate(isAccountScoped ? 403 : 400);
+    const status = isAccountScoped ? 403 : 400;
+    const errorType = isAccountScoped
+      ? "account_scope_missing"
+      : "account_missing";
+    usageRecorder.recordImmediate(status);
+    logAccountUnavailable({
+      route,
+      model: usageModel,
+      apiKeyId,
+      status,
+      errorType,
+    });
     return context.json(
       proxyErrorResponse(
         isAccountScoped
           ? `No scoped ${route.provider} account is configured for this API key`
           : `No primary ${route.provider} account is configured`,
-        isAccountScoped ? "account_scope_missing" : "account_missing"
+        errorType
       ),
-      isAccountScoped ? 403 : 400
+      status
     );
   }
 
@@ -526,18 +583,19 @@ const proxyRequest = async (
   account = result.account;
   respondedAt = Date.now();
   const { attempt } = result;
-  const errorPayload = await logUpstreamResponse(
-    attempt.response,
-    route,
-    account.id,
-    startedAt
-  );
+  const errorPayload = attempt.response.ok
+    ? null
+    : await readUpstreamErrorPayload(attempt.response);
   const liveLimits =
     route.provider === "codex"
       ? readCodexLiveLimits(attempt.response.headers)
       : readClaudeLiveLimits(attempt.response.headers);
   recordProviderAccountLiveLimits(account, liveLimits);
 
+  const limitMode: LimitResponseMode =
+    context.req.header("x-kleis-on-limit")?.trim().toLowerCase() === "fail"
+      ? "fail"
+      : "wait";
   const usageLimitResponse = attempt.transformResponse
     ? rewriteUsageLimitResponse({
         response: attempt.response,
@@ -546,13 +604,26 @@ const proxyRequest = async (
         liveLimits,
         errorPayload,
         now: respondedAt,
-        mode:
-          context.req.header("x-kleis-on-limit")?.trim().toLowerCase() ===
-          "fail"
-            ? "fail"
-            : "wait",
+        mode: limitMode,
       })
     : null;
+  if (!attempt.response.ok) {
+    logUpstreamFailure({
+      route,
+      model: usageModel,
+      apiKeyId,
+      providerAccountId: account.id,
+      response: attempt.response,
+      payload: errorPayload,
+      startedAt,
+      limitOutcome:
+        attempt.response.status !== 429
+          ? undefined
+          : usageLimitResponse
+            ? limitMode
+            : "passthrough",
+    });
+  }
   if (usageLimitResponse) {
     usageRecorder.recordFinal(attempt.response.status);
     return usageLimitResponse;
