@@ -78,3 +78,106 @@ test("refuses ambiguous shortened tool names before forwarding a request", () =>
     digest.mockRestore();
   }
 });
+
+// Pi and Claude Code send tool changes as blocks in a mid-conversation system
+// message while the top-level tools stay fixed.
+// https://github.com/earendil-works/pi/blob/31e801b2da2f006fd438de2623228bd31f34134d/packages/ai/src/api/anthropic-messages.ts#L1536-L1551
+test("inline tool changes use upstream names and calls to added tools round-trip", async () => {
+  const compaction = {
+    type: "compaction",
+    content: "Summary.",
+    tool_changes: [
+      {
+        type: "tool_addition",
+        tool: { type: "tool_definition", definition: { name: "mcp_Find" } },
+      },
+    ],
+  };
+  const request = prepare({
+    tools: [
+      { name: "read", input_schema: { type: "object" } },
+      { name: "lazy", input_schema: { type: "object" }, defer_loading: true },
+    ],
+    messages: [
+      { role: "assistant", content: [compaction] },
+      { role: "user", content: "hi" },
+      {
+        role: "system",
+        content: [
+          {
+            type: "tool_removal",
+            tool: { type: "tool_reference", name: "read" },
+          },
+          {
+            type: "tool_addition",
+            tool: { type: "tool_reference", name: "lazy" },
+          },
+          {
+            type: "tool_addition",
+            tool: {
+              type: "tool_definition",
+              definition: { name: "grep", input_schema: { type: "object" } },
+            },
+          },
+          {
+            type: "tool_addition",
+            tool: {
+              type: "tool_definition",
+              definition: { type: "web_search_20250305", name: "web_search" },
+            },
+          },
+        ],
+      },
+      {
+        role: "system",
+        content: [
+          {
+            type: "tool_removal",
+            tool: { type: "tool_reference", name: "web_search" },
+          },
+        ],
+      },
+    ],
+  });
+  const forwarded = JSON.parse(request.bodyText) as {
+    tools: { name: string }[];
+    messages: { content: unknown }[];
+  };
+  const [read, lazy] = forwarded.tools.map((tool) => tool.name);
+  expect(forwarded.messages[0]?.content).toEqual([compaction]);
+  expect(forwarded.messages[2]?.content).toEqual([
+    { type: "tool_removal", tool: { type: "tool_reference", name: read } },
+    { type: "tool_addition", tool: { type: "tool_reference", name: lazy } },
+    {
+      type: "tool_addition",
+      tool: {
+        type: "tool_definition",
+        definition: { name: "mcp_Grep", input_schema: { type: "object" } },
+      },
+    },
+    {
+      type: "tool_addition",
+      tool: {
+        type: "tool_definition",
+        definition: { type: "web_search_20250305", name: "web_search" },
+      },
+    },
+  ]);
+  expect(forwarded.messages[3]?.content).toEqual([
+    {
+      type: "tool_removal",
+      tool: { type: "tool_reference", name: "web_search" },
+    },
+  ]);
+
+  const response = await request.transformResponse(
+    Response.json({
+      type: "message",
+      content: [{ type: "tool_use", id: "toolu_fake", name: "mcp_Grep" }],
+    })
+  );
+  expect(
+    ((await response.json()) as { content: { name: string }[] }).content[0]
+      ?.name
+  ).toBe("grep");
+});

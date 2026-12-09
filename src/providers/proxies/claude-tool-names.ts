@@ -35,6 +35,34 @@ const isFixedNameTool = (tool: JsonObject): boolean =>
 const mapList = (value: unknown, map: (item: unknown) => unknown): unknown =>
   Array.isArray(value) ? value.map(map) : value;
 
+const isToolChange = (block: unknown): block is JsonObject =>
+  isObjectRecord(block) &&
+  (block.type === "tool_addition" || block.type === "tool_removal");
+
+// Mid-conversation tool changes define tools by value in system messages.
+// https://github.com/earendil-works/pi/blob/31e801b2da2f006fd438de2623228bd31f34134d/packages/ai/src/api/anthropic-messages.ts#L1536-L1551
+const readInlineTools = (messages: unknown): unknown[] => {
+  if (!Array.isArray(messages)) {
+    return [];
+  }
+  const tools: unknown[] = [];
+  for (const message of messages) {
+    if (!(isObjectRecord(message) && Array.isArray(message.content))) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (
+        isToolChange(block) &&
+        isObjectRecord(block.tool) &&
+        block.tool.type === "tool_definition"
+      ) {
+        tools.push(block.tool.definition);
+      }
+    }
+  }
+  return tools;
+};
+
 export const mapClaudeRequestToolNames = (
   payload: unknown
 ): { payload: unknown; toolNames: ClaudeToolNames } => {
@@ -45,7 +73,7 @@ export const mapClaudeRequestToolNames = (
 
   const tools: unknown[] = Array.isArray(payload.tools) ? payload.tools : [];
   const fixedNames = new Set<unknown>();
-  for (const tool of tools) {
+  for (const tool of [...tools, ...readInlineTools(payload.messages)]) {
     if (isObjectRecord(tool) && isFixedNameTool(tool)) {
       fixedNames.add(tool.name);
     }
@@ -77,6 +105,25 @@ export const mapClaudeRequestToolNames = (
       ? rename(item, "tool_name")
       : item;
 
+  // MCP tool and toolset references keep their server-side names.
+  const mapToolChange = (block: JsonObject): JsonObject => {
+    const { tool } = block;
+    if (!isObjectRecord(tool)) {
+      return block;
+    }
+    if (tool.type === "tool_reference") {
+      return withField(block, "tool", rename(tool, "name"));
+    }
+    if (tool.type === "tool_definition") {
+      return withField(
+        block,
+        "tool",
+        withField(tool, "definition", mapTool(tool.definition))
+      );
+    }
+    return block;
+  };
+
   const mapBlock = (block: unknown): unknown => {
     if (!isObjectRecord(block)) {
       return block;
@@ -92,6 +139,11 @@ export const mapClaudeRequestToolNames = (
         mapList(block.content, mapToolResultItem)
       );
     }
+    if (isToolChange(block)) {
+      return mapToolChange(block);
+    }
+    // A compaction block's tool_changes came from Anthropic with upstream
+    // names and must be sent back unchanged.
     return block;
   };
 
