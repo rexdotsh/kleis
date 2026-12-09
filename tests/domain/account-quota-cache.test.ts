@@ -13,6 +13,7 @@ import type { ProviderAccountRecord } from "../../src/db/repositories/provider-a
 import {
   getCachedProviderAccountQuota,
   listProviderAccountQuotas,
+  peekClaudeExtraUsageSeenAt,
   peekProviderAccountQuotas,
   recordClaudeExtraUsage,
   recordProviderAccountLiveLimits,
@@ -315,28 +316,15 @@ describe("limits from proxied traffic", () => {
     });
   });
 
-  test("a Claude response that reports only extra-usage billing flags an account with no limits yet, which still polls once", async () => {
-    let usageCalls = 0;
-    globalThis.fetch = trackingFetch(() => {
-      usageCalls++;
-      return Response.json({ five_hour: { utilization: 10 } });
-    });
+  test("a Claude response that reports only extra-usage billing flags the account without creating limits to poll", () => {
     const account = claudeAccount();
     const headers = new Headers({
       "anthropic-ratelimit-unified-overage-in-use": "true",
     });
     recordProviderAccountLiveLimits(account, readClaudeLiveLimits(headers));
     recordClaudeExtraUsage(account, readClaudeExtraUsageInUse(headers));
-    expect(getCachedProviderAccountQuota(account)?.data).toMatchObject({
-      extraUsageSeenAt: Date.now(),
-    });
-    await listProviderAccountQuotas(database, [account]);
-    await Bun.sleep(0);
-    await listProviderAccountQuotas(database, [account]);
-    expect(usageCalls).toBe(1);
-    expect(getCachedProviderAccountQuota(account)?.data).toMatchObject({
-      extraUsageSeenAt: Date.now(),
-    });
+    expect(peekClaudeExtraUsageSeenAt(account)).toBe(Date.now());
+    expect(getCachedProviderAccountQuota(account)).toBeNull();
   });
 
   test("a delayed extra-usage reading for a replaced Claude token neither flags the account nor brings its next poll forward", async () => {
@@ -348,13 +336,13 @@ describe("limits from proxied traffic", () => {
     const account = claudeAccount();
     await listProviderAccountQuotas(database, [account]);
     recordClaudeExtraUsage({ ...account, accessToken: "claude-old" }, true);
-    const quotas = await listProviderAccountQuotas(database, [account]);
+    await listProviderAccountQuotas(database, [account]);
     await Bun.sleep(0);
     expect(usageCalls).toBe(1);
-    expect(quotas.get(account.id)?.data).not.toHaveProperty("extraUsageSeenAt");
+    expect(peekClaudeExtraUsageSeenAt(account)).toBeNull();
   });
 
-  test("a Claude poll keeps the last extra-usage billing a response reported", async () => {
+  test("Claude extra-usage billing stays flagged across polls until a response billed to plan limits clears it", async () => {
     let usageCalls = 0;
     globalThis.fetch = trackingFetch(() => {
       usageCalls++;
@@ -363,18 +351,19 @@ describe("limits from proxied traffic", () => {
     const account = claudeAccount();
     const startedAt = Date.now();
     await listProviderAccountQuotas(database, [account]);
-    recordProviderAccountLiveLimits(account, claudeHeaders(0.42));
     recordClaudeExtraUsage(account, true);
 
     setSystemTime(new Date(startedAt + 200_000));
     await listProviderAccountQuotas(database, [account]);
     await Bun.sleep(0);
-    const polled = await listProviderAccountQuotas(database, [account]);
+    await listProviderAccountQuotas(database, [account]);
     expect(usageCalls).toBe(2);
-    expect(polled.get(account.id)).toMatchObject({
-      source: "poll",
-      data: { extraUsageSeenAt: startedAt },
-    });
+    expect(peekClaudeExtraUsageSeenAt(account)).toBe(startedAt);
+
+    recordClaudeExtraUsage({ ...account, accessToken: "claude-old" }, false);
+    expect(peekClaudeExtraUsageSeenAt(account)).toBe(startedAt);
+    recordClaudeExtraUsage(account, false);
+    expect(peekClaudeExtraUsageSeenAt(account)).toBeNull();
   });
 
   test("header readings refresh a paused Claude account without lifting the pause", async () => {

@@ -85,9 +85,6 @@ type ClaudeTrackingData = {
   plan?: ClaudeSubscriptionPlan | null;
   subscription?: ClaudeSubscriptionUsage;
   resetCredits?: ClaudeResetCredits;
-  // When a proxied response was last billed to paid extra usage; a response
-  // billed to plan limits clears it.
-  extraUsageSeenAt?: number;
 };
 
 type TrackingData = CodexTrackingData | ClaudeTrackingData;
@@ -660,10 +657,6 @@ const fetchProviderAccountQuota = async (
       ) {
         result.data.resetCredits ??= previous.resetCredits;
       }
-      // Polls don't report it, so the last proxied reading stays.
-      if (previous?.provider === "claude" && previous.extraUsageSeenAt) {
-        result.data.extraUsageSeenAt = previous.extraUsageSeenAt;
-      }
     }
     let expiresAt = now + Math.max(baseMs, cacheDuration(result.errors));
     if (account.provider === "claude") {
@@ -1040,46 +1033,35 @@ export const recordProviderAccountLiveLimits = (
   }
 };
 
-// Never changes when limits are polled: a reading for another token than the
-// cached limits' is stale and ignored, and an entry made for it is due now and
-// has never been fetched, as if there were none. Memory and buffered
-// snapshots only.
+// When a proxied response from each Claude account was last billed to paid
+// extra usage, and with which token. It lives apart from the limits cache, so
+// recording it never changes polling, and only in memory: the next billed
+// response after a restart sets it again.
+const claudeExtraUsage = new Map<
+  string,
+  { credential: string; seenAt: number }
+>();
+
+// A response billed to plan limits clears the flag its token set.
 export const recordClaudeExtraUsage = (
   account: ProviderAccountRecord,
   inUse: boolean | null
 ): void => {
-  if (
-    inUse === null ||
-    !isTrackingAccount(account) ||
-    account.provider !== "claude"
-  ) {
-    return;
-  }
-  const key = quotaKey(account);
+  if (inUse === null || account.provider !== "claude") return;
   const credential = credentialBinding(account);
-  const entry = cache.get(key);
-  if (entry && entry.credential !== credential) return;
-  const data: ClaudeTrackingData =
-    entry?.quota.data.provider === "claude"
-      ? entry.quota.data
-      : { provider: "claude" };
-  if (!inUse && data.extraUsageSeenAt === undefined) return;
-  const { extraUsageSeenAt: _cleared, ...rest } = data;
-  const quota: AccountQuota = {
-    ...(entry?.quota ?? {
-      fetchedAt: null,
-      error: null,
-      errorStatus: null,
-      source: null,
-    }),
-    data: inUse ? { ...rest, extraUsageSeenAt: Date.now() } : rest,
-  };
-  cache.set(key, {
-    quota,
-    credential,
-    expiresAt: entry?.expiresAt ?? Date.now(),
-  });
-  snapshots?.recordQuota(account, quota, quotaSignature(quota.data));
+  if (inUse) {
+    claudeExtraUsage.set(account.id, { credential, seenAt: Date.now() });
+  } else if (claudeExtraUsage.get(account.id)?.credential === credential) {
+    claudeExtraUsage.delete(account.id);
+  }
+};
+
+// A flag set with another token than the account's current one is stale.
+export const peekClaudeExtraUsageSeenAt = (
+  account: ProviderAccountRecord
+): number | null => {
+  const seen = claudeExtraUsage.get(account.id);
+  return seen?.credential === credentialBinding(account) ? seen.seenAt : null;
 };
 
 // A fresh process (every deploy) starts with no snapshots; loading them right

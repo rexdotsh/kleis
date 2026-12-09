@@ -347,8 +347,8 @@ function accountFact(account) {
         (typeof extra.utilization === "number"
           ? `extra usage on \u00b7 ${Math.round(extra.utilization)}% used`
           : "extra usage on"),
-      data?.extraUsageSeenAt &&
-        `<span class="warn">Kleis billed it ${relativeTime(data.extraUsageSeenAt)}</span>`,
+      account.extraUsageSeenAt &&
+        `<span class="warn">Kleis billed it ${relativeTime(account.extraUsageSeenAt)}</span>`,
       id,
       added,
     ]);

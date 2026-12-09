@@ -24,8 +24,10 @@ import { createAccountSnapshotStore } from "../../src/domain/providers/account-s
 import {
   expireProviderAccountTracking,
   listProviderAccountQuotas,
+  peekClaudeExtraUsageSeenAt,
   peekProviderAccountProfiles,
   peekProviderAccountQuotas,
+  recordClaudeExtraUsage,
   recordProviderAccountLiveLimits,
   restoreProviderAccountSnapshots,
   setAccountSnapshotStore,
@@ -620,6 +622,52 @@ describe("account snapshots", () => {
         subscription: { fiveHour: { utilization: 33 } },
       },
     });
+  });
+
+  test("extra-usage billing seen while snapshots load leaves the restored limits fresh", async () => {
+    const now = Date.now();
+    setSystemTime(new Date(now));
+    const id = await insertAccount("claude");
+    await upsertProviderAccountSnapshots(database, [
+      {
+        providerAccountId: id,
+        accountIdentity: "",
+        quota: {
+          json: JSON.stringify({
+            provider: "claude",
+            subscription: { fiveHour: { utilization: 11 } },
+          }),
+          fetchedAt: now - 30_000,
+          error: null,
+          errorStatus: null,
+        },
+        updatedAt: now - 30_000,
+      },
+    ]);
+    const calls: Calls = {};
+    globalThis.fetch = providerFetch(calls, {
+      "/api/oauth/usage": () =>
+        Response.json({ five_hour: { utilization: 33 } }),
+    });
+    const [account] = await accountsById(id);
+    if (!account) throw new Error("missing account");
+
+    const restoring = restoreProviderAccountSnapshots(
+      database,
+      createAccountSnapshotStore(database)
+    );
+    recordClaudeExtraUsage(account, true);
+    await restoring;
+
+    await listProviderAccountQuotas(database, [account]);
+    await Bun.sleep(0);
+    const quotas = await listProviderAccountQuotas(database, [account]);
+    expect(calls["/api/oauth/usage"]).toBeUndefined();
+    expect(quotas.get(id)).toMatchObject({
+      fetchedAt: now - 30_000,
+      data: { subscription: { fiveHour: { utilization: 11 } } },
+    });
+    expect(peekClaudeExtraUsageSeenAt(account)).toBe(now);
   });
 
   test("Claude profiles refresh daily, when the organization changes, and on request", async () => {

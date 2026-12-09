@@ -27,8 +27,11 @@ if (
   );
 }
 const { db } = await import("../../src/db");
-const { upsertProviderAccount, updateProviderAccountTokens } =
-  await import("../../src/db/repositories/provider-accounts");
+const {
+  findProviderAccountById,
+  upsertProviderAccount,
+  updateProviderAccountTokens,
+} = await import("../../src/db/repositories/provider-accounts");
 const { requestUsageBuckets } = await import("../../src/db/schema");
 const { createApiKey } = await import("../../src/db/repositories/api-keys");
 const { requireProxyApiKey } =
@@ -36,7 +39,7 @@ const { requireProxyApiKey } =
 const { proxyRoutes, flushProxyUsage, flushProxyFailureLogs } =
   await import("../../src/http/routes/proxy");
 const { adminUsageRoutes } = await import("../../src/http/routes/admin-usage");
-const { getCachedProviderAccountQuota } =
+const { peekClaudeExtraUsageSeenAt } =
   await import("../../src/domain/providers/provider-account-tracking");
 const { namespaceCodexKey } =
   await import("../../src/providers/proxies/codex-proxy");
@@ -1890,10 +1893,7 @@ test("Claude 429s that need extra usage reach the client once and are never retr
 
 test("Claude responses billed to extra usage flag the account until one is billed to plan limits", async () => {
   const originalFetch = globalThis.fetch;
-  const extraUsageSeenAt = () => {
-    const data = getCachedProviderAccountQuota(account)?.data;
-    return data?.provider === "claude" ? data.extraUsageSeenAt : null;
-  };
+
   try {
     for (const [headers, flagged] of [
       [{ "anthropic-ratelimit-unified-overage-in-use": "true" }, true],
@@ -1918,7 +1918,10 @@ test("Claude responses billed to extra usage flag the account until one is bille
           }
         )) as typeof fetch;
       await (await request()).text();
-      expect(extraUsageSeenAt() !== undefined).toBe(flagged);
+      const current = await findProviderAccountById(db, account.id);
+      expect(current && peekClaudeExtraUsageSeenAt(current) !== null).toBe(
+        flagged
+      );
     }
   } finally {
     globalThis.fetch = originalFetch;

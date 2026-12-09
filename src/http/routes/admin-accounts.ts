@@ -13,6 +13,7 @@ import {
 import {
   expireProviderAccountTracking,
   listProviderAccountQuotas,
+  peekClaudeExtraUsageSeenAt,
   peekProviderAccountProfiles,
   peekProviderAccountQuotas,
   providerAccountSnapshotsRestored,
@@ -220,6 +221,7 @@ export const adminAccountsRoutes = new Hono()
         profile: profiles.get(account.id) ?? null,
         claudeResets: describeClaudeResets(account),
         codexResets: describeCodexResets(account),
+        extraUsageSeenAt: peekClaudeExtraUsageSeenAt(account),
       })),
       providers: summarizeProviderStatuses(accounts),
     });
