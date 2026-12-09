@@ -1034,13 +1034,12 @@ export const recordProviderAccountLiveLimits = (
 };
 
 // When a proxied response from each Claude account was last billed to paid
-// extra usage, and with which token. It lives apart from the limits cache, so
-// recording it never changes polling, and only in memory: the next billed
-// response after a restart sets it again.
-const claudeExtraUsage = new Map<
-  string,
-  { credential: string; seenAt: number }
->();
+// extra usage, by the token the response used. Each token has its own entry,
+// so a late response from a replaced token never touches the current token's.
+// It lives apart from the limits cache, so recording it never changes
+// polling, and only in memory: the next billed response after a restart sets
+// it again.
+const claudeExtraUsage = new Map<string, Map<string, number>>();
 
 // A response billed to plan limits clears the flag its token set.
 export const recordClaudeExtraUsage = (
@@ -1049,19 +1048,30 @@ export const recordClaudeExtraUsage = (
 ): void => {
   if (inUse === null || account.provider !== "claude") return;
   const credential = credentialBinding(account);
+  const seen = claudeExtraUsage.get(account.id) ?? new Map<string, number>();
   if (inUse) {
-    claudeExtraUsage.set(account.id, { credential, seenAt: Date.now() });
-  } else if (claudeExtraUsage.get(account.id)?.credential === credential) {
-    claudeExtraUsage.delete(account.id);
+    seen.set(credential, Date.now());
+    claudeExtraUsage.set(account.id, seen);
+  } else {
+    seen.delete(credential);
   }
 };
 
-// A flag set with another token than the account's current one is stale.
+// Entries for other tokens than the account's current one are stale, so
+// reading drops them.
 export const peekClaudeExtraUsageSeenAt = (
   account: ProviderAccountRecord
 ): number | null => {
   const seen = claudeExtraUsage.get(account.id);
-  return seen?.credential === credentialBinding(account) ? seen.seenAt : null;
+  const credential = credentialBinding(account);
+  for (const key of seen?.keys() ?? []) {
+    if (key !== credential) seen?.delete(key);
+  }
+  return seen?.get(credential) ?? null;
+};
+
+export const forgetClaudeExtraUsage = (providerAccountId: string): void => {
+  claudeExtraUsage.delete(providerAccountId);
 };
 
 // A fresh process (every deploy) starts with no snapshots; loading them right

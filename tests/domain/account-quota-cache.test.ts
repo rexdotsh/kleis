@@ -342,6 +342,15 @@ describe("limits from proxied traffic", () => {
     expect(peekClaudeExtraUsageSeenAt(account)).toBeNull();
   });
 
+  test("a late billed response from a replaced Claude token keeps the current token's flag", () => {
+    const account = claudeAccount();
+    const startedAt = Date.now();
+    recordClaudeExtraUsage(account, true);
+    setSystemTime(new Date(startedAt + 1000));
+    recordClaudeExtraUsage({ ...account, accessToken: "claude-old" }, true);
+    expect(peekClaudeExtraUsageSeenAt(account)).toBe(startedAt);
+  });
+
   test("Claude extra-usage billing stays flagged across polls until a response billed to plan limits clears it", async () => {
     let usageCalls = 0;
     globalThis.fetch = trackingFetch(() => {

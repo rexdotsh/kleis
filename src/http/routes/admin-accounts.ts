@@ -12,6 +12,7 @@ import {
 } from "../../domain/providers/provider-service";
 import {
   expireProviderAccountTracking,
+  forgetClaudeExtraUsage,
   listProviderAccountQuotas,
   peekClaudeExtraUsageSeenAt,
   peekProviderAccountProfiles,
@@ -477,6 +478,7 @@ export const adminAccountsRoutes = new Hono()
       if (!deleted) {
         return context.json(accountNotFoundBody, 404);
       }
+      forgetClaudeExtraUsage(id);
 
       return context.json({ deleted: true });
     }
