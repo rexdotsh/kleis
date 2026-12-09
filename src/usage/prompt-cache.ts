@@ -274,7 +274,7 @@ export const createPromptCacheTracker = () => {
           ...state,
           conversation: turn.conversation,
           model: turn.model,
-          system: turn.system,
+          system: turn.system ?? previousSession?.system ?? null,
           tools: turn.tools,
         });
       }

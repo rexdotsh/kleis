@@ -203,6 +203,19 @@ test("a turn that reads far less than the previous turn cached is reported only 
       { reason: "session_unknown" },
     ],
     [
+      "a Codex instruction change after a continuation",
+      [
+        codex(codexUsage(20_000)),
+        codex(codexUsage(20_000), {
+          instructions: undefined,
+          previous_response_id: "resp_fake",
+          input: [{ type: "message", role: "user", content: "next" }],
+        }),
+        codex(codexUsage(0), { instructions: "Other instructions." }),
+      ],
+      { reason: "system_changed" },
+    ],
+    [
       "a tools change in the session",
       [claude(warm), claude(cold, { tools: [{ name: "write" }] })],
       { reason: "tools_changed" },
