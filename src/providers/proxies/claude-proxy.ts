@@ -438,21 +438,32 @@ const isUserPrompt = (message: unknown): boolean =>
   );
 
 const HEADERLESS_SESSION_IDLE_MS = 60 * 60_000;
-const MAX_PROMPT_IDS = 5000;
+const MAX_REMEMBERED_IDS = 5000;
 const headerlessSessions = new Map<string, { id: string; at: number }>();
 const promptIds = new Map<string, string>();
+
+// Re-adding each entry keeps the map in last-use order, oldest first.
+const remember = <T>(map: Map<string, T>, key: string, value: T): void => {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_REMEMBERED_IDS) {
+    map.delete(map.keys().next().value ?? "");
+  }
+};
 
 // Claude Code keeps one session ID while it runs. A client that sends no
 // session header gets one per API key and account until it idles for an hour,
 // so compaction keeps it, and concurrent conversations share it.
 const readHeaderlessSessionId = (sessionKey: string): string => {
   const now = Date.now();
-  const session = headerlessSessions.get(sessionKey);
-  const id =
-    session && now - session.at < HEADERLESS_SESSION_IDLE_MS
-      ? session.id
-      : crypto.randomUUID();
-  headerlessSessions.set(sessionKey, { id, at: now });
+  for (const [key, session] of headerlessSessions) {
+    if (now - session.at < HEADERLESS_SESSION_IDLE_MS) {
+      break;
+    }
+    headerlessSessions.delete(key);
+  }
+  const id = headerlessSessions.get(sessionKey)?.id ?? crypto.randomUUID();
+  remember(headerlessSessions, sessionKey, { id, at: now });
   return id;
 };
 
@@ -477,11 +488,7 @@ const readPromptId = (sessionId: string, messages: unknown[]): string => {
   );
   const known = promptIds.get(key);
   const id = known && promptEnd < messages.length ? known : crypto.randomUUID();
-  promptIds.delete(key);
-  promptIds.set(key, id);
-  if (promptIds.size > MAX_PROMPT_IDS) {
-    promptIds.delete(promptIds.keys().next().value ?? "");
-  }
+  remember(promptIds, key, id);
   return id;
 };
 

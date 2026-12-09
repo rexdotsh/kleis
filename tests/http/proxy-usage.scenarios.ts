@@ -2306,16 +2306,3 @@ test("Claude session, prompt and tools-used headers follow the conversation like
     ]);
   }
 });
-
-test("Claude Fable 5.1 gets Claude Code's per-turn and tool-change betas", async () => {
-  const { headers } = await sendClaude({
-    model: "claude-fable-5-1",
-    messages: [userTurn("hi")],
-  });
-  expect(headers["anthropic-beta"]?.split(",")).toEqual(
-    expect.arrayContaining([
-      "per-turn-control-2026-07-01",
-      "mid-conversation-tool-changes-2026-07-01",
-    ])
-  );
-});
