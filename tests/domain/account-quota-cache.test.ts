@@ -315,7 +315,12 @@ describe("limits from proxied traffic", () => {
     });
   });
 
-  test("a Claude response that reports only extra-usage billing flags an account with no limits yet", () => {
+  test("a Claude response that reports only extra-usage billing flags an account with no limits yet, which still polls once", async () => {
+    let usageCalls = 0;
+    globalThis.fetch = trackingFetch(() => {
+      usageCalls++;
+      return Response.json({ five_hour: { utilization: 10 } });
+    });
     const account = claudeAccount();
     const headers = new Headers({
       "anthropic-ratelimit-unified-overage-in-use": "true",
@@ -325,6 +330,28 @@ describe("limits from proxied traffic", () => {
     expect(getCachedProviderAccountQuota(account)?.data).toMatchObject({
       extraUsageSeenAt: Date.now(),
     });
+    await listProviderAccountQuotas(database, [account]);
+    await Bun.sleep(0);
+    await listProviderAccountQuotas(database, [account]);
+    expect(usageCalls).toBe(1);
+    expect(getCachedProviderAccountQuota(account)?.data).toMatchObject({
+      extraUsageSeenAt: Date.now(),
+    });
+  });
+
+  test("a delayed extra-usage reading for a replaced Claude token neither flags the account nor brings its next poll forward", async () => {
+    let usageCalls = 0;
+    globalThis.fetch = trackingFetch(() => {
+      usageCalls++;
+      return Response.json({ five_hour: { utilization: 10 } });
+    });
+    const account = claudeAccount();
+    await listProviderAccountQuotas(database, [account]);
+    recordClaudeExtraUsage({ ...account, accessToken: "claude-old" }, true);
+    const quotas = await listProviderAccountQuotas(database, [account]);
+    await Bun.sleep(0);
+    expect(usageCalls).toBe(1);
+    expect(quotas.get(account.id)?.data).not.toHaveProperty("extraUsageSeenAt");
   });
 
   test("a Claude poll keeps the last extra-usage billing a response reported", async () => {

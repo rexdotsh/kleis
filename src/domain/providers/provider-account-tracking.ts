@@ -1040,7 +1040,10 @@ export const recordProviderAccountLiveLimits = (
   }
 };
 
-// Memory and buffered snapshots only.
+// Never changes when limits are polled: a reading for another token than the
+// cached limits' is stale and ignored, and an entry made for it is due now and
+// has never been fetched, as if there were none. Memory and buffered
+// snapshots only.
 export const recordClaudeExtraUsage = (
   account: ProviderAccountRecord,
   inUse: boolean | null
@@ -1053,10 +1056,9 @@ export const recordClaudeExtraUsage = (
     return;
   }
   const key = quotaKey(account);
-  const now = Date.now();
   const credential = credentialBinding(account);
-  const cached = cache.get(key);
-  const entry = cached?.credential === credential ? cached : undefined;
+  const entry = cache.get(key);
+  if (entry && entry.credential !== credential) return;
   const data: ClaudeTrackingData =
     entry?.quota.data.provider === "claude"
       ? entry.quota.data
@@ -1065,15 +1067,18 @@ export const recordClaudeExtraUsage = (
   const { extraUsageSeenAt: _cleared, ...rest } = data;
   const quota: AccountQuota = {
     ...(entry?.quota ?? {
-      fetchedAt: now,
+      fetchedAt: null,
       error: null,
       errorStatus: null,
-      source: "traffic",
+      source: null,
     }),
-    data: inUse ? { ...rest, extraUsageSeenAt: now } : rest,
+    data: inUse ? { ...rest, extraUsageSeenAt: Date.now() } : rest,
   };
-  // A new entry leaves the next read due, as live limits do without a poll.
-  cache.set(key, { quota, credential, expiresAt: entry?.expiresAt ?? now });
+  cache.set(key, {
+    quota,
+    credential,
+    expiresAt: entry?.expiresAt ?? Date.now(),
+  });
   snapshots?.recordQuota(account, quota, quotaSignature(quota.data));
 };
 
