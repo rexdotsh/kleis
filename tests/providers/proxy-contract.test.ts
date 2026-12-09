@@ -3281,6 +3281,31 @@ describe("proxy contract: claude", () => {
     ]);
   });
 
+  test("removes a client's Claude Code billing line from the system prompt", () => {
+    const billing =
+      "x-anthropic-billing-header: cc_version=2.1.337.ef8; cc_entrypoint=sdk-cli;";
+    const identity = { type: "text", text: CLAUDE_SYSTEM_IDENTITY };
+    const custom = { type: "text", text: "Custom system prompt" };
+    for (const [system, expected] of [
+      [
+        [{ type: "text", text: billing }, identity, custom],
+        [identity, custom],
+      ],
+      [`${billing}\nCustom system prompt`, [identity, custom]],
+    ] as const) {
+      const requestBody = { system };
+      const result = prepareClaudeProxyRequest({
+        requestUrl: new URL("https://kleis.local/v1/messages"),
+        headers: new Headers(),
+        bodyText: JSON.stringify(requestBody),
+        bodyJson: requestBody,
+        accessToken: "claude-token",
+        metadata: null,
+      });
+      expect(JSON.parse(result.bodyText).system).toEqual(expected);
+    }
+  });
+
   test("ignores Claude wire configuration left in legacy account metadata", () => {
     const requestBody = {
       system: "Custom system prompt",

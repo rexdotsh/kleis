@@ -51,6 +51,11 @@ const sanitizeClaudeSystemText = (text: string): string =>
     .replace("follow .md cross-references", "follow cross-references")
     .replace("pi packages (docs/packages.md)", "packages (docs/packages.md)");
 
+// A client's Claude Code billing line can't fit the request Kleis sends: its
+// cch hashes the client's own body, and a custom base URL or the SDK change its
+// fields. Claude Code sends none with CLAUDE_CODE_ATTRIBUTION_HEADER=0.
+const CLAUDE_BILLING_LINE = /^x-anthropic-billing-header:[^\n]*\n?/;
+
 const isTextBlock = (
   block: unknown
 ): block is JsonObject & { type: "text"; text: string } =>
@@ -67,11 +72,15 @@ const withClaudeSystemIdentity = (system: unknown): unknown => {
     return system;
   }
 
-  const sanitized = blocks.map((block: unknown) =>
-    isTextBlock(block)
-      ? { ...block, text: sanitizeClaudeSystemText(block.text) }
-      : block
-  );
+  const sanitized = blocks.flatMap((block: unknown) => {
+    if (!isTextBlock(block)) {
+      return [block];
+    }
+    const text = block.text.replace(CLAUDE_BILLING_LINE, "");
+    return text === block.text || text.trim()
+      ? [{ ...block, text: sanitizeClaudeSystemText(text) }]
+      : [];
+  });
   return sanitized.some(
     (block) => isTextBlock(block) && block.text === CLAUDE_SYSTEM_IDENTITY
   )
