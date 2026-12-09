@@ -18,7 +18,7 @@ import {
 } from "./codex-proxy";
 import { readOpenAiResponsesUsageFromSseEvent } from "../../usage/token-usage";
 import type { TokenUsage } from "../../usage/token-usage";
-import { logError, logWarn } from "../../utils/log";
+import { hashLogId, logError, logWarn } from "../../utils/log";
 import { isObjectRecord, readBooleanField } from "../../utils/object";
 import { createSseKeepAlive, createSseResponseHeaders } from "./sse-keepalive";
 import {
@@ -849,7 +849,7 @@ export const tryProxyCodexWebSocket = async (
         : logWarn;
     log(event, {
       provider: "codex",
-      providerAccountId: input.providerAccountId,
+      providerAccountIdHash: hashLogId(input.providerAccountId),
       transport: "websocket",
       elapsedMs: Date.now() - startedAt,
       hasSession: Boolean(sessionId),

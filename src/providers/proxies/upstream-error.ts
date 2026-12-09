@@ -1,3 +1,4 @@
+import { logLabel } from "../../utils/log";
 import { isObjectRecord } from "../../utils/object";
 
 const ERROR_CODES = new Set([
@@ -37,10 +38,18 @@ const readErrorObject = (payload: unknown) => {
   return { body, error };
 };
 
-// Unfiltered upstream text: redact it before logging.
-export const readUpstreamErrorMessage = (payload: unknown): unknown => {
+const ERROR_LOG_LABEL = /^[a-z0-9_.-]{1,64}$/;
+
+// Upstream messages are never logged: they can quote prompts, labels or
+// credentials. Type and code are logged when they look like identifiers.
+export const readUpstreamErrorLogFields = (
+  payload: unknown
+): { errorType: string | null; errorCode: string | null } => {
   const { body, error } = readErrorObject(payload);
-  return error?.message ?? body?.detail ?? body?.message ?? null;
+  return {
+    errorType: logLabel(error?.type, ERROR_LOG_LABEL),
+    errorCode: logLabel(error?.code ?? body?.code, ERROR_LOG_LABEL),
+  };
 };
 
 export const readUpstreamErrorFields = (

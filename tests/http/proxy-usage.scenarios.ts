@@ -51,7 +51,9 @@ app.use("*", async (context, next) => {
   context.set("proxyRequestBody", {
     text,
     parsed: JSON.parse(text) as unknown,
-    model: context.req.path.startsWith("/openai/") ? "gpt-fake" : "claude-fake",
+    model:
+      context.req.header("x-test-model") ??
+      (context.req.path.startsWith("/openai/") ? "gpt-fake" : "claude-fake"),
   });
   await next();
 });
@@ -1203,7 +1205,7 @@ for (const [provider, path] of [
   });
 
   test.each([403, 429, 503])(
-    `${provider} non-2xx %s is logged once with credentials redacted`,
+    `${provider} non-2xx %s is logged once without its message or unsafe labels`,
     async (status) => {
       const original = globalThis.fetch;
       const info = spyOn(console, "info").mockImplementation(() => undefined);
@@ -1212,9 +1214,8 @@ for (const [provider, path] of [
       const body = {
         error: {
           type: "permission_error",
-          code: "private-code",
-          message:
-            "Invalid key sk-ant-oat01-FAKE0123456789abcdef for fake.user@example.com",
+          code: "sk-ant-oat01-FAKE0123456789abcdef",
+          message: "Invalid input: confidential launch plan",
         },
       };
       globalThis.fetch = (async () =>
@@ -1222,6 +1223,10 @@ for (const [provider, path] of [
       try {
         const response = await app.request(path, {
           method: "POST",
+          headers: {
+            "x-test-model":
+              "fake-sk-ant-oat01-FAKE0123456789 fake.user@example.com",
+          },
           body: "{}",
         });
         expect(response.status).toBe(status);
@@ -1237,11 +1242,13 @@ for (const [provider, path] of [
           event: "proxy_upstream_response_failed",
           provider,
           status,
+          model: "other",
           errorType: "permission_error",
-          errorCode: null,
-          errorMessage: "Invalid key [redacted] for [email]",
+          errorCode: "other",
         });
-        expect(line).not.toMatch(/FAKE0123|fake\.user|fake-key|fake-token/);
+        expect(line).not.toMatch(
+          /confidential|FAKE0123|fake\.user|fake-key|fake-token/
+        );
       } finally {
         info.mockRestore();
         warn.mockRestore();

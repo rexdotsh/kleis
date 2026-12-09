@@ -49,7 +49,7 @@ export const createSseRelay = (input: {
   const log = (event: string, fields: LogFields = {}, failed = false): void => {
     (failed ? logError : logWarn)(event, {
       provider: input.provider,
-      providerAccountId: input.providerAccountId,
+      providerAccountIdHash: hashLogId(input.providerAccountId),
       transport: input.transport,
       requestIdHash: hashLogId(requestId),
       elapsedMs: Date.now() - startedAt,

@@ -31,8 +31,7 @@ import {
 } from "../../providers/proxies/codex-proxy";
 import { tryProxyCodexWebSocket } from "../../providers/proxies/codex-websocket";
 import {
-  readUpstreamErrorFields,
-  readUpstreamErrorMessage,
+  readUpstreamErrorLogFields,
   readUpstreamErrorPayload,
 } from "../../providers/proxies/upstream-error";
 import {
@@ -51,7 +50,7 @@ import {
   type TokenUsage,
 } from "../../usage/token-usage";
 import { isObjectRecord, readBooleanField } from "../../utils/object";
-import { hashLogId, logWarn, redactLogText } from "../../utils/log";
+import { hashLogId, logLabel, logWarn } from "../../utils/log";
 import { sendWithAuthReplay } from "../auth-replay";
 import { createUpstreamProxyHeaders } from "../proxy-headers";
 import { createFailureLogger } from "../upstream-failure-log";
@@ -98,6 +97,7 @@ const createCodexSseHeaderTimeout = (): {
 const usageBuffer = createUsageBuffer(db);
 const promptCacheTracker = createPromptCacheTracker();
 const failureLogger = createFailureLogger();
+const MODEL_LOG_LABEL = /^[a-z0-9.-]{1,64}$/;
 
 const logUpstreamFailure = (input: {
   route: ProxyRoute;
@@ -116,10 +116,9 @@ const logUpstreamFailure = (input: {
     {
       provider: input.route.provider,
       endpoint: input.route.endpoint,
-      model: input.model,
+      model: logLabel(input.model, MODEL_LOG_LABEL),
       status,
-      ...readUpstreamErrorFields(input.payload),
-      errorMessage: redactLogText(readUpstreamErrorMessage(input.payload)),
+      ...readUpstreamErrorLogFields(input.payload),
       providerAccountIdHash: hashLogId(input.providerAccountId),
       apiKeyIdHash: hashLogId(input.apiKeyId),
       requestIdHash: hashLogId(
@@ -144,7 +143,7 @@ const logAccountUnavailable = (input: {
     {
       provider: input.route.provider,
       endpoint: input.route.endpoint,
-      model: input.model,
+      model: logLabel(input.model, MODEL_LOG_LABEL),
       status: input.status,
       errorType: input.errorType,
       errorCode: null,

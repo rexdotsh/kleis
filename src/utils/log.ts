@@ -87,28 +87,18 @@ export const errorLogFields = (
   };
 };
 
-const MAX_LOGGED_TEXT_LENGTH = 300;
-const REDACTIONS: readonly [RegExp, string][] = [
-  [/\bBearer\s+\S+/gi, "Bearer [redacted]"],
-  [/\b(?:sk-|sk_|kleis_)[\w-]+/gi, "[redacted]"],
-  [/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "[email]"],
-  // JWTs and other dot-separated tokens.
-  [/[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/g, "[redacted]"],
-  // Long base64 or hex runs, such as API keys and session IDs.
-  [/(?=[\w+/=-]*\d)[\w+/=-]{32,}/g, "[redacted]"],
-];
+const TOKEN_LIKE_RUN = /[a-z0-9]{25,}/;
 
-// Upstream error messages can echo request input, so credentials and emails
-// are removed before one is logged.
-export const redactLogText = (value: unknown): string | null => {
-  if (typeof value !== "string" || !value) {
+// Error codes and model IDs come from upstream bodies or client input, so one
+// is logged only when it matches an identifier pattern and holds no long
+// token-like run. Anything else is logged as "other".
+export const logLabel = (value: unknown, pattern: RegExp): string | null => {
+  if (value === undefined || value === null || value === "") {
     return null;
   }
-  let text = value;
-  for (const [pattern, replacement] of REDACTIONS) {
-    text = text.replace(pattern, replacement);
-  }
-  return text.length > MAX_LOGGED_TEXT_LENGTH
-    ? `${text.slice(0, MAX_LOGGED_TEXT_LENGTH)}…`
-    : text;
+  return typeof value === "string" &&
+    pattern.test(value) &&
+    !TOKEN_LIKE_RUN.test(value)
+    ? value
+    : "other";
 };
