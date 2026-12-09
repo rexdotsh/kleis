@@ -1,3 +1,8 @@
+x-logging: &logging
+  driver: journald
+  options:
+    tag: "{{.Name}}"
+
 x-app: &app
   image: ${KLEIS_APP_IMAGE:?set KLEIS_APP_IMAGE}
   env_file:
@@ -6,6 +11,7 @@ x-app: &app
   init: true
   restart: unless-stopped
   stop_grace_period: 15m
+  logging: *logging
   healthcheck:
     test:
       [
@@ -27,6 +33,7 @@ services:
       - path: .env
         required: false
     restart: "no"
+    logging: *logging
 
   app-blue:
     <<: *app
