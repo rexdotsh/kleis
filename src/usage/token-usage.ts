@@ -1,5 +1,6 @@
 import { toNonNegativeInteger } from "../utils/number";
 import { isObjectRecord } from "../utils/object";
+import type { PromptCacheMiss } from "./prompt-cache";
 
 export type TokenUsage = {
   inputTokens: number;
@@ -7,7 +8,7 @@ export type TokenUsage = {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   // Set by the proxy from this request's prompt-cache miss.
-  cacheRepaidTokens?: number;
+  cacheMiss?: Pick<PromptCacheMiss, "reason" | "isMain" | "repaidTokens">;
   reasoningTokens?: number;
   totalTokens?: number;
   // The last sampling call alone when a response lists several; the summed

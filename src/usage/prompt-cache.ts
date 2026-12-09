@@ -20,6 +20,23 @@ export type PromptCacheMissReason =
   | "tools_changed"
   | "session_unknown";
 
+// Usage buckets store re-paid tokens by group: routing moved the session to
+// another account, the cache expired, the client changed the prompt, or no
+// cause was found.
+export const PROMPT_CACHE_MISS_GROUPS = {
+  account_changed: "account",
+  idle_expired: "expired",
+  compacted: "changed",
+  model_changed: "changed",
+  system_changed: "changed",
+  tools_changed: "changed",
+  unknown: "unknown",
+  session_unknown: "unknown",
+} as const satisfies Record<PromptCacheMissReason, string>;
+
+export type PromptCacheMissGroup =
+  (typeof PROMPT_CACHE_MISS_GROUPS)[PromptCacheMissReason];
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 // Below this many reusable tokens a drop is too small to report.
@@ -104,11 +121,6 @@ export type PromptCacheMiss = {
   conversationHash: string;
   sessionHash: string;
 };
-
-type PromptCacheMissTotal = Pick<
-  PromptCacheMiss,
-  "provider" | "reason" | "isMain" | "repaidTokens"
-> & { misses: number };
 
 const hashJson = (value: unknown): bigint =>
   Bun.hash.wyhash(JSON.stringify(value) ?? "");
@@ -217,8 +229,6 @@ const sessionMissReason = (
 export const createPromptCacheTracker = () => {
   const conversations = new Map<bigint, ConversationState>();
   const sessions = new Map<bigint, SessionState>();
-  const totals = new Map<string, PromptCacheMissTotal>();
-  const since = Date.now();
 
   return {
     // The baseline is the state when the request starts, so requests that
@@ -341,28 +351,7 @@ export const createPromptCacheTracker = () => {
         sessionHash: turn.session.toString(16),
       };
       logInfo("prompt_cache_miss", miss);
-      const totalKey = `${miss.provider}:${reason}:${miss.isMain}`;
-      const total = totals.get(totalKey);
-      if (total) {
-        total.misses += 1;
-        total.repaidTokens += repaidTokens;
-      } else {
-        totals.set(totalKey, {
-          provider: miss.provider,
-          reason,
-          isMain: miss.isMain,
-          misses: 1,
-          repaidTokens,
-        });
-      }
       return miss;
     },
-
-    // Re-paid tokens since this process started, by provider, reason and
-    // main turn.
-    missTotals: () => ({
-      since,
-      totals: Array.from(totals.values(), (total) => ({ ...total })),
-    }),
   };
 };

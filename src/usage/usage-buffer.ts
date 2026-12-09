@@ -1,5 +1,6 @@
 import type { Database } from "../db";
 import {
+  CACHE_REPAID_GROUP_COLUMNS,
   type UsageBucketWrite,
   upsertUsageRows,
 } from "../db/repositories/request-usage";
@@ -24,6 +25,7 @@ const SUMMED_FIELDS = [
   "cacheReadTokens",
   "cacheWriteTokens",
   "cacheRepaidTokens",
+  ...CACHE_REPAID_GROUP_COLUMNS,
   "inputTotalTokens",
   "reasoningTokens",
   "totalTokens",

@@ -935,23 +935,6 @@ test("concurrent first turns are not compared, and a later cold turn logs and re
   const gates: ((response: Response) => void)[] = [];
   globalThis.fetch = (() =>
     new Promise<Response>((resolve) => gates.push(resolve))) as typeof fetch;
-  const admin = new Hono().route("/", adminUsageRoutes);
-  const repaidSinceStart = async (provider: string) => {
-    const body = (await (await admin.request("/dashboard")).json()) as {
-      promptCacheMisses: {
-        totals: {
-          provider: string;
-          reason: string;
-          isMain: boolean;
-          repaidTokens: number;
-        }[];
-      };
-    };
-    const main = body.promptCacheMisses.totals.filter(
-      (total) => total.provider === provider && total.isMain
-    );
-    return main.reduce((sum, t) => sum + t.repaidTokens, 0);
-  };
   const recorded = async (provider: string) => {
     await flushProxyUsage();
     const rows = await db.select().from(requestUsageBuckets);
@@ -1024,15 +1007,12 @@ test("concurrent first turns are not compared, and a later cold turn logs and re
       await finish(second, 1);
       expect(missLines()).toHaveLength(0);
 
-      const before = await repaidSinceStart(entry.provider);
       setSystemTime(new Date(Date.now() + 10 * 60_000));
       try {
         await finish(send(), 2);
       } finally {
         setSystemTime();
       }
-      const after = await repaidSinceStart(entry.provider);
-      expect(after - before).toBe(20_000);
       expect(await recorded(entry.provider)).toBe(20_000);
       const [line = "", ...rest] = missLines();
       expect(rest).toHaveLength(0);
@@ -1047,6 +1027,72 @@ test("concurrent first turns are not compared, and a later cold turn logs and re
       info.mockClear();
     }
     await flushProxyUsage();
+  } finally {
+    info.mockRestore();
+    globalThis.fetch = original;
+  }
+});
+
+test("prompt-cache misses are stored by reason for main turns and subagents", async () => {
+  const original = globalThis.fetch;
+  const info = spyOn(console, "info").mockImplementation(() => undefined);
+  globalThis.fetch = (async () =>
+    Response.json({
+      usage: {
+        input_tokens: 20_500,
+        input_tokens_details: { cache_write_tokens: 20_000 },
+      },
+    })) as typeof fetch;
+  const send = (task: string, headers: Record<string, string> = {}) =>
+    app.request("/openai/v1/responses", {
+      method: "POST",
+      headers: { "session-id": "fake-reasons-session", ...headers },
+      body: JSON.stringify({
+        instructions: "fake instructions",
+        input: [{ content: task }],
+      }),
+    });
+  const turns = async () => {
+    await (await send("fake main task")).text();
+    await (
+      await send("fake subagent task", { "x-openai-subagent": "fake" })
+    ).text();
+  };
+  try {
+    await turns();
+    setSystemTime(new Date(Date.now() + 10 * 60_000));
+    try {
+      await turns();
+    } finally {
+      setSystemTime();
+    }
+    await flushProxyUsage();
+
+    const rows = await db.select().from(requestUsageBuckets);
+    const sum = (column: keyof (typeof rows)[number]) =>
+      rows.reduce((total, row) => total + Number(row[column]), 0);
+    expect({
+      cacheRepaidTokens: sum("cacheRepaidTokens"),
+      mainExpired: sum("cacheRepaidMainExpiredTokens"),
+      sideExpired: sum("cacheRepaidSideExpiredTokens"),
+    }).toEqual({
+      cacheRepaidTokens: 20_000,
+      mainExpired: 20_000,
+      sideExpired: 20_000,
+    });
+
+    const admin = new Hono().route("/", adminUsageRoutes);
+    const dashboard = (await (await admin.request("/dashboard")).json()) as {
+      promptCacheRepaid: unknown;
+    };
+    const none = { account: 0, changed: 0, unknown: 0 };
+    expect(dashboard.promptCacheRepaid).toEqual([
+      {
+        provider: "codex",
+        main: { ...none, expired: 20_000 },
+        side: { ...none, expired: 20_000 },
+      },
+    ]);
   } finally {
     info.mockRestore();
     globalThis.fetch = original;

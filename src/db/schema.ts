@@ -142,6 +142,48 @@ export const requestUsageBuckets = sqliteTable(
     cacheRepaidTokens: integer("cache_repaid_tokens", { mode: "number" })
       .notNull()
       .default(0),
+    // Re-paid tokens by miss reason group (see PROMPT_CACHE_MISS_GROUPS), for
+    // main turns and for subagent or side requests.
+    cacheRepaidMainAccountTokens: integer("cache_repaid_main_account_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidMainExpiredTokens: integer("cache_repaid_main_expired_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidMainChangedTokens: integer("cache_repaid_main_changed_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidMainUnknownTokens: integer("cache_repaid_main_unknown_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidSideAccountTokens: integer("cache_repaid_side_account_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidSideExpiredTokens: integer("cache_repaid_side_expired_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidSideChangedTokens: integer("cache_repaid_side_changed_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    cacheRepaidSideUnknownTokens: integer("cache_repaid_side_unknown_tokens", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
     inputTotalTokens: integer("input_total_tokens", { mode: "number" }),
     reasoningTokens: integer("reasoning_tokens", { mode: "number" }),
     totalTokens: integer("total_tokens", { mode: "number" }),
