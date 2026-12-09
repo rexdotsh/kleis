@@ -165,7 +165,14 @@ export const refreshCodexModelIds = (force = false): Promise<void> => {
         if (!ids) {
           throw new Error("models.dev openai-codex list is malformed or empty");
         }
-        codexModelIds = ids;
+        // Keeping the same set keeps the catalogs built from it cached.
+        const current = codexModelIds;
+        if (
+          current?.size !== ids.size ||
+          [...ids].some((id) => !current.has(id))
+        ) {
+          codexModelIds = ids;
+        }
       })
       .catch((error: unknown) => {
         logWarn("models_dev_codex_list_refresh_failed", errorLogFields(error));
