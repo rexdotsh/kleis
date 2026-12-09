@@ -63,8 +63,12 @@ const isTextBlock = (
   block.type === "text" &&
   typeof block.text === "string";
 
+// Anthropic reads a null cache_control as none.
+const hasCacheControl = (block: JsonObject): boolean =>
+  block.cache_control !== undefined && block.cache_control !== null;
+
 const withCacheControl = (block: unknown, control: unknown): unknown =>
-  isObjectRecord(block) && block.cache_control === undefined
+  isObjectRecord(block) && !hasCacheControl(block)
     ? { ...block, cache_control: control }
     : block;
 
@@ -98,7 +102,7 @@ const withoutClaudeBillingLine = (payload: JsonObject): JsonObject => {
     changed = true;
     if (text?.trim()) {
       system.push({ ...block, text });
-    } else if (block.cache_control === undefined) {
+    } else if (!hasCacheControl(block)) {
       continue;
     } else if (system.length > 0) {
       system.push(withCacheControl(system.pop(), block.cache_control));

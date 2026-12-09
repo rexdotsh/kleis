@@ -2194,6 +2194,20 @@ test("a breakpoint on a dropped billing block moves to the prefix before it", as
       { tools, system: [cached(rules), billing(breakpoint)] },
       { lastTool: false, system: [false, true] },
     ],
+    [
+      {
+        tools: [...tools.slice(0, -1), { ...tools[1], cache_control: null }],
+        system: [billing(breakpoint), rules],
+      },
+      { lastTool: true, system: [false, false] },
+    ],
+    [
+      {
+        tools,
+        system: [{ ...rules, cache_control: null }, billing(breakpoint)],
+      },
+      { lastTool: false, system: [false, true] },
+    ],
   ] as const) {
     const forwarded = await forwardClaude(
       JSON.stringify({
@@ -2207,8 +2221,8 @@ test("a breakpoint on a dropped billing block moves to the prefix before it", as
       system: { cache_control?: unknown }[];
     };
     expect({
-      lastTool: body.tools.at(-1)?.cache_control !== undefined,
-      system: body.system.map((block) => block.cache_control !== undefined),
+      lastTool: Boolean(body.tools.at(-1)?.cache_control),
+      system: body.system.map((block) => Boolean(block.cache_control)),
     }).toEqual(expected);
     expect(forwarded.ttls).toEqual(["1h"]);
   }
