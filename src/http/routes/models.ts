@@ -5,7 +5,7 @@ import { findActiveApiKeyByModelsDiscoveryToken } from "../../db/repositories/ap
 import { listConfiguredProviders } from "../../db/repositories/provider-accounts";
 import {
   buildProxyModelsRegistry,
-  fetchModelsDevRegistry,
+  fetchModelsDevCatalog,
 } from "../../domain/models/models-dev";
 import { createEtag, respondWithEtag } from "../utils/etag";
 import {
@@ -32,7 +32,7 @@ type Catalog = { body: string; etag: string };
 // keyed by every input of the build, and a registry refresh replaces the
 // upstream object, which drops its catalogs.
 const MAX_CACHED_CATALOGS = 16;
-const catalogsByRegistry = new WeakMap<object, Map<string, Catalog>>();
+const catalogsByUpstream = new WeakMap<object, Map<string, Catalog>>();
 
 const rejectUnauthorizedRefresh = (context: Context): Response | null => {
   if (!shouldForceRefreshModelsRegistry(new URL(context.req.url))) {
@@ -85,8 +85,8 @@ const buildRegistryForRequest = async (
 ) => {
   const requestUrl = resolveExternalRequestUrl(context.req.raw);
   const forceRefresh = shouldForceRefreshModelsRegistry(requestUrl);
-  const [upstreamRegistry, configuredProviders] = await Promise.all([
-    fetchModelsDevRegistry({ forceRefresh }),
+  const [upstream, configuredProviders] = await Promise.all([
+    fetchModelsDevCatalog({ forceRefresh }),
     listConfiguredProviders(db),
   ]);
 
@@ -97,16 +97,17 @@ const buildRegistryForRequest = async (
     apiKeyScopes?.providerScopes ?? null,
     apiKeyScopes?.modelScopes ?? null,
   ]);
-  let catalogs = catalogsByRegistry.get(upstreamRegistry);
+  let catalogs = catalogsByUpstream.get(upstream);
   if (!catalogs) {
     catalogs = new Map();
-    catalogsByRegistry.set(upstreamRegistry, catalogs);
+    catalogsByUpstream.set(upstream, catalogs);
   }
   let catalog = catalogs.get(cacheKey);
   if (!catalog) {
     const body = JSON.stringify(
       buildProxyModelsRegistry({
-        upstreamRegistry,
+        upstreamRegistry: upstream.registry,
+        codexModelIds: upstream.codexModelIds,
         baseOrigin,
         configuredProviders,
         ...(apiKeyScopes ? { apiKeyScopes } : {}),

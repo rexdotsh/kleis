@@ -12,6 +12,8 @@ process.env.ADMIN_TOKEN = "test-admin-token";
 
 const { db } = await import("../../src/db");
 const { modelsRoutes } = await import("../../src/http/routes/models");
+const { refreshCodexModelIds } =
+  await import("../../src/domain/models/models-dev");
 const { createApiKey, updateApiKey } =
   await import("../../src/db/repositories/api-keys");
 const { upsertProviderAccount } =
@@ -39,8 +41,10 @@ afterAll(() => {
 
 test("public models discovery cannot force a new upstream fetch", async () => {
   let fetchCount = 0;
-  globalThis.fetch = ((_url, init) => {
-    fetchCount++;
+  globalThis.fetch = ((url, init) => {
+    if (String(url) === "https://models.dev/api.json") {
+      fetchCount++;
+    }
     expect(init?.signal).toBeInstanceOf(AbortSignal);
     return Promise.resolve(
       Response.json({ anthropic: { id: "anthropic", models: {} } })
@@ -88,7 +92,7 @@ const serveUpstream = (claudeName: string) => {
         },
         openai: {
           id: "openai",
-          models: { "gpt-6": { id: "gpt-6", name: "GPT Fake" } },
+          models: { "gpt-6-fake": { id: "gpt-6-fake", name: "GPT Fake" } },
         },
       })
     )) as typeof fetch;
@@ -188,7 +192,7 @@ test("one key's ETag never revalidates another key's catalog", async () => {
     claudeEtag
   );
   expect(codexWithClaudeEtag.status).toBe(200);
-  expect(await kleisModelIds(codexWithClaudeEtag)).toEqual(["gpt-6"]);
+  expect(await kleisModelIds(codexWithClaudeEtag)).toEqual(["gpt-6-fake"]);
 
   const claudeWithCodexEtag = await requestScoped(
     claudeKey.modelsDiscoveryToken,
@@ -199,3 +203,89 @@ test("one key's ETag never revalidates another key's catalog", async () => {
     "anthropic/claude-fake",
   ]);
 });
+
+const modes = (...names: string[]) => ({
+  experimental: { modes: Object.fromEntries(names.map((name) => [name, {}])) },
+});
+const openai = {
+  id: "openai",
+  models: {
+    "gpt-6.2-sol": modes("fast", "flex", "ultrafast"),
+    "gpt-6.1-terra": modes("fast", "flex", "ultrafast"),
+    "gpt-6.2-sol-healthcare": modes("fast"),
+  },
+};
+const codexList = {
+  id: "openai-codex",
+  models: {
+    "gpt-6.2-sol": {
+      id: "gpt-6.2-sol",
+      type: "chat",
+      ...modes("fast", "ultrafast"),
+    },
+    "gpt-6.1-terra": { id: "gpt-6.1-terra", type: "chat", ...modes("fast") },
+    "gpt-image-2": { id: "gpt-image-2", type: "image" },
+  },
+};
+const listedCatalog = {
+  "gpt-6.2-sol": ["fast", "ultrafast"],
+  "gpt-6.1-terra": ["fast"],
+};
+
+const requestCodexCatalog = (refresh = false) =>
+  app.request(
+    `http://localhost/api/${codexKey.modelsDiscoveryToken}/api.json${refresh ? "?refresh=1" : ""}`,
+    refresh ? { headers: { Authorization: "Bearer test-admin-token" } } : {}
+  );
+const refreshWithList = (list: () => Promise<Response>) => {
+  globalThis.fetch = ((url) =>
+    String(url).endsWith("/openai-codex.json")
+      ? list()
+      : Promise.resolve(Response.json({ openai }))) as typeof fetch;
+  return requestCodexCatalog(true);
+};
+const offered = async (response: Response) => {
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as {
+    kleis: { models: Record<string, ReturnType<typeof modes>> };
+  };
+  return Object.fromEntries(
+    Object.entries(body.kleis.models).map(([id, model]) => [
+      id,
+      Object.keys(model.experimental.modes),
+    ])
+  );
+};
+
+test("catalog requests don't wait for models.dev's ChatGPT plan list", async () => {
+  let deliverList: (response: Response) => void = () => undefined;
+  const pending = await refreshWithList(
+    () => new Promise((resolve) => (deliverList = resolve))
+  );
+  expect(pending.status).toBe(200);
+
+  deliverList(Response.json(codexList));
+  await refreshCodexModelIds();
+  expect(await offered(await requestCodexCatalog())).toEqual(listedCatalog);
+});
+
+test.each([
+  [
+    "malformed",
+    () =>
+      Response.json({
+        id: "openai-codex",
+        models: { "unrelated-wrapper-key": { type: "chat" } },
+      }),
+  ],
+  ["failed", () => new Response("down", { status: 503 })],
+])(
+  "a %s ChatGPT plan list refresh keeps the last good list",
+  async (_name, badList) => {
+    await refreshWithList(() => Promise.resolve(Response.json(codexList)));
+    await refreshCodexModelIds();
+    await refreshWithList(() => Promise.resolve(badList()));
+    await refreshCodexModelIds();
+    expect(await offered(await requestCodexCatalog())).toEqual(listedCatalog);
+  }
+);
