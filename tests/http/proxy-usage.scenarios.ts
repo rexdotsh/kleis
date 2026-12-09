@@ -1318,6 +1318,58 @@ test("100 identical Claude 429s do not flood the logs or change client responses
   }
 });
 
+test("Claude Code version rejections tell the client to update Kleis", async () => {
+  const originalFetch = globalThis.fetch;
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  // Messages Claude Code 2.1.337 recognizes as a version rejection.
+  const cases = [
+    {
+      message:
+        "Claude Code 2.1.245 does not support this model; version 2.1.251 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.",
+      details: { error_code: "claude_code_version_too_old" },
+      required: "2.1.251 or newer",
+    },
+    {
+      message:
+        "Claude Code 2.1.330 or later is required for your organization. Run 'claude update'.",
+      required: "2.1.330 or newer",
+    },
+  ];
+  try {
+    for (const { message, details, required } of cases) {
+      globalThis.fetch = (() =>
+        Promise.resolve(
+          Response.json(
+            {
+              type: "error",
+              error: { type: "invalid_request_error", message, details },
+            },
+            { status: 400 }
+          )
+        )) as typeof fetch;
+      const response = await request();
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as {
+        error: { message: string; details: unknown };
+      };
+      expect(body.error.details).toEqual({
+        error_code: "claude_code_version_too_old",
+      });
+      expect(body.error.message).toContain(required);
+      expect(body.error.message).toContain("Update Kleis");
+      expect(body.error.message).not.toContain("claude update");
+    }
+    expect(JSON.parse(String(warn.mock.calls[0]?.[0]))).toMatchObject({
+      event: "proxy_upstream_response_failed",
+      status: 400,
+      errorCode: "claude_code_version_too_old",
+    });
+  } finally {
+    warn.mockRestore();
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("exhausted 429s expose only the blocking window's reset and account", async () => {
   const originalFetch = globalThis.fetch;
   const now = Math.floor(Date.now() / 1000) * 1000;

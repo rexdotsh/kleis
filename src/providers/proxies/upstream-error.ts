@@ -4,6 +4,7 @@ const ERROR_CODES = new Set([
   "api_error",
   "authentication_error",
   "billing_error",
+  "claude_code_version_too_old",
   "content_filter",
   "context_length_exceeded",
   "insufficient_quota",
@@ -36,9 +37,10 @@ export const readUpstreamErrorFields = (
     : isObjectRecord(response?.error)
       ? response.error
       : null;
+  const details = isObjectRecord(error?.details) ? error.details : null;
   return {
     errorType: readErrorCode(error?.type),
-    errorCode: readErrorCode(error?.code ?? body?.code),
+    errorCode: readErrorCode(error?.code ?? body?.code ?? details?.error_code),
   };
 };
 
