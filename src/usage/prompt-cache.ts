@@ -1,5 +1,7 @@
 import type { Provider } from "../db/schema";
 import {
+  isCodexContinuation,
+  isCodexInstructionItem,
   readCodexSessionHeader,
   transformCodexRequestBody,
 } from "../providers/proxies/codex-proxy";
@@ -58,7 +60,8 @@ export type PromptCacheRequest = {
   provider: Provider;
   apiKeyId: string;
   model: string;
-  system: bigint;
+  // Null when a Codex continuation inherits its instructions upstream.
+  system: bigint | null;
   tools: bigint;
   ttlMs: number;
   isMain: boolean;
@@ -115,10 +118,7 @@ const firstItem = (
   include: (item: unknown) => boolean = () => true
 ): unknown => (Array.isArray(items) ? items.find(include) : items);
 
-const isCodexInstruction = (item: unknown): boolean =>
-  isObjectRecord(item) && (item.role === "system" || item.role === "developer");
-
-const isCodexTask = (item: unknown): boolean => !isCodexInstruction(item);
+const isCodexTask = (item: unknown): boolean => !isCodexInstructionItem(item);
 
 // A conversation is one session's turns with the same model, system prompt,
 // tools and first task item, so subagents and side requests in that session
@@ -150,16 +150,15 @@ export const readPromptCacheRequest = (
   }
 
   const sessionHash = hashJson([input.apiKeyId, provider, session]);
-  const system = hashJson(
-    claude
-      ? body.system
-      : [
-          body.instructions,
+  const system = claude
+    ? hashJson(body.system)
+    : isCodexContinuation(body)
+      ? null
+      : hashJson(
           Array.isArray(body.input)
-            ? body.input.filter(isCodexInstruction)
-            : null,
-        ]
-  );
+            ? body.input.filter(isCodexInstructionItem)
+            : null
+        );
   const tools = hashJson(body.tools);
   const requestClass = input.headers.get(CLAUDE_CODE_REQUEST_CLASS_HEADER);
   return {
@@ -205,7 +204,12 @@ const sessionMissReason = (
   if (previous.providerAccountId !== providerAccountId)
     return "account_changed";
   if (previous.model !== turn.model) return "model_changed";
-  if (previous.system !== turn.system) return "system_changed";
+  if (
+    previous.system !== null &&
+    turn.system !== null &&
+    previous.system !== turn.system
+  )
+    return "system_changed";
   if (previous.tools !== turn.tools) return "tools_changed";
   return "session_unknown";
 };
@@ -270,7 +274,7 @@ export const createPromptCacheTracker = () => {
           ...state,
           conversation: turn.conversation,
           model: turn.model,
-          system: turn.system,
+          system: turn.system ?? previousSession?.system ?? null,
           tools: turn.tools,
         });
       }

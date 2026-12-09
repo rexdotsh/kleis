@@ -191,6 +191,31 @@ test("a turn that reads far less than the previous turn cached is reported only 
       { reason: "system_changed" },
     ],
     [
+      "a Codex continuation that inherits its instructions",
+      [
+        codex(codexUsage(20_000), { instructions: undefined }),
+        codex(codexUsage(0), {
+          instructions: undefined,
+          previous_response_id: "resp_fake",
+          input: [{ type: "message", role: "user", content: "next" }],
+        }),
+      ],
+      { reason: "session_unknown" },
+    ],
+    [
+      "a Codex instruction change after a continuation",
+      [
+        codex(codexUsage(20_000)),
+        codex(codexUsage(20_000), {
+          instructions: undefined,
+          previous_response_id: "resp_fake",
+          input: [{ type: "message", role: "user", content: "next" }],
+        }),
+        codex(codexUsage(0), { instructions: "Other instructions." }),
+      ],
+      { reason: "system_changed" },
+    ],
+    [
       "a tools change in the session",
       [claude(warm), claude(cold, { tools: [{ name: "write" }] })],
       { reason: "tools_changed" },
