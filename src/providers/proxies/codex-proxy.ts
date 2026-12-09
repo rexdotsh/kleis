@@ -105,14 +105,40 @@ export const mergeHeaderValue = (
   headers.set(name, values.join(","));
 };
 
-const hasInstructionContext = (body: JsonObject): boolean =>
-  Boolean(trimString(body.instructions)) ||
-  (Array.isArray(body.input) &&
-    body.input.some(
-      (item) =>
-        isObjectRecord(item) &&
-        (item.role === "system" || item.role === "developer")
-    ));
+const isInstructionItem = (item: unknown): boolean =>
+  isObjectRecord(item) && (item.role === "system" || item.role === "developer");
+
+// GPT-6.2 models never cache top-level `instructions`, so they lead `input` as
+// a developer message, as Codex and OpenCode send them. Requests without any
+// instruction context get the bundled defaults. A continuation already holds
+// the previous request's instructions.
+// https://github.com/openai/codex/issues/62312
+// https://github.com/anomalyco/opencode/blob/7d1900c27b1e838970d1c8360990ef7bde981236/packages/ai/src/protocols/open-responses.ts#L776-L786
+const withInstructionMessage = (bodyJson: JsonObject): JsonObject => {
+  const { instructions, ...body } = bodyJson;
+  if (trimString(body.previous_response_id)) {
+    return body;
+  }
+  const input =
+    typeof body.input === "string"
+      ? [{ type: "message", role: "user", content: body.input }]
+      : Array.isArray(body.input)
+        ? body.input
+        : [];
+  const content =
+    typeof instructions === "string" && instructions.trim()
+      ? instructions
+      : input.some(isInstructionItem)
+        ? null
+        : CODEX_DEFAULT_INSTRUCTIONS;
+  if (content === null) {
+    return body;
+  }
+  return {
+    ...body,
+    input: [{ type: "message", role: "developer", content }, ...input],
+  };
+};
 
 export const transformCodexBodyJson = (
   bodyJson: unknown,
@@ -135,11 +161,7 @@ export const transformCodexBodyJson = (
   } = bodyJson;
 
   return {
-    ...body,
-    // Requests without any instruction context get the bundled defaults.
-    ...(hasInstructionContext(body)
-      ? {}
-      : { instructions: CODEX_DEFAULT_INSTRUCTIONS }),
+    ...withInstructionMessage(body),
     store: false,
     ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
   };
@@ -177,7 +199,7 @@ const transformCodexCompactionBodyJson = (
   if (promptCacheKey) {
     compactBody.prompt_cache_key = promptCacheKey;
   }
-  return compactBody;
+  return withInstructionMessage(compactBody);
 };
 
 export const transformCodexRequestBody = (

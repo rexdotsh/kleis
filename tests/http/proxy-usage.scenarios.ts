@@ -229,8 +229,13 @@ test("compressed bodies are decoded for validation and only large Codex bodies a
     };
     return Response.json({ output: [] });
   }) as typeof fetch;
-  const small = JSON.stringify({ model: "gpt-fake", input: "hi" });
-  const large = JSON.stringify({ model: "gpt-fake", input: "x".repeat(2e6) });
+  const codexBody = (content: string) =>
+    JSON.stringify({
+      model: "gpt-fake",
+      input: [{ type: "message", role: "developer", content }],
+    });
+  const small = codexBody("hi");
+  const large = codexBody("x".repeat(2e6));
   const claude = JSON.stringify({ model: "claude-fake", messages: [] });
   const bodies: string[] = [];
   try {
@@ -530,10 +535,10 @@ test("Codex compaction keeps tools and generation settings but drops response-on
     forwarded = JSON.parse(String(init?.body));
     return Response.json({ object: "response.compaction", output: [] });
   }) as typeof fetch;
+  const user = { role: "user", content: "compact this" };
   const kept = {
     model: "gpt-fake",
-    input: [{ role: "user", content: "compact this" }],
-    instructions: "Keep context",
+    input: [user],
     tools: [{ type: "function", name: "read", parameters: {} }],
     parallel_tool_calls: true,
     reasoning: { effort: "high", summary: "auto" },
@@ -545,6 +550,7 @@ test("Codex compaction keeps tools and generation settings but drops response-on
       method: "POST",
       body: JSON.stringify({
         ...kept,
+        instructions: "Keep context",
         stream: true,
         store: true,
         client_metadata: { source: "fake" },
@@ -552,7 +558,13 @@ test("Codex compaction keeps tools and generation settings but drops response-on
     });
     expect(response.status).toBe(200);
     await response.text();
-    expect(forwarded).toEqual(kept);
+    expect(forwarded).toEqual({
+      ...kept,
+      input: [
+        { type: "message", role: "developer", content: "Keep context" },
+        user,
+      ],
+    });
     await flushProxyUsage();
   } finally {
     globalThis.fetch = original;
@@ -583,7 +595,10 @@ test("Codex drops the cache lifetime fields the ChatGPT backend rejects", async 
       });
       expect(response.status).toBe(200);
       await response.text();
-      expect(forwarded.input).toEqual([{ role: "user", content: "hi" }]);
+      expect(forwarded.input).toEqual([
+        { type: "message", role: "developer", content: "Keep context" },
+        { role: "user", content: "hi" },
+      ]);
       expect(forwarded).not.toHaveProperty("prompt_cache_retention");
       expect(forwarded).not.toHaveProperty("prompt_cache_options");
     }
@@ -742,20 +757,36 @@ test("Codex keeps client request, thread, user-agent and beta headers", async ()
   }
 });
 
-test("Codex instruction context passes through unchanged and only missing context gets the defaults", async () => {
+test("Codex instructions lead the input as a developer message", async () => {
   const original = globalThis.fetch;
   let forwarded: unknown = null;
   globalThis.fetch = (async (_input, init) => {
     forwarded = JSON.parse(String(init?.body));
     return Response.json({ output: [] });
   }) as typeof fetch;
+  const developer = (content: string) => ({
+    type: "message",
+    role: "developer",
+    content,
+  });
   const user = { role: "user", content: "hi" };
   try {
-    for (const [body, instructions] of [
-      [{ input: [{ role: "developer", content: " Base " }, user] }, undefined],
-      [{ input: [user, { role: "system", content: "sys" }] }, undefined],
-      [{ instructions: "  Keep it short  ", input: [user] }, undefined],
-      [{ input: [user] }, CODEX_DEFAULT_INSTRUCTIONS],
+    for (const [body, input] of [
+      [
+        { instructions: "  Keep it short  ", input: [user] },
+        [developer("  Keep it short  "), user],
+      ],
+      [
+        { input: "hi" },
+        [
+          developer(CODEX_DEFAULT_INSTRUCTIONS),
+          { type: "message", role: "user", content: "hi" },
+        ],
+      ],
+      [
+        { input: [{ role: "system", content: "sys" }, user] },
+        [{ role: "system", content: "sys" }, user],
+      ],
     ] as const) {
       const response = await app.request("/openai/v1/responses", {
         method: "POST",
@@ -763,12 +794,7 @@ test("Codex instruction context passes through unchanged and only missing contex
       });
       expect(response.status).toBe(200);
       await response.text();
-      expect(forwarded).toEqual({
-        model: "gpt-fake",
-        ...body,
-        ...(instructions ? { instructions } : {}),
-        store: false,
-      });
+      expect(forwarded).toEqual({ model: "gpt-fake", input, store: false });
     }
     await flushProxyUsage();
   } finally {

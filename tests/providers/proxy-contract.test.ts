@@ -270,8 +270,8 @@ describe("proxy contract: codex", () => {
     });
     const bodyJson = {
       model: "gpt-5-codex",
-      instructions: "Keep responses concise",
       input: [
+        { role: "developer", content: "Keep responses concise" },
         {
           role: "user",
           content: [{ type: "input_text", text: "hello" }],
@@ -413,8 +413,14 @@ describe("proxy contract: codex", () => {
     expect(headers.get("accept")).toBe("application/json");
     expect(JSON.parse(result.bodyText)).toEqual({
       model: bodyJson.model,
-      input: bodyJson.input,
-      instructions: bodyJson.instructions,
+      input: [
+        {
+          type: "message",
+          role: "developer",
+          content: bodyJson.instructions,
+        },
+        ...bodyJson.input,
+      ],
       prompt_cache_key: "kleis_compaction_key",
     });
 

@@ -153,12 +153,9 @@ export const readPromptCacheRequest = (
   const system = hashJson(
     claude
       ? body.system
-      : [
-          body.instructions,
-          Array.isArray(body.input)
-            ? body.input.filter(isCodexInstruction)
-            : null,
-        ]
+      : Array.isArray(body.input)
+        ? body.input.filter(isCodexInstruction)
+        : null
   );
   const tools = hashJson(body.tools);
   const requestClass = input.headers.get(CLAUDE_CODE_REQUEST_CLASS_HEADER);
