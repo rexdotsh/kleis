@@ -63,6 +63,9 @@ export type PromptCacheRequest = {
   ttlMs: number;
   isMain: boolean;
   isClassifiedMain: boolean;
+  // Chained hashes of each message so far, kept only for Claude requests
+  // without a session header.
+  history: bigint[] | null;
 };
 
 type ConversationState = {
@@ -71,6 +74,8 @@ type ConversationState = {
   ttlMs: number;
   compacted: boolean;
   at: number;
+  // How many messages the turn had and the chained hash of the last.
+  history: { length: number; hash: bigint } | null;
 };
 
 type SessionState = ConversationState &
@@ -123,8 +128,7 @@ const isCodexTask = (item: unknown): boolean => !isCodexInstruction(item);
 // Pi moves its breakpoint to the newest message and sends a lone text block as
 // a string once it no longer carries one, so neither changes the hash.
 // https://github.com/earendil-works/pi/blob/31e801b2da2f006fd438de2623228bd31f34134d/packages/ai/src/api/anthropic-messages.ts#L1682-L1707
-const hashClaudeFirstMessage = (messages: unknown): bigint => {
-  const message = firstItem(messages);
+const hashClaudeMessage = (message: unknown): bigint => {
   const normalized =
     isObjectRecord(message) && typeof message.content === "string"
       ? { ...message, content: [{ type: "text", text: message.content }] }
@@ -133,6 +137,31 @@ const hashClaudeFirstMessage = (messages: unknown): bigint => {
     JSON.stringify(normalized, (key, value: unknown) =>
       key === "cache_control" ? undefined : value
     ) ?? ""
+  );
+};
+
+const hashClaudeHistory = (messages: unknown): bigint[] => {
+  const hashes: bigint[] = [];
+  let hash = 0n;
+  for (const message of Array.isArray(messages) ? messages : []) {
+    hash = Bun.hash.wyhash(`${hash}:${hashClaudeMessage(message)}`);
+    hashes.push(hash);
+  }
+  return hashes;
+};
+
+// A turn without a session header continues an earlier one only when its
+// messages start with all of that turn's messages.
+const extendsHistory = (
+  request: PromptCacheRequest,
+  state: ConversationState | undefined
+): boolean => {
+  if (!request.history || !state) {
+    return true;
+  }
+  return (
+    state.history !== null &&
+    request.history[state.history.length - 1] === state.history.hash
   );
 };
 
@@ -176,8 +205,9 @@ export const readPromptCacheRequest = (
         ]
   );
   const tools = hashJson(body.tools);
+  const history = claude && !session ? hashClaudeHistory(body.messages) : null;
   const first = claude
-    ? hashClaudeFirstMessage(body.messages)
+    ? hashClaudeMessage(firstItem(body.messages))
     : hashJson(firstItem(body.input, isCodexTask));
   // Pi sends no session header to Anthropic, so a Claude conversation
   // without one is its own session, keyed by what starts it.
@@ -207,6 +237,7 @@ export const readPromptCacheRequest = (
     isMain:
       (requestClass ?? "main") === "main" &&
       !SUBAGENT_HEADERS.some((name) => input.headers.has(name)),
+    history,
   };
 };
 
@@ -245,17 +276,20 @@ export const createPromptCacheTracker = () => {
   return {
     // The baseline is the state when the request starts, so requests that
     // run at the same time never count as reuse for each other.
-    begin: (
-      request: PromptCacheRequest,
-      now = Date.now()
-    ): PromptCacheTurn => ({
-      ...request,
-      startedAt: now,
-      previous: conversations.get(request.conversation),
-      previousSession: request.isMain
+    begin: (request: PromptCacheRequest, now = Date.now()): PromptCacheTurn => {
+      const previous = conversations.get(request.conversation);
+      const previousSession = request.isMain
         ? sessions.get(request.session)
-        : undefined,
-    }),
+        : undefined;
+      return {
+        ...request,
+        startedAt: now,
+        previous: extendsHistory(request, previous) ? previous : undefined,
+        previousSession: extendsHistory(request, previousSession)
+          ? previousSession
+          : undefined,
+      };
+    },
 
     // Reports a miss when a turn reads under half of what the previous turn
     // of its conversation left cached. A main turn that starts a new
@@ -278,6 +312,10 @@ export const createPromptCacheTracker = () => {
         ttlMs: turn.ttlMs,
         compacted,
         at: now,
+        history: turn.history && {
+          length: turn.history.length,
+          hash: turn.history.at(-1) ?? 0n,
+        },
       };
       if (contextTokens >= MIN_REUSABLE_TOKENS) {
         remember(conversations, turn.conversation, state);

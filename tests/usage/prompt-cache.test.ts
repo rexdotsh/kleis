@@ -315,6 +315,24 @@ test("a turn that reads far less than the previous turn cached is reported only 
       { reason: "unknown", isMain: true, repaidTokens: 20_000 },
     ],
     [
+      "Claude conversations without a session header that only open alike",
+      [
+        claude(warm, {}, { headers: {} }),
+        claude(
+          cold,
+          {
+            messages: [
+              history[0],
+              { role: "assistant", content: "other" },
+              { role: "user", content: "elsewhere" },
+            ],
+          },
+          { headers: {}, account: "account-2" }
+        ),
+      ],
+      null,
+    ],
+    [
       "conversations sharing only a prompt_cache_key",
       [
         codex(
