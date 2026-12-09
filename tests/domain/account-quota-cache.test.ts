@@ -11,6 +11,7 @@ import {
 import type { Database } from "../../src/db";
 import type { ProviderAccountRecord } from "../../src/db/repositories/provider-accounts";
 import {
+  getCachedProviderAccountQuota,
   listProviderAccountQuotas,
   peekProviderAccountQuotas,
   recordClaudeExtraUsage,
@@ -18,6 +19,7 @@ import {
   setAccountSnapshotStore,
 } from "../../src/domain/providers/provider-account-tracking";
 import {
+  readClaudeExtraUsageInUse,
   readClaudeLiveLimits,
   readCodexLiveLimits,
   readCodexLiveLimitsEvent,
@@ -310,6 +312,18 @@ describe("limits from proxied traffic", () => {
     expect(polled.get(account.id)).toMatchObject({
       source: "poll",
       data: { subscription: { fiveHour: { utilization: 10 } } },
+    });
+  });
+
+  test("a Claude response that reports only extra-usage billing flags an account with no limits yet", () => {
+    const account = claudeAccount();
+    const headers = new Headers({
+      "anthropic-ratelimit-unified-overage-in-use": "true",
+    });
+    recordProviderAccountLiveLimits(account, readClaudeLiveLimits(headers));
+    recordClaudeExtraUsage(account, readClaudeExtraUsageInUse(headers));
+    expect(getCachedProviderAccountQuota(account)?.data).toMatchObject({
+      extraUsageSeenAt: Date.now(),
     });
   });
 

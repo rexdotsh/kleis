@@ -1040,24 +1040,40 @@ export const recordProviderAccountLiveLimits = (
   }
 };
 
-// Runs after the response's live limits, which create the cache entry this
-// updates. Memory and buffered snapshots only.
+// Memory and buffered snapshots only.
 export const recordClaudeExtraUsage = (
   account: ProviderAccountRecord,
   inUse: boolean | null
 ): void => {
-  if (inUse === null || !isTrackingAccount(account)) return;
+  if (
+    inUse === null ||
+    !isTrackingAccount(account) ||
+    account.provider !== "claude"
+  ) {
+    return;
+  }
   const key = quotaKey(account);
-  const entry = cache.get(key);
-  const data = entry?.quota.data;
-  if (!entry || data?.provider !== "claude") return;
+  const now = Date.now();
+  const credential = credentialBinding(account);
+  const cached = cache.get(key);
+  const entry = cached?.credential === credential ? cached : undefined;
+  const data: ClaudeTrackingData =
+    entry?.quota.data.provider === "claude"
+      ? entry.quota.data
+      : { provider: "claude" };
   if (!inUse && data.extraUsageSeenAt === undefined) return;
   const { extraUsageSeenAt: _cleared, ...rest } = data;
   const quota: AccountQuota = {
-    ...entry.quota,
-    data: inUse ? { ...rest, extraUsageSeenAt: Date.now() } : rest,
+    ...(entry?.quota ?? {
+      fetchedAt: now,
+      error: null,
+      errorStatus: null,
+      source: "traffic",
+    }),
+    data: inUse ? { ...rest, extraUsageSeenAt: now } : rest,
   };
-  cache.set(key, { ...entry, quota });
+  // A new entry leaves the next read due, as live limits do without a poll.
+  cache.set(key, { quota, credential, expiresAt: entry?.expiresAt ?? now });
   snapshots?.recordQuota(account, quota, quotaSignature(quota.data));
 };
 
