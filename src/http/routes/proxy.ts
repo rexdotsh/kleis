@@ -7,8 +7,7 @@ import {
   MISSING_PROVIDER_ACCOUNT_ID,
 } from "../../db/repositories/request-usage";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
-import type { Provider } from "../../db/schema";
-import { isKnownModelId } from "../../domain/models/models-dev";
+import { modelLogLabel } from "../../domain/models/models-dev";
 import { recordProviderAccountLiveLimits } from "../../domain/providers/provider-account-tracking";
 import {
   findPinnedProviderAccounts,
@@ -99,10 +98,6 @@ const createCodexSseHeaderTimeout = (): {
 const usageBuffer = createUsageBuffer(db);
 const promptCacheTracker = createPromptCacheTracker();
 const failureLogger = createFailureLogger();
-
-// Model IDs are client input, so only ones Kleis serves are logged.
-const modelLogLabel = (provider: Provider, model: string): string | null =>
-  !model ? null : isKnownModelId(provider, model) ? model : "other";
 
 const logUpstreamFailure = (input: {
   route: ProxyRoute;

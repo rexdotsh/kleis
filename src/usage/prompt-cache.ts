@@ -1,4 +1,5 @@
 import type { Provider } from "../db/schema";
+import { modelLogLabel } from "../domain/models/models-dev";
 import {
   isCodexContinuation,
   isCodexInstructionItem,
@@ -344,10 +345,12 @@ export const createPromptCacheTracker = () => {
         apiKeyId,
         providerAccountId,
         previousProviderAccountId,
+        model,
         ...fields
       } = miss;
       logInfo("prompt_cache_miss", {
         ...fields,
+        model: modelLogLabel(miss.provider, model),
         apiKeyIdHash: hashLogId(apiKeyId),
         providerAccountIdHash: hashLogId(providerAccountId),
         previousProviderAccountIdHash: hashLogId(previousProviderAccountId),

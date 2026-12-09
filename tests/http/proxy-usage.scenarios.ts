@@ -1287,6 +1287,51 @@ for (const [provider, path] of [
       }
     }
   );
+
+  test(`${provider} prompt-cache miss logs an unknown model as "other"`, async () => {
+    const original = globalThis.fetch;
+    const info = spyOn(console, "info").mockImplementation(() => undefined);
+    const cold =
+      provider === "claude"
+        ? { usage: { input_tokens: 500, cache_creation_input_tokens: 20_000 } }
+        : {
+            usage: {
+              input_tokens: 20_500,
+              input_tokens_details: { cache_write_tokens: 20_000 },
+            },
+          };
+    globalThis.fetch = (async () => Response.json(cold)) as typeof fetch;
+    const send = async () =>
+      (
+        await app.request(path, {
+          method: "POST",
+          headers: {
+            [provider === "claude" ? "x-claude-code-session-id" : "session-id"]:
+              `fake-${provider}-leak-session`,
+            "x-test-model":
+              "fake-sk-ant-oat01-FAKE0123456789 fake.user@example.com",
+          },
+          body: JSON.stringify(
+            provider === "claude"
+              ? { messages: [{ role: "user", content: "fake task" }] }
+              : { input: [{ content: "fake task" }] }
+          ),
+        })
+      ).text();
+    try {
+      await send();
+      await send();
+      const lines = info.mock.calls
+        .map((call) => String(call[0]))
+        .filter((line) => line.includes('"prompt_cache_miss"'));
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0] ?? "")).toMatchObject({ model: "other" });
+      expect(lines[0]).not.toMatch(/FAKE0123|fake\.user/);
+    } finally {
+      info.mockRestore();
+      globalThis.fetch = original;
+    }
+  });
 }
 
 test("Codex streaming HTTP errors without content-type retain bytes and log safe metadata once", async () => {
@@ -1355,19 +1400,28 @@ test("thrown upstream failures reach the global error handler exactly once", asy
   }
 });
 
-test("100 identical Claude 429s do not flood the logs or change client responses", async () => {
+test("100 Claude 429s with varying error codes do not flood the logs or change client responses", async () => {
   const originalFetch = globalThis.fetch;
   const log = spyOn(console, "info").mockImplementation(() => undefined);
-  const body = {
+  const codes = [
+    "rate_limit_exceeded",
+    "rate_limit_error",
+    "overloaded_error",
+    "api_error",
+    "server_error",
+    "timeout_error",
+  ];
+  const body = (index: number) => ({
     error: {
       type: "rate_limit_error",
-      code: "rate_limit_exceeded",
+      code: codes[index % codes.length],
       message: "Rate limited",
     },
-  };
+  });
+  let sent = 0;
   globalThis.fetch = (() =>
     Promise.resolve(
-      Response.json(body, {
+      Response.json(body(sent++), {
         status: 429,
         headers: { "x-request-id": "PRIVATESECRETTOKEN" },
       })
@@ -1376,7 +1430,7 @@ test("100 identical Claude 429s do not flood the logs or change client responses
     for (let index = 0; index < 100; index++) {
       const response = await request();
       expect(response.status).toBe(429);
-      expect(await response.json()).toEqual(body);
+      expect(await response.json()).toEqual(body(index));
     }
     expect(log).toHaveBeenCalledTimes(5);
     const line = String(log.mock.calls[0]?.[0]);
@@ -1389,9 +1443,11 @@ test("100 identical Claude 429s do not flood the logs or change client responses
     await flushProxyFailureLogs();
     expect(log).toHaveBeenCalledTimes(6);
     expect(JSON.parse(String(log.mock.calls[5]?.[0]))).toMatchObject({
+      event: "proxy_upstream_response_failed",
+      provider: "claude",
+      status: 429,
       suppressedCount: 95,
       summaryReason: "shutdown",
-      errorCode: "rate_limit_exceeded",
     });
     await flushProxyFailureLogs();
     expect(log).toHaveBeenCalledTimes(6);

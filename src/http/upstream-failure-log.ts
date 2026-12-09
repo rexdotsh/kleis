@@ -3,7 +3,6 @@ import { logError, logInfo, logWarn, type LogFields } from "../utils/log";
 
 const LOG_INTERVAL_MS = 60_000;
 const LINES_PER_INTERVAL = 5;
-const MAX_FAILURE_KEYS = 256;
 const FLUSH_INTERVAL_MS = 1000;
 
 type FailureEvent =
@@ -20,21 +19,19 @@ export type FailureFields = LogFields & {
 type FailureEntry = {
   event: FailureEvent;
   level: "info" | "warn" | "error";
-  fields: Pick<
-    FailureFields,
-    "provider" | "status" | "errorType" | "errorCode"
-  >;
+  fields: Pick<FailureFields, "provider" | "status">;
   windowStart: number;
   logged: number;
   suppressedCount: number;
 };
 
-type SummaryReason = "window_expired" | "evicted" | "shutdown";
+type SummaryReason = "window_expired" | "shutdown";
 
 const writers = { info: logInfo, warn: logWarn, error: logError } as const;
 
-// Logs up to LINES_PER_INTERVAL failures a minute for each provider, status,
-// error type and code, then one line counting the ones it suppressed.
+// Logs up to LINES_PER_INTERVAL failures a minute for each event, provider and
+// HTTP status, then one line counting the ones it suppressed. HTTP statuses
+// bound the keys to a few hundred, so none are ever evicted.
 export const createFailureLogger = (
   options: { now?: () => number; flushIntervalMs?: number } = {}
 ) => {
@@ -77,8 +74,8 @@ export const createFailureLogger = (
     level: FailureEntry["level"],
     fields: FailureFields
   ): void => {
-    const { provider, status, errorType, errorCode } = fields;
-    const key = [event, provider, status, errorType, errorCode].join("\0");
+    const { provider, status } = fields;
+    const key = [event, provider, status].join("\0");
     const time = now();
     let entry = entries.get(key);
     if (entry && time - entry.windowStart >= LOG_INTERVAL_MS) {
@@ -87,17 +84,10 @@ export const createFailureLogger = (
       entry = undefined;
     }
     if (!entry) {
-      if (entries.size === MAX_FAILURE_KEYS) {
-        const oldest = entries.entries().next().value;
-        if (oldest !== undefined) {
-          summarize(oldest[1], "evicted");
-          entries.delete(oldest[0]);
-        }
-      }
       entry = {
         event,
         level,
-        fields: { provider, status, errorType, errorCode },
+        fields: { provider, status },
         windowStart: time,
         logged: 0,
         suppressedCount: 0,

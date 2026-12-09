@@ -251,10 +251,7 @@ const hasCatalogModel = (provider: Provider, modelId: string): boolean => {
 
 // Whether Kleis serves this model, by the last models.dev catalog it fetched
 // and Claude Code's model table. Claude IDs may carry a date suffix.
-export const isKnownModelId = (
-  provider: Provider,
-  modelId: string
-): boolean => {
+const isKnownModelId = (provider: Provider, modelId: string): boolean => {
   if (provider === "codex") {
     return (
       codexModelIds?.has(modelId) === true ||
@@ -269,6 +266,13 @@ export const isKnownModelId = (
     hasCatalogModel(provider, baseId)
   );
 };
+
+// Model IDs are client input, so logs name only the ones Kleis serves.
+export const modelLogLabel = (
+  provider: Provider,
+  model: string
+): string | null =>
+  !model ? null : isKnownModelId(provider, model) ? model : "other";
 
 // OpenCode offers each models.dev experimental mode as a `<model>-<mode>` model.
 const removeUnsupportedCodexModes = (
