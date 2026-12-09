@@ -138,3 +138,30 @@ test("removes unsupported reasoning modes by their request body, only in the pro
     models: { "gpt-99-test": { experimental: { modes } } },
   });
 });
+
+test("gives Codex models ChatGPT's plan windows", () => {
+  const limit = { context: 1_050_000, input: 922_000, output: 128_000 };
+  const ids = ["gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"];
+  const registry = build({
+    upstreamRegistry: {
+      openai: {
+        models: Object.fromEntries(ids.map((id) => [id, { id, limit }])),
+      },
+    },
+    configuredProviders: ["codex"],
+  });
+  const limits = Object.fromEntries(
+    ids.map((id) => [
+      id,
+      (models(registry)[id] as unknown as { limit: unknown }).limit,
+    ])
+  );
+  const current = { context: 628_000, input: 500_000, output: 128_000 };
+  const legacy = { context: 400_000, input: 272_000, output: 128_000 };
+  expect(limits).toEqual({
+    "gpt-6-sol": legacy,
+    "gpt-6.1-sol": current,
+    "gpt-6.2-sol": current,
+    "gpt-6.2-astra": legacy,
+  });
+});

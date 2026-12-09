@@ -164,11 +164,17 @@ const removeProReasoningModes = (model: JsonObject): void => {
   }
 };
 
-// ChatGPT's Codex models endpoint (context_window) and OpenCode's ChatGPT
-// OAuth transform: GPT-6.1 Sol has a 500k input window, every other model 272k.
-const DEFAULT_CODEX_LIMITS = { context: 400_000, input: 272_000 };
-const CODEX_SUBSCRIPTION_LIMITS: Record<string, typeof DEFAULT_CODEX_LIMITS> = {
-  "gpt-6.1-sol": { context: 628_000, input: 500_000 },
+// ChatGPT plan windows, as OpenCode's ChatGPT OAuth caps them: 500k input from
+// GPT-6.1 on, 272k before it and for every Astra model.
+// https://github.com/anomalyco/opencode/blob/v2.4.4/packages/core/src/plugin/provider/openai-context-caps.ts
+const codexLimits = (modelId: string) => {
+  const version = modelId.match(/^gpt-(\d+)(?:\.(\d+))?/u);
+  const major = Number(version?.[1] ?? 0);
+  const minor = Number(version?.[2] ?? 0);
+  return !modelId.includes("-astra") &&
+    (major > 6 || (major === 6 && minor >= 1))
+    ? { context: 628_000, input: 500_000 }
+    : { context: 400_000, input: 272_000 };
 };
 
 const mergeKleisProviderModels = (input: {
@@ -222,7 +228,7 @@ const mergeKleisProviderModels = (input: {
         // Preserve models.dev's output limit while applying subscription limits.
         model.limit = {
           ...getObjectProperty(model, "limit"),
-          ...(CODEX_SUBSCRIPTION_LIMITS[modelId] ?? DEFAULT_CODEX_LIMITS),
+          ...codexLimits(modelId),
         };
         removeProReasoningModes(model);
       }
