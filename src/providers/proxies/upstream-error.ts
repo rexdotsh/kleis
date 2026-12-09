@@ -1,4 +1,3 @@
-import { logLabel } from "../../utils/log";
 import { isObjectRecord } from "../../utils/object";
 
 const ERROR_CODES = new Set([
@@ -10,15 +9,18 @@ const ERROR_CODES = new Set([
   "insufficient_quota",
   "internal_error",
   "invalid_api_key",
+  "invalid_previous_response_id",
   "invalid_request_error",
   "model_not_found",
   "not_found_error",
   "overloaded_error",
   "permission_error",
+  "previous_response_not_found",
   "rate_limit_error",
   "rate_limit_exceeded",
   "request_too_large",
   "server_error",
+  "timeout_error",
   "usage_limit_reached",
   "usage_not_included",
   "websocket_connection_limit_reached",
@@ -38,17 +40,20 @@ const readErrorObject = (payload: unknown) => {
   return { body, error };
 };
 
-const ERROR_LOG_LABEL = /^[a-z0-9_.-]{1,64}$/;
+const readErrorLogLabel = (value: unknown): string | null =>
+  value === undefined || value === null
+    ? null
+    : (readErrorCode(value) ?? "other");
 
 // Upstream messages are never logged: they can quote prompts, labels or
-// credentials. Type and code are logged when they look like identifiers.
+// credentials. A type or code outside ERROR_CODES is logged as "other".
 export const readUpstreamErrorLogFields = (
   payload: unknown
 ): { errorType: string | null; errorCode: string | null } => {
   const { body, error } = readErrorObject(payload);
   return {
-    errorType: logLabel(error?.type, ERROR_LOG_LABEL),
-    errorCode: logLabel(error?.code ?? body?.code, ERROR_LOG_LABEL),
+    errorType: readErrorLogLabel(error?.type),
+    errorCode: readErrorLogLabel(error?.code ?? body?.code),
   };
 };
 

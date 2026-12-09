@@ -94,7 +94,7 @@ export const createCodexStreamDiagnostics = (input: {
       logged = true;
       logWarn("codex_reasoning_overlap", {
         provider: "codex",
-        providerAccountId: input.providerAccountId,
+        providerAccountIdHash: hashLogId(input.providerAccountId),
         requestIdHash: hashLogId(input.requestId),
         transport: input.transport,
         elapsedMs: Date.now() - input.startedAt,

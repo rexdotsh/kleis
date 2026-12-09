@@ -27,7 +27,7 @@ import type {
   ProviderOAuthStartResult,
   ProviderTokenResult,
 } from "../../providers/types";
-import { errorLogFields, logWarn } from "../../utils/log";
+import { errorLogFields, hashLogId, logWarn } from "../../utils/log";
 import { sleep } from "../../utils/sleep";
 import { createLookupCache } from "../../db/lookup-cache";
 
@@ -187,7 +187,7 @@ const startRefreshLockHeartbeat = (
     if (!extended) {
       clearInterval(timer);
       logWarn("provider_refresh_lock_lost", {
-        providerAccountId: account.id,
+        providerAccountIdHash: hashLogId(account.id),
         provider: account.provider,
       });
     }
@@ -195,7 +195,7 @@ const startRefreshLockHeartbeat = (
   const timer = setInterval(() => {
     heartbeat().catch((error: unknown) => {
       logWarn("provider_refresh_lock_heartbeat_failed", {
-        providerAccountId: account.id,
+        providerAccountIdHash: hashLogId(account.id),
         provider: account.provider,
         ...errorLogFields(error),
       });
@@ -398,7 +398,7 @@ const refreshProviderAccountWithLock = async (
           : classifyOAuthRefreshError(error);
       logWarn("provider_oauth_refresh_failed", {
         provider: account.provider,
-        providerAccountId: account.id,
+        providerAccountIdHash: hashLogId(account.id),
         status: error instanceof OAuthError ? error.status : null,
         errorCode: error instanceof OAuthError ? error.code : null,
         classification: status,

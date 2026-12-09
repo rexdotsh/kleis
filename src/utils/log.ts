@@ -86,19 +86,3 @@ export const errorLogFields = (
     errorMessage: String(error),
   };
 };
-
-const TOKEN_LIKE_RUN = /[a-z0-9]{25,}/;
-
-// Error codes and model IDs come from upstream bodies or client input, so one
-// is logged only when it matches an identifier pattern and holds no long
-// token-like run. Anything else is logged as "other".
-export const logLabel = (value: unknown, pattern: RegExp): string | null => {
-  if (value === undefined || value === null || value === "") {
-    return null;
-  }
-  return typeof value === "string" &&
-    pattern.test(value) &&
-    !TOKEN_LIKE_RUN.test(value)
-    ? value
-    : "other";
-};

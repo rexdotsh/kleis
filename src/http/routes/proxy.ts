@@ -7,6 +7,8 @@ import {
   MISSING_PROVIDER_ACCOUNT_ID,
 } from "../../db/repositories/request-usage";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
+import type { Provider } from "../../db/schema";
+import { isKnownModelId } from "../../domain/models/models-dev";
 import { recordProviderAccountLiveLimits } from "../../domain/providers/provider-account-tracking";
 import {
   findPinnedProviderAccounts,
@@ -50,7 +52,7 @@ import {
   type TokenUsage,
 } from "../../usage/token-usage";
 import { isObjectRecord, readBooleanField } from "../../utils/object";
-import { hashLogId, logLabel, logWarn } from "../../utils/log";
+import { hashLogId, logWarn } from "../../utils/log";
 import { sendWithAuthReplay } from "../auth-replay";
 import { createUpstreamProxyHeaders } from "../proxy-headers";
 import { createFailureLogger } from "../upstream-failure-log";
@@ -97,7 +99,10 @@ const createCodexSseHeaderTimeout = (): {
 const usageBuffer = createUsageBuffer(db);
 const promptCacheTracker = createPromptCacheTracker();
 const failureLogger = createFailureLogger();
-const MODEL_LOG_LABEL = /^[a-z0-9.-]{1,64}$/;
+
+// Model IDs are client input, so only ones Kleis serves are logged.
+const modelLogLabel = (provider: Provider, model: string): string | null =>
+  !model ? null : isKnownModelId(provider, model) ? model : "other";
 
 const logUpstreamFailure = (input: {
   route: ProxyRoute;
@@ -116,7 +121,7 @@ const logUpstreamFailure = (input: {
     {
       provider: input.route.provider,
       endpoint: input.route.endpoint,
-      model: logLabel(input.model, MODEL_LOG_LABEL),
+      model: modelLogLabel(input.route.provider, input.model),
       status,
       ...readUpstreamErrorLogFields(input.payload),
       providerAccountIdHash: hashLogId(input.providerAccountId),
@@ -143,7 +148,7 @@ const logAccountUnavailable = (input: {
     {
       provider: input.route.provider,
       endpoint: input.route.endpoint,
-      model: logLabel(input.model, MODEL_LOG_LABEL),
+      model: modelLogLabel(input.route.provider, input.model),
       status: input.status,
       errorType: input.errorType,
       errorCode: null,
@@ -412,7 +417,7 @@ const proxyRequest = async (
   context.set("proxyLogContext", {
     provider: route.provider,
     endpoint: route.endpoint,
-    providerAccountId,
+    providerAccountIdHash: hashLogId(providerAccountId),
   });
 
   const headers = createUpstreamProxyHeaders(context.req.raw.headers);
@@ -500,7 +505,7 @@ const proxyRequest = async (
         );
         const retryResponse = await send(fallbackBody);
         logWarn("codex_compressed_bad_request_retry", {
-          providerAccountId: attemptAccount.id,
+          providerAccountIdHash: hashLogId(attemptAccount.id),
           endpoint: route.endpoint,
           status: retryResponse.status,
           bodyBytes: Buffer.byteLength(codexProxy.bodyText),

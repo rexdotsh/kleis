@@ -25,6 +25,7 @@ import {
 } from "../../src/domain/providers/provider-service";
 import { sendWithAuthReplay } from "../../src/http/auth-replay";
 import { codexAdapter } from "../../src/providers/codex";
+import { hashLogId } from "../../src/utils/log";
 
 describe("provider account enablement", () => {
   const originalCodexRefreshAccount = codexAdapter.refreshAccount;
@@ -395,7 +396,7 @@ describe("provider account enablement", () => {
       ).toContainEqual(
         expect.objectContaining({
           event: "provider_refresh_lock_lost",
-          providerAccountId: "codex-primary",
+          providerAccountIdHash: hashLogId("codex-primary"),
           provider: "codex",
         })
       );

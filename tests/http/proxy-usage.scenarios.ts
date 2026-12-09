@@ -15,6 +15,7 @@ import {
   CLAUDE_SYSTEM_IDENTITY,
   CODEX_USER_AGENT,
 } from "../../src/providers/constants";
+import { hashLogId } from "../../src/utils/log";
 
 // Run through proxy-usage.test.ts, which starts this file in its own process
 // with an in-memory database.
@@ -405,7 +406,7 @@ test("Codex retries a compressed body ChatGPT rejects once, uncompressed or gzip
         sent.length === 2
           ? [
               expect.objectContaining({
-                providerAccountId: codexAccount.id,
+                providerAccountIdHash: hashLogId(codexAccount.id),
                 status: entry.status,
                 bodyBytes: Buffer.byteLength(sent[0]?.body ?? ""),
                 retryEncoding: entry.sent[1] ?? "identity",
@@ -1040,8 +1041,8 @@ test("concurrent first turns are not compared, and a later cold turn logs and re
       expect(rest).toHaveLength(0);
       expect(line).not.toMatch(/SECRET|fake-(claude|codex)-session/);
       const expected = {
-        apiKeyId: "fake-key",
-        providerAccountId: entry.accountId(),
+        apiKeyIdHash: hashLogId("fake-key"),
+        providerAccountIdHash: hashLogId(entry.accountId()),
         reason: entry.reason,
         repaidTokens: 20_000,
       };
@@ -1205,50 +1206,79 @@ for (const [provider, path] of [
   });
 
   test.each([403, 429, 503])(
-    `${provider} non-2xx %s is logged once without its message or unsafe labels`,
+    `${provider} non-2xx %s logs only allowlisted labels and no message`,
     async (status) => {
       const original = globalThis.fetch;
       const info = spyOn(console, "info").mockImplementation(() => undefined);
       const warn = spyOn(console, "warn").mockImplementation(() => undefined);
       const error = spyOn(console, "error").mockImplementation(() => undefined);
-      const body = {
-        error: {
-          type: "permission_error",
+      const apiKeyId = crypto.randomUUID();
+      const knownModel = "claude-opus-5-5-20261101";
+      const variants = [
+        {
+          model: "fake-sk-ant-oat01-FAKE0123456789 fake.user@example.com",
           code: "sk-ant-oat01-FAKE0123456789abcdef",
-          message: "Invalid input: confidential launch plan",
+          logged: { model: "other", errorCode: "other" },
         },
-      };
-      globalThis.fetch = (async () =>
-        Response.json(body, { status })) as typeof fetch;
-      try {
-        const response = await app.request(path, {
-          method: "POST",
-          headers: {
-            "x-test-model":
-              "fake-sk-ant-oat01-FAKE0123456789 fake.user@example.com",
+        {
+          model: apiKeyId,
+          code: apiKeyId,
+          logged: { model: "other", errorCode: "other" },
+        },
+        {
+          model: knownModel,
+          code: "rate_limit_exceeded",
+          logged: {
+            model: provider === "claude" ? knownModel : "other",
+            errorCode: "rate_limit_exceeded",
           },
-          body: "{}",
-        });
-        expect(response.status).toBe(status);
-        expect(await response.json()).toEqual(body);
-        const calls = [
+        },
+      ];
+      try {
+        for (const variant of variants) {
+          const body = {
+            error: {
+              type: "permission_error",
+              code: variant.code,
+              message: "Invalid input: confidential launch plan",
+            },
+          };
+          globalThis.fetch = (async () =>
+            Response.json(body, { status })) as typeof fetch;
+          const response = await app.request(path, {
+            method: "POST",
+            headers: {
+              "x-test-api-key-id": apiKeyId,
+              "x-test-model": variant.model,
+            },
+            body: "{}",
+          });
+          expect(response.status).toBe(status);
+          expect(await response.json()).toEqual(body);
+        }
+        const lines = [
           ...info.mock.calls,
           ...warn.mock.calls,
           ...error.mock.calls,
-        ];
-        expect(calls).toHaveLength(1);
-        const line = String(calls[0]?.[0]);
-        expect(JSON.parse(line)).toMatchObject({
-          event: "proxy_upstream_response_failed",
-          provider,
-          status,
-          model: "other",
-          errorType: "permission_error",
-          errorCode: "other",
-        });
-        expect(line).not.toMatch(
-          /confidential|FAKE0123|fake\.user|fake-key|fake-token/
+        ].map((call) => String(call[0]));
+        expect(lines.map((line) => JSON.parse(line) as unknown)).toEqual(
+          variants.map((variant) =>
+            expect.objectContaining({
+              event: "proxy_upstream_response_failed",
+              provider,
+              status,
+              errorType: "permission_error",
+              apiKeyIdHash: hashLogId(apiKeyId),
+              ...variant.logged,
+            })
+          )
         );
+        for (const line of lines) {
+          expect(line).not.toContain(apiKeyId);
+          expect(line).not.toMatch(
+            /confidential|FAKE0123|fake\.user|fake-token/
+          );
+        }
       } finally {
         info.mockRestore();
         warn.mockRestore();
@@ -1315,7 +1345,7 @@ test("thrown upstream failures reach the global error handler exactly once", asy
     expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
       event: "http_request_failed",
       provider: "claude",
-      providerAccountId: account.id,
+      providerAccountIdHash: hashLogId(account.id),
       errorMessage: "ConnectionRefused: upstream socket",
     });
   } finally {

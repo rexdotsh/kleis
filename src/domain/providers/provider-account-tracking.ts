@@ -37,7 +37,7 @@ import {
   normalizeCodexPollResets,
   selectLiveLimitsForPoll,
 } from "../../providers/account-tracking/live-limits";
-import { errorLogFields, logWarn } from "../../utils/log";
+import { errorLogFields, hashLogId, logWarn } from "../../utils/log";
 import type {
   AccountSnapshotStore,
   QuotaSignature,
@@ -352,7 +352,7 @@ const getClaudeProfile = async (
     logWarn("claude_account_plan_fetch_failed", {
       provider: account.provider,
       status: errorStatus(error),
-      providerAccountId: account.id,
+      providerAccountIdHash: hashLogId(account.id),
       ...errorLogFields(error),
     });
     profiles.set(key, {
@@ -428,7 +428,7 @@ const updateCodexProfile = async (
       logWarn("codex_account_profile_fetch_failed", {
         provider: account.provider,
         status: errorStatus(error),
-        providerAccountId: account.id,
+        providerAccountIdHash: hashLogId(account.id),
         ...errorLogFields(error),
       });
       expiresAt =
@@ -1027,7 +1027,7 @@ export const recordProviderAccountLiveLimits = (
   } catch (error) {
     logWarn("provider_account_live_limits_failed", {
       provider: account.provider,
-      providerAccountId: account.id,
+      providerAccountIdHash: hashLogId(account.id),
       ...errorLogFields(error),
     });
   }

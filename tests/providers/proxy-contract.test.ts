@@ -21,6 +21,7 @@ import {
 } from "../../src/providers/proxies/codex-websocket";
 import { createOpenAiSseUsagePassthrough } from "../../src/providers/proxies/openai-sse-passthrough";
 import type { TokenUsage } from "../../src/usage/token-usage";
+import { hashLogId } from "../../src/utils/log";
 
 afterEach(() => {
   closeCodexWebSocketSessions();
@@ -1168,7 +1169,7 @@ describe("proxy contract: codex", () => {
     expect(JSON.parse(warnings[0] ?? "{}")).toMatchObject({
       event: "codex_reasoning_overlap",
       provider: "codex",
-      providerAccountId: "fake-account-1",
+      providerAccountIdHash: hashLogId("fake-account-1"),
       requestIdHash: Bun.CryptoHasher.hash(
         "sha256",
         "upstream-request-1",
@@ -1472,7 +1473,7 @@ describe("proxy contract: codex", () => {
       expect(warnings).toHaveLength(1);
       expect(JSON.parse(warnings[0] ?? "{}")).toMatchObject({
         event: "codex_reasoning_overlap",
-        providerAccountId: "fake-account",
+        providerAccountIdHash: hashLogId("fake-account"),
         transport: "websocket",
         history: expect.any(Array),
       });

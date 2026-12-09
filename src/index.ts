@@ -20,6 +20,7 @@ import {
   proxyRoutes,
 } from "./http/routes/proxy";
 import { db } from "./db";
+import { fetchModelsDevCatalog } from "./domain/models/models-dev";
 import { createAccountSnapshotStore } from "./domain/providers/account-snapshot-store";
 import {
   restoreProviderAccountSnapshots,
@@ -69,6 +70,10 @@ gracefulShutdown.beforeExit(stopProviderAccountRefresh);
 gracefulShutdown.install();
 
 setTimeout(() => {
+  // Failure logs name only the models in the last catalog fetched.
+  fetchModelsDevCatalog().catch((error: unknown) => {
+    logWarn("models_dev_warmup_failed", errorLogFields(error));
+  });
   restoredAccounts
     .then((accounts) => warmProviderAccountQuotas(db, accounts))
     .catch((error: unknown) => {

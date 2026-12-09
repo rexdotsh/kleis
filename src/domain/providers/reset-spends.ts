@@ -18,7 +18,7 @@ import {
   consumeCodexResetCredit,
 } from "../../providers/account-tracking/codex";
 import { AccountTrackingHttpError } from "../../providers/account-tracking/http";
-import { errorLogFields, logWarn } from "../../utils/log";
+import { errorLogFields, hashLogId, logWarn } from "../../utils/log";
 import {
   claudeResetLimitUsage,
   getCachedProviderAccountQuota,
@@ -93,7 +93,7 @@ const spendReset = async <T>(
     settleResetSpend(database, started.requestId, status).catch(
       (error: unknown) =>
         logWarn("reset_spend_record_failed", {
-          providerAccountId: account.id,
+          providerAccountIdHash: hashLogId(account.id),
           ...errorLogFields(error),
         })
     );

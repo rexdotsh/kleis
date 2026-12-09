@@ -1,5 +1,6 @@
 import type { Provider } from "../../db/schema";
 import { isModelInScope } from "../../http/proxy-routing";
+import { CLAUDE_CODE_MODEL_IDS } from "../../providers/constants";
 import { proxyProviderMappings } from "../../providers/proxy-provider";
 import { errorLogFields, logWarn } from "../../utils/log";
 import { readResponseJson } from "../../utils/response-json";
@@ -231,6 +232,41 @@ const isModelSupportedByProxyProvider = (
     version !== null &&
     CODEX_FALLBACK_MODEL_ID_PATTERN.test(modelId) &&
     isVersionAtLeast(version, 5, 6)
+  );
+};
+
+const hasCatalogModel = (provider: Provider, modelId: string): boolean => {
+  const mapping = proxyProviderMappings.find(
+    (entry) => entry.internalProvider === provider
+  );
+  const models = getObjectProperty(
+    getObjectProperty(
+      cachedModelsDevRegistry,
+      mapping?.canonicalProvider ?? ""
+    ),
+    "models"
+  );
+  return models !== null && Object.hasOwn(models, modelId);
+};
+
+// Whether Kleis serves this model, by the last models.dev catalog it fetched
+// and Claude Code's model table. Claude IDs may carry a date suffix.
+export const isKnownModelId = (
+  provider: Provider,
+  modelId: string
+): boolean => {
+  if (provider === "codex") {
+    return (
+      codexModelIds?.has(modelId) === true ||
+      (hasCatalogModel(provider, modelId) &&
+        isModelSupportedByProxyProvider(provider, modelId, codexModelIds))
+    );
+  }
+  const baseId = modelId.replace(/-\d{8}$/u, "");
+  return (
+    CLAUDE_CODE_MODEL_IDS.has(baseId) ||
+    hasCatalogModel(provider, modelId) ||
+    hasCatalogModel(provider, baseId)
   );
 };
 

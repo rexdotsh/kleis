@@ -3,7 +3,7 @@ import {
   type ProviderAccountSnapshotWrite,
   upsertProviderAccountSnapshots,
 } from "../../db/repositories/provider-account-snapshots";
-import { errorLogFields, logError } from "../../utils/log";
+import { errorLogFields, hashLogId, logError } from "../../utils/log";
 
 const MIN_WRITE_INTERVAL_MS = 5 * 60_000;
 const FLUSH_TICK_MS = 30_000;
@@ -64,7 +64,7 @@ export const createAccountSnapshotStore = (database: Database) => {
     } catch (error) {
       if (rows.length === 1) {
         logError("account_snapshot_write_failed", {
-          providerAccountId: rows[0]?.providerAccountId,
+          providerAccountIdHash: hashLogId(rows[0]?.providerAccountId),
           ...errorLogFields(error),
         });
         return;

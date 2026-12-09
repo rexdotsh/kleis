@@ -45,6 +45,10 @@ const CLAUDE_MODELS_WITH_PER_TURN_CONTROL = new Set([
   "claude-opus-5-5",
   "claude-sonnet-5-5",
 ]);
+export const CLAUDE_CODE_MODEL_IDS: ReadonlySet<string> = new Set([
+  ...CLAUDE_MODELS_WITHOUT_TOOL_CHANGES,
+  ...CLAUDE_MODELS_WITH_PER_TURN_CONTROL,
+]);
 const isClaude4OrLater = (model: string) => !model.startsWith("claude-3-");
 // Claude Code 2.1.337's main-thread betas in its order, with the models it
 // sends each for. It moves claude-code after prompt-caching-scope on haiku.

@@ -14,7 +14,7 @@ import {
 } from "../../db/repositories/reauth-links";
 import { ClaudeShortSignInError } from "../../providers/claude";
 import { OAuthError } from "../../providers/http";
-import { errorLogFields, logWarn } from "../../utils/log";
+import { errorLogFields, hashLogId, logWarn } from "../../utils/log";
 import { expireProviderAccountTracking } from "./provider-account-tracking";
 import {
   completeProviderOAuth,
@@ -210,7 +210,7 @@ export const completeReauthLink = async (
     }
     logWarn("reauth_link_completion_failed", {
       provider: account.provider,
-      providerAccountId: account.id,
+      providerAccountIdHash: hashLogId(account.id),
       ...errorLogFields(error),
     });
     const revoked = await recordReauthLinkFailure(

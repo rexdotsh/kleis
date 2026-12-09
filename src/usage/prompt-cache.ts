@@ -6,7 +6,7 @@ import {
   transformCodexRequestBody,
 } from "../providers/proxies/codex-proxy";
 import type { ProxyOperation } from "../providers/proxy-endpoints";
-import { logInfo } from "../utils/log";
+import { hashLogId, logInfo } from "../utils/log";
 import { isObjectRecord } from "../utils/object";
 import type { TokenUsage } from "./token-usage";
 
@@ -340,7 +340,18 @@ export const createPromptCacheTracker = () => {
         conversationHash: turn.conversation.toString(16),
         sessionHash: turn.session.toString(16),
       };
-      logInfo("prompt_cache_miss", miss);
+      const {
+        apiKeyId,
+        providerAccountId,
+        previousProviderAccountId,
+        ...fields
+      } = miss;
+      logInfo("prompt_cache_miss", {
+        ...fields,
+        apiKeyIdHash: hashLogId(apiKeyId),
+        providerAccountIdHash: hashLogId(providerAccountId),
+        previousProviderAccountIdHash: hashLogId(previousProviderAccountId),
+      });
       const totalKey = `${miss.provider}:${reason}:${miss.isMain}`;
       const total = totals.get(totalKey);
       if (total) {

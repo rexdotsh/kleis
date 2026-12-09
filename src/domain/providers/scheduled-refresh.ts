@@ -1,6 +1,6 @@
 import type { Database } from "../../db";
 import { listProviderAccounts } from "../../db/repositories/provider-accounts";
-import { errorLogFields, logInfo, logWarn } from "../../utils/log";
+import { errorLogFields, hashLogId, logInfo, logWarn } from "../../utils/log";
 import { refreshProviderAccount } from "./provider-service";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -48,7 +48,7 @@ export const refreshDueProviderAccounts = async (
       failed += 1;
       logWarn("provider_scheduled_refresh_failed", {
         provider: account.provider,
-        providerAccountId: account.id,
+        providerAccountIdHash: hashLogId(account.id),
         ...errorLogFields(error),
       });
     }
