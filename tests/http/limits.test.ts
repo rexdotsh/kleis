@@ -13,8 +13,14 @@ import {
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
 } from "../../src/db/repositories/provider-accounts";
+import { upsertProviderAccountSnapshots } from "../../src/db/repositories/provider-account-snapshots";
 import * as schema from "../../src/db/schema";
-import { recordProviderAccountLiveLimits } from "../../src/domain/providers/provider-account-tracking";
+import { createAccountSnapshotStore } from "../../src/domain/providers/account-snapshot-store";
+import {
+  recordProviderAccountLiveLimits,
+  restoreProviderAccountSnapshots,
+  setAccountSnapshotStore,
+} from "../../src/domain/providers/provider-account-tracking";
 import { createLimitsRoutes } from "../../src/http/routes/limits";
 
 test("a key reads cached limits of only the accounts it may route to", async () => {
@@ -184,5 +190,100 @@ test("routed follows the account the key's next request would use", async () => 
   } finally {
     client.close();
     anchor.close();
+  }
+});
+
+test("each window says which models it limits", async () => {
+  const client = createClient({ url: ":memory:" });
+  const database = drizzle(client, { schema });
+  const upstream = spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Unexpected upstream request")
+  );
+  try {
+    await migrate(database, { migrationsFolder: "./drizzle/migrations" });
+    const now = Date.now();
+    const resetsAt = new Date(now + 24 * 60 * 60_000).toISOString();
+    const window = (utilization: number) => ({ utilization, resetsAt });
+    const scoped = (scope: object) => ({
+      kind: "weekly_scoped",
+      percent: 100,
+      resetsAt,
+      ...scope,
+    });
+    await database.insert(schema.providerAccounts).values({
+      id: "claude-team",
+      provider: "claude",
+      accountId: "claude-team-account",
+      isPrimary: true,
+      accessToken: "access",
+      refreshToken: "refresh",
+      expiresAt: now + 60 * 60_000,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await upsertProviderAccountSnapshots(database, [
+      {
+        providerAccountId: "claude-team",
+        accountIdentity: "claude-team-account",
+        quota: {
+          json: JSON.stringify({
+            provider: "claude",
+            subscription: {
+              fiveHour: window(40),
+              sevenDay: window(60),
+              modelWindows: {
+                seven_day_overage_included: window(100),
+                seven_day_cowork: window(100),
+              },
+              limits: [
+                scoped({ modelDisplayName: "Fable 5.1", modelId: null }),
+                scoped({ modelDisplayName: null, surface: "Cowork" }),
+              ],
+            },
+          }),
+          fetchedAt: now,
+          error: null,
+          errorStatus: null,
+        },
+        updatedAt: now,
+      },
+    ]);
+    await restoreProviderAccountSnapshots(
+      database,
+      createAccountSnapshotStore(database)
+    );
+    setAccountSnapshotStore(null);
+
+    const apiKey = await createApiKey(database, {}, now);
+    const app = new Hono();
+    app.use("*", async (context, next) => {
+      context.set("apiKey", apiKey);
+      await next();
+    });
+    app.route("/", createLimitsRoutes(database));
+    const { accounts } = (await (await app.request("/")).json()) as {
+      accounts: { windows: { usedPercent: number; scope: unknown }[] }[];
+    };
+    expect(
+      accounts[0]?.windows.map(({ usedPercent, scope }) => ({
+        usedPercent,
+        scope,
+      }))
+    ).toEqual([
+      { usedPercent: 40, scope: { kind: "all" } },
+      { usedPercent: 60, scope: { kind: "all" } },
+      { usedPercent: 100, scope: { kind: "model", models: ["claude-fable"] } },
+      { usedPercent: 100, scope: { kind: "unknown" } },
+      {
+        usedPercent: 100,
+        scope: { kind: "model", models: ["claude-fable-5-1"] },
+      },
+      { usedPercent: 100, scope: { kind: "unknown" } },
+    ]);
+    expect(upstream).not.toHaveBeenCalled();
+  } finally {
+    upstream.mockRestore();
+    setAccountSnapshotStore(null);
+    client.close();
   }
 });
