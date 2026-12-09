@@ -159,28 +159,32 @@ const github = (path: string, init?: RequestInit) =>
   });
 
 const findOpenIssue = async () => {
-  const issues = await github(
-    `/issues?state=open&creator=${encodeURIComponent(ISSUE_AUTHOR)}&per_page=100`
-  );
-  if (!Array.isArray(issues)) {
-    throw new Error("Expected a list of issues");
-  }
-  for (const issue of issues) {
-    if (
-      isObjectRecord(issue) &&
-      !issue.pull_request &&
-      typeof issue.number === "number" &&
-      typeof issue.body === "string" &&
-      issue.body.includes(ISSUE_MARKER)
-    ) {
-      return {
-        number: issue.number,
-        title: String(issue.title),
-        body: issue.body,
-      };
+  for (let page = 1; ; page++) {
+    const issues = await github(
+      `/issues?state=open&creator=${encodeURIComponent(ISSUE_AUTHOR)}&per_page=100&page=${page}`
+    );
+    if (!Array.isArray(issues)) {
+      throw new Error("Expected a list of issues");
+    }
+    for (const issue of issues) {
+      if (
+        isObjectRecord(issue) &&
+        !issue.pull_request &&
+        typeof issue.number === "number" &&
+        typeof issue.body === "string" &&
+        issue.body.includes(ISSUE_MARKER)
+      ) {
+        return {
+          number: issue.number,
+          title: String(issue.title),
+          body: issue.body,
+        };
+      }
+    }
+    if (issues.length < 100) {
+      return null;
     }
   }
-  return null;
 };
 
 const run = async (description: string, action: () => Promise<unknown>) => {
