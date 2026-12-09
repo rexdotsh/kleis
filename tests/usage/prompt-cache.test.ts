@@ -84,6 +84,7 @@ const compactionClass = {
   "x-claude-code-request-class": "compaction",
 };
 const codexSubagent = { ...session, "x-openai-subagent": "collab_spawn" };
+const breakpoint = { type: "ephemeral" };
 const warm = claudeUsage(12_000, 8000);
 const cold = claudeUsage(0, 20_000);
 const compaction = { type: "compaction", input_tokens: 132 };
@@ -279,10 +280,39 @@ test("a turn that reads far less than the previous turn cached is reported only 
     [
       "conversations sharing only metadata.user_id",
       [
-        claude(warm, { metadata: { user_id: "fake" } }, { headers: {} }),
-        claude(cold, { metadata: { user_id: "fake" } }, { headers: {} }),
+        claude(
+          warm,
+          { metadata: { user_id: "fake" }, messages: [{ content: "a" }] },
+          { headers: {} }
+        ),
+        claude(
+          cold,
+          { metadata: { user_id: "fake" }, messages: [{ content: "b" }] },
+          { headers: {} }
+        ),
       ],
       null,
+    ],
+    [
+      "a Claude conversation without a session header whose breakpoint moved",
+      [
+        claude(
+          warm,
+          {
+            messages: [
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: "first", cache_control: breakpoint },
+                ],
+              },
+            ],
+          },
+          { headers: {} }
+        ),
+        claude(cold, {}, { headers: {} }),
+      ],
+      { reason: "unknown", isMain: true, repaidTokens: 20_000 },
     ],
     [
       "conversations sharing only a prompt_cache_key",

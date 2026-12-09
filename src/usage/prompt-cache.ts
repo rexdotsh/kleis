@@ -120,6 +120,22 @@ const isCodexInstruction = (item: unknown): boolean =>
 
 const isCodexTask = (item: unknown): boolean => !isCodexInstruction(item);
 
+// Pi moves its breakpoint to the newest message and sends a lone text block as
+// a string once it no longer carries one, so neither changes the hash.
+// https://github.com/earendil-works/pi/blob/31e801b2da2f006fd438de2623228bd31f34134d/packages/ai/src/api/anthropic-messages.ts#L1682-L1707
+const hashClaudeFirstMessage = (messages: unknown): bigint => {
+  const message = firstItem(messages);
+  const normalized =
+    isObjectRecord(message) && typeof message.content === "string"
+      ? { ...message, content: [{ type: "text", text: message.content }] }
+      : message;
+  return Bun.hash.wyhash(
+    JSON.stringify(normalized, (key, value: unknown) =>
+      key === "cache_control" ? undefined : value
+    ) ?? ""
+  );
+};
+
 // A conversation is one session's turns with the same model, system prompt,
 // tools and first task item, so subagents and side requests in that session
 // keep their own. Codex requests are read as sent upstream.
@@ -139,7 +155,7 @@ export const readPromptCacheRequest = (
         input.headers.get(name)?.trim()
       ).find(Boolean)
     : readCodexSessionHeader(input.headers);
-  if (!session) {
+  if (!(session || claude)) {
     return null;
   }
   const body = claude
@@ -149,7 +165,6 @@ export const readPromptCacheRequest = (
     return null;
   }
 
-  const sessionHash = hashJson([input.apiKeyId, provider, session]);
   const system = hashJson(
     claude
       ? body.system
@@ -161,6 +176,17 @@ export const readPromptCacheRequest = (
         ]
   );
   const tools = hashJson(body.tools);
+  const first = claude
+    ? hashClaudeFirstMessage(body.messages)
+    : hashJson(firstItem(body.input, isCodexTask));
+  // Pi sends no session header to Anthropic, so a Claude conversation
+  // without one is its own session, keyed by what starts it.
+  // https://github.com/earendil-works/pi/blob/31e801b2da2f006fd438de2623228bd31f34134d/packages/ai/src/api/anthropic-messages.ts#L1202-L1207
+  const sessionHash = hashJson(
+    session
+      ? [input.apiKeyId, provider, session]
+      : [input.apiKeyId, provider, `${system}`, `${tools}`, `${first}`]
+  );
   const requestClass = input.headers.get(CLAUDE_CODE_REQUEST_CLASS_HEADER);
   return {
     conversation: hashJson([
@@ -168,7 +194,7 @@ export const readPromptCacheRequest = (
       input.model,
       `${system}`,
       `${tools}`,
-      claude ? firstItem(body.messages) : firstItem(body.input, isCodexTask),
+      `${first}`,
     ]),
     session: sessionHash,
     provider,
