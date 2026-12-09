@@ -85,6 +85,9 @@ type ClaudeTrackingData = {
   plan?: ClaudeSubscriptionPlan | null;
   subscription?: ClaudeSubscriptionUsage;
   resetCredits?: ClaudeResetCredits;
+  // When a proxied response was last billed to paid extra usage; a response
+  // billed to plan limits clears it.
+  extraUsageSeenAt?: number;
 };
 
 type TrackingData = CodexTrackingData | ClaudeTrackingData;
@@ -657,6 +660,10 @@ const fetchProviderAccountQuota = async (
       ) {
         result.data.resetCredits ??= previous.resetCredits;
       }
+      // Polls don't report it, so the last proxied reading stays.
+      if (previous?.provider === "claude" && previous.extraUsageSeenAt) {
+        result.data.extraUsageSeenAt = previous.extraUsageSeenAt;
+      }
     }
     let expiresAt = now + Math.max(baseMs, cacheDuration(result.errors));
     if (account.provider === "claude") {
@@ -1031,6 +1038,27 @@ export const recordProviderAccountLiveLimits = (
       ...errorLogFields(error),
     });
   }
+};
+
+// Runs after the response's live limits, which create the cache entry this
+// updates. Memory and buffered snapshots only.
+export const recordClaudeExtraUsage = (
+  account: ProviderAccountRecord,
+  inUse: boolean | null
+): void => {
+  if (inUse === null || !isTrackingAccount(account)) return;
+  const key = quotaKey(account);
+  const entry = cache.get(key);
+  const data = entry?.quota.data;
+  if (!entry || data?.provider !== "claude") return;
+  if (!inUse && data.extraUsageSeenAt === undefined) return;
+  const { extraUsageSeenAt: _cleared, ...rest } = data;
+  const quota: AccountQuota = {
+    ...entry.quota,
+    data: inUse ? { ...rest, extraUsageSeenAt: Date.now() } : rest,
+  };
+  cache.set(key, { ...entry, quota });
+  snapshots?.recordQuota(account, quota, quotaSignature(quota.data));
 };
 
 // A fresh process (every deploy) starts with no snapshots; loading them right

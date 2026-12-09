@@ -7,7 +7,10 @@ import {
   MISSING_PROVIDER_ACCOUNT_ID,
 } from "../../db/repositories/request-usage";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
-import { recordProviderAccountLiveLimits } from "../../domain/providers/provider-account-tracking";
+import {
+  recordClaudeExtraUsage,
+  recordProviderAccountLiveLimits,
+} from "../../domain/providers/provider-account-tracking";
 import {
   findPinnedProviderAccounts,
   getRoutableProviderAccount,
@@ -15,6 +18,7 @@ import {
   refreshProviderAccountAfterAuthFailure,
 } from "../../domain/providers/provider-service";
 import {
+  readClaudeExtraUsageInUse,
   readClaudeLiveLimits,
   readCodexLiveLimits,
 } from "../../providers/account-tracking/live-limits";
@@ -536,6 +540,12 @@ const proxyRequest = async (
       ? readCodexLiveLimits(attempt.response.headers)
       : readClaudeLiveLimits(attempt.response.headers);
   recordProviderAccountLiveLimits(account, liveLimits);
+  if (route.provider === "claude" && attempt.response.ok) {
+    recordClaudeExtraUsage(
+      account,
+      readClaudeExtraUsageInUse(attempt.response.headers)
+    );
+  }
 
   const usageLimitResponse = attempt.transformResponse
     ? rewriteUsageLimitResponse({

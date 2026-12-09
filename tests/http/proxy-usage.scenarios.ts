@@ -36,6 +36,8 @@ const { requireProxyApiKey } =
 const { proxyRoutes, flushProxyUsage, flushProxyFailureLogs } =
   await import("../../src/http/routes/proxy");
 const { adminUsageRoutes } = await import("../../src/http/routes/admin-usage");
+const { getCachedProviderAccountQuota } =
+  await import("../../src/domain/providers/provider-account-tracking");
 const { namespaceCodexKey } =
   await import("../../src/providers/proxies/codex-proxy");
 
@@ -1830,6 +1832,95 @@ test("allowed Claude quota resets cannot turn a throttle into subscription exhau
     }
   } finally {
     warn.mockRestore();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Claude 429s that need extra usage reach the client once and are never retried or waited on", async () => {
+  const originalFetch = globalThis.fetch;
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    for (const error of [
+      {
+        type: "rate_limit_error",
+        message: "Extra usage is required for long context requests.",
+      },
+      {
+        type: "rate_limit_error",
+        message: "Fake model needs credits.",
+        details: { error_code: "credits_required" },
+      },
+    ]) {
+      let forwarded = 0;
+      globalThis.fetch = (async () => {
+        forwarded++;
+        return Response.json(
+          { type: "error", error },
+          {
+            status: 429,
+            headers: {
+              "retry-after": "30",
+              "anthropic-ratelimit-unified-status": "rejected",
+              "anthropic-ratelimit-unified-reset": String(
+                Math.floor(Date.now() / 1000) + 3600
+              ),
+            },
+          }
+        );
+      }) as typeof fetch;
+      const response = await request();
+      expect(forwarded).toBe(1);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.has("retry-after")).toBe(false);
+      expect(await response.json()).toEqual({
+        type: "error",
+        error: {
+          ...error,
+          message: `${error.message} (Claude account "Fake Claude")`,
+          account: "Fake Claude",
+        },
+      });
+    }
+  } finally {
+    warn.mockRestore();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Claude responses billed to extra usage flag the account until one is billed to plan limits", async () => {
+  const originalFetch = globalThis.fetch;
+  const extraUsageSeenAt = () => {
+    const data = getCachedProviderAccountQuota(account)?.data;
+    return data?.provider === "claude" ? data.extraUsageSeenAt : null;
+  };
+  try {
+    for (const [headers, flagged] of [
+      [{ "anthropic-ratelimit-unified-overage-in-use": "true" }, true],
+      [{}, true],
+      [{ "anthropic-ratelimit-unified-status": "allowed" }, false],
+      [
+        {
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-overage-status": "allowed_warning",
+        },
+        true,
+      ],
+    ] as const) {
+      globalThis.fetch = (async () =>
+        Response.json(
+          { type: "message", content: [] },
+          {
+            headers: {
+              "anthropic-ratelimit-unified-5h-utilization": "0.5",
+              ...headers,
+            },
+          }
+        )) as typeof fetch;
+      await (await request()).text();
+      expect(extraUsageSeenAt() !== undefined).toBe(flagged);
+    }
+  } finally {
     globalThis.fetch = originalFetch;
   }
 });

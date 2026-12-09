@@ -732,6 +732,14 @@ function accountIssues(account) {
       when: "",
     });
   }
+  const extraUsageSeenAt = account.quota?.data?.extraUsageSeenAt;
+  if (extraUsageSeenAt) {
+    issues.push({
+      severity: "warn",
+      text: "billing paid extra usage",
+      when: `seen ${relativeTime(extraUsageSeenAt)}`,
+    });
+  }
   const tightest = tightestWindow(account);
   const severity = tightest ? limitSeverity(tightest.percent) : "";
   if (severity) {

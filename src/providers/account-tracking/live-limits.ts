@@ -92,6 +92,21 @@ export const readClaudeLiveLimits = (
   return Object.keys(windows).length ? { provider: "claude", windows } : null;
 };
 
+// Whether the request was billed to paid extra usage, read like Claude Code's
+// overageInUse and isUsingOverage. Null without the unified headers.
+export const readClaudeExtraUsageInUse = (headers: Headers): boolean | null => {
+  const header = (name: string) =>
+    headers.get(`anthropic-ratelimit-unified-${name}`);
+  if (header("overage-in-use") === "true") return true;
+  const status = header("status");
+  if (status === null) return null;
+  const overage = header("overage-status");
+  return (
+    status === "rejected" &&
+    (overage === "allowed" || overage === "allowed_warning")
+  );
+};
+
 // Like codex-rs, a window without a used percent, or all zeros, carries no data.
 const codexWindow = (
   usedPercent: number | null | undefined,

@@ -199,6 +199,50 @@ export const createUsageLimitResponse = (input: {
   return Response.json(body, { status: 429, headers });
 };
 
+// Claude Code 2.1.337 never retries these 429s: the request needs extra usage
+// (usage credits), so a limit reset doesn't help. A failed billing lookup is
+// the exception.
+const requiresClaudeExtraUsage = (
+  headers: Headers,
+  error: Record<string, unknown>
+): boolean => {
+  const details = isObjectRecord(error.details) ? error.details : null;
+  const message =
+    typeof error.message === "string" ? error.message.toLowerCase() : "";
+  const disabledReason = headers.get(
+    "anthropic-ratelimit-unified-overage-disabled-reason"
+  );
+  return (
+    (details?.error_code === "credits_required" ||
+      message.includes("usage credits are required") ||
+      message.includes("extra usage is required")) &&
+    disabledReason !== "fetch_error" &&
+    disabledReason !== "org_level_disabled_until"
+  );
+};
+
+// Keeps Anthropic's error, which says how to add extra usage, and tells the
+// client not to retry it.
+const createClaudeExtraUsageResponse = (
+  response: Response,
+  payload: Record<string, unknown>,
+  error: Record<string, unknown>,
+  accountLabel: string | null
+): Response => {
+  const headers = withoutRetryHeaders(response.headers);
+  headers.set("content-type", "application/json");
+  headers.set("x-should-retry", "false");
+  const message =
+    accountLabel === null || typeof error.message !== "string"
+      ? error.message
+      : `${error.message} (Claude account ${JSON.stringify(accountLabel)})`;
+  response.body?.cancel().catch(() => undefined);
+  return Response.json(
+    { ...payload, error: { ...error, message, account: accountLabel } },
+    { status: response.status, headers }
+  );
+};
+
 export const rewriteUsageLimitResponse = (input: {
   response: Response;
   provider: Provider;
@@ -213,6 +257,19 @@ export const rewriteUsageLimitResponse = (input: {
     ? input.errorPayload
     : null;
   const error = isObjectRecord(payload?.error) ? payload.error : null;
+  if (
+    input.provider === "claude" &&
+    payload &&
+    error &&
+    requiresClaudeExtraUsage(input.response.headers, error)
+  ) {
+    return createClaudeExtraUsageResponse(
+      input.response,
+      payload,
+      error,
+      input.accountLabel
+    );
+  }
   const { errorType, errorCode } = readUpstreamErrorFields(payload);
   const seconds = nonnegativeNumber(error?.resets_in_seconds);
   const absolute = nonnegativeNumber(error?.resets_at);

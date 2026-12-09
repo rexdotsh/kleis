@@ -13,6 +13,7 @@ import type { ProviderAccountRecord } from "../../src/db/repositories/provider-a
 import {
   listProviderAccountQuotas,
   peekProviderAccountQuotas,
+  recordClaudeExtraUsage,
   recordProviderAccountLiveLimits,
   setAccountSnapshotStore,
 } from "../../src/domain/providers/provider-account-tracking";
@@ -309,6 +310,29 @@ describe("limits from proxied traffic", () => {
     expect(polled.get(account.id)).toMatchObject({
       source: "poll",
       data: { subscription: { fiveHour: { utilization: 10 } } },
+    });
+  });
+
+  test("a Claude poll keeps the last extra-usage billing a response reported", async () => {
+    let usageCalls = 0;
+    globalThis.fetch = trackingFetch(() => {
+      usageCalls++;
+      return Response.json({ five_hour: { utilization: 10 } });
+    });
+    const account = claudeAccount();
+    const startedAt = Date.now();
+    await listProviderAccountQuotas(database, [account]);
+    recordProviderAccountLiveLimits(account, claudeHeaders(0.42));
+    recordClaudeExtraUsage(account, true);
+
+    setSystemTime(new Date(startedAt + 200_000));
+    await listProviderAccountQuotas(database, [account]);
+    await Bun.sleep(0);
+    const polled = await listProviderAccountQuotas(database, [account]);
+    expect(usageCalls).toBe(2);
+    expect(polled.get(account.id)).toMatchObject({
+      source: "poll",
+      data: { extraUsageSeenAt: startedAt },
     });
   });
 
