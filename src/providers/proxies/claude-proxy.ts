@@ -63,6 +63,55 @@ const isTextBlock = (
   block.type === "text" &&
   typeof block.text === "string";
 
+const withCacheControl = (block: unknown, control: unknown): unknown =>
+  isObjectRecord(block) && block.cache_control === undefined
+    ? { ...block, cache_control: control }
+    : block;
+
+// Claude Code never caches its billing block, so a breakpoint on a dropped one
+// moves to the block before it in the prompt (the last tool when the billing
+// block came first) and still caches the same prefix. With nothing before it,
+// the breakpoint covered only the billing line, which is too short to cache.
+const withoutClaudeBillingLine = (payload: JsonObject): JsonObject => {
+  if (typeof payload.system === "string") {
+    return withField(
+      payload,
+      "system",
+      payload.system.replace(CLAUDE_BILLING_LINE, "")
+    );
+  }
+  if (!Array.isArray(payload.system)) {
+    return payload;
+  }
+
+  let tools = payload.tools;
+  const system: unknown[] = [];
+  let changed = false;
+  for (const block of payload.system as unknown[]) {
+    const text = isTextBlock(block)
+      ? block.text.replace(CLAUDE_BILLING_LINE, "")
+      : null;
+    if (!isTextBlock(block) || text === block.text) {
+      system.push(block);
+      continue;
+    }
+    changed = true;
+    if (text?.trim()) {
+      system.push({ ...block, text });
+    } else if (block.cache_control === undefined) {
+      continue;
+    } else if (system.length > 0) {
+      system.push(withCacheControl(system.pop(), block.cache_control));
+    } else if (Array.isArray(tools) && tools.length > 0) {
+      tools = [
+        ...tools.slice(0, -1),
+        withCacheControl(tools.at(-1), block.cache_control),
+      ];
+    }
+  }
+  return changed ? { ...payload, tools, system } : payload;
+};
+
 const withClaudeSystemIdentity = (system: unknown): unknown => {
   let blocks = system || [];
   if (typeof blocks === "string") {
@@ -72,15 +121,11 @@ const withClaudeSystemIdentity = (system: unknown): unknown => {
     return system;
   }
 
-  const sanitized = blocks.flatMap((block: unknown) => {
-    if (!isTextBlock(block)) {
-      return [block];
-    }
-    const text = block.text.replace(CLAUDE_BILLING_LINE, "");
-    return text === block.text || text.trim()
-      ? [{ ...block, text: sanitizeClaudeSystemText(text) }]
-      : [];
-  });
+  const sanitized = blocks.map((block: unknown) =>
+    isTextBlock(block)
+      ? { ...block, text: sanitizeClaudeSystemText(block.text) }
+      : block
+  );
   return sanitized.some(
     (block) => isTextBlock(block) && block.text === CLAUDE_SYSTEM_IDENTITY
   )
@@ -426,7 +471,12 @@ export const prepareClaudeProxyRequest = (
   input: ClaudeProxyPreparationInput
 ): ClaudeProxyPreparationResult => {
   const incoming = new Headers(input.headers);
-  const { payload, toolNames } = mapClaudeRequestToolNames(input.bodyJson);
+  const { payload: mapped, toolNames } = mapClaudeRequestToolNames(
+    input.bodyJson
+  );
+  const payload = isObjectRecord(mapped)
+    ? withoutClaudeBillingLine(mapped)
+    : mapped;
   let transformedPayload = isObjectRecord(payload)
     ? { ...payload, system: withClaudeSystemIdentity(payload.system) }
     : payload;

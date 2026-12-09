@@ -2166,6 +2166,54 @@ test("Claude TTL rewrites leave the rest of the body byte-identical", async () =
   expect(upgraded.body).toBe(explicit.body);
 });
 
+test("a breakpoint on a dropped billing block moves to the prefix before it", async () => {
+  const billing = (cache_control?: unknown) => ({
+    type: "text",
+    text: "x-anthropic-billing-header: cc_version=2.1.337.ef8; cc_entrypoint=cli;",
+    ...(cache_control ? { cache_control } : {}),
+  });
+  const tools = [
+    { name: "read", input_schema: { type: "object" } },
+    { name: "write", input_schema: { type: "object" } },
+  ];
+  const rules = { type: "text", text: "rules" };
+  const cached = (block: object) => ({
+    ...block,
+    cache_control: { type: "ephemeral", ttl: "1h" },
+  });
+  for (const [request, expected] of [
+    [
+      { tools, system: [billing(breakpoint), rules] },
+      { lastTool: true, system: [false, false] },
+    ],
+    [
+      { tools, system: [rules, billing(breakpoint)] },
+      { lastTool: false, system: [false, true] },
+    ],
+    [
+      { tools, system: [cached(rules), billing(breakpoint)] },
+      { lastTool: false, system: [false, true] },
+    ],
+  ] as const) {
+    const forwarded = await forwardClaude(
+      JSON.stringify({
+        model: "claude-fake",
+        messages: [{ role: "user", content: "hi" }],
+        ...request,
+      })
+    );
+    const body = JSON.parse(forwarded.body) as {
+      tools: { cache_control?: unknown }[];
+      system: { cache_control?: unknown }[];
+    };
+    expect({
+      lastTool: body.tools.at(-1)?.cache_control !== undefined,
+      system: body.system.map((block) => block.cache_control !== undefined),
+    }).toEqual(expected);
+    expect(forwarded.ttls).toEqual(["1h"]);
+  }
+});
+
 test("Claude requests without cache_control are forwarded unchanged without the TTL beta", async () => {
   const body = JSON.stringify({
     model: "claude-fake",
