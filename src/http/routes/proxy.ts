@@ -19,6 +19,7 @@ import {
   readCodexLiveLimits,
 } from "../../providers/account-tracking/live-limits";
 import { prepareClaudeProxyRequest } from "../../providers/proxies/claude-proxy";
+import { sendClaudeRequestBody } from "../../providers/proxies/claude-request-gzip";
 import { isEventStreamResponse } from "../../providers/proxies/response";
 import {
   encodeCodexFallbackRequestBody,
@@ -128,6 +129,7 @@ export const flushProxyFailureLogs = (): Promise<void> =>
 
 type BunFetchRequestInit = RequestInit & {
   timeout?: number | false;
+  compress?: "gzip";
 };
 
 const fetchProxyUpstream = async (input: {
@@ -135,6 +137,7 @@ const fetchProxyUpstream = async (input: {
   method: string;
   headers: Headers;
   body: BodyInit;
+  compress?: "gzip" | undefined;
   signal: AbortSignal;
   useCodexSseHeaderTimeout: boolean;
 }): Promise<Response> => {
@@ -148,6 +151,9 @@ const fetchProxyUpstream = async (input: {
     timeout: false,
     signal: input.signal,
   };
+  if (input.compress) {
+    requestInit.compress = input.compress;
+  }
   if (headerTimeout) {
     requestInit.signal = AbortSignal.any([input.signal, headerTimeout.signal]);
   }
@@ -477,14 +483,19 @@ const proxyRequest = async (
           onTokenUsage: usageRecorder.onTokenUsage,
           onStreamEnd,
         });
-        const response = await fetchProxyUpstream({
-          url: claudeProxy.upstreamUrl,
-          method: context.req.method,
-          headers: attemptHeaders,
-          body: claudeProxy.bodyText,
-          signal: context.req.raw.signal,
-          useCodexSseHeaderTimeout: false,
-        });
+        const response = await sendClaudeRequestBody(
+          claudeProxy.bodyText,
+          (body, compress) =>
+            fetchProxyUpstream({
+              url: claudeProxy.upstreamUrl,
+              method: context.req.method,
+              headers: attemptHeaders,
+              body,
+              compress,
+              signal: context.req.raw.signal,
+              useCodexSseHeaderTimeout: false,
+            })
+        );
         return { response, transformResponse: claudeProxy.transformResponse };
       };
       break;

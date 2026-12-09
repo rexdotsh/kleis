@@ -2238,3 +2238,120 @@ test("Claude client SDK, session and tracing headers never reach Anthropic", asy
     Object.entries(client).filter(([name, value]) => headers[name] === value)
   ).toEqual([]);
 });
+
+type ClaudeUpstreamRequest = { encoding: string | null; body: string };
+
+// Sends the proxy's upstream fetch to a local server, so Bun's real gzip runs.
+const withLocalClaudeUpstream = async (
+  respond: (request: ClaudeUpstreamRequest) => Response,
+  run: (received: ClaudeUpstreamRequest[]) => Promise<void>
+) => {
+  const received: ClaudeUpstreamRequest[] = [];
+  const server = Bun.serve({
+    port: 0,
+    async fetch(upstreamRequest) {
+      const encoding = upstreamRequest.headers.get("content-encoding");
+      const bytes = new Uint8Array(await upstreamRequest.arrayBuffer());
+      const request = {
+        encoding,
+        body: new TextDecoder().decode(
+          encoding === "gzip" ? Bun.gunzipSync(bytes) : bytes
+        ),
+      };
+      received.push(request);
+      return respond(request);
+    },
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = ((_input, init) =>
+    original(server.url, init)) as typeof fetch;
+  try {
+    await run(received);
+    await flushProxyUsage();
+  } finally {
+    globalThis.fetch = original;
+    await server.stop(true);
+  }
+};
+
+const claudeTurn = (text: string) =>
+  JSON.stringify({
+    model: "claude-fake",
+    stream: true,
+    system: [{ type: "text", text: CLAUDE_SYSTEM_IDENTITY }],
+    messages: [{ role: "user", content: [{ type: "text", text }] }],
+  });
+
+test("large Claude bodies reach Anthropic as gzip that decodes to the same request", async () => {
+  const key = await createApiKey(db, {}, Date.now());
+  const authenticated = new Hono();
+  authenticated.use("*", requireProxyApiKey);
+  authenticated.route("/", proxyRoutes);
+  const sse = () =>
+    new Response(complete, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  await withLocalClaudeUpstream(sse, async (received) => {
+    for (const entry of [
+      { body: claudeTurn("hi"), sent: null, out: null },
+      { body: claudeTurn("x".repeat(5000)), sent: null, out: "gzip" },
+      { body: claudeTurn("x".repeat(5000)), sent: "zstd", out: "gzip" },
+    ]) {
+      const response = await authenticated.request("/anthropic/v1/messages", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${key.key}`,
+          ...(entry.sent ? { "content-encoding": entry.sent } : {}),
+        },
+        body: entry.sent ? Bun.zstdCompressSync(entry.body) : entry.body,
+      });
+      expect(await response.text()).toBe(complete);
+      const upstream = received.at(-1);
+      expect(upstream?.encoding ?? null).toBe(entry.out);
+      expect(JSON.parse(upstream?.body ?? "")).toEqual(JSON.parse(entry.body));
+    }
+  });
+});
+
+// One rejection turns gzip off for the process, so this stays the last test
+// that sends a large Claude body.
+test("only a rejected gzip body is resent, once and uncompressed, and later bodies stay uncompressed", async () => {
+  const anthropicError = (message: string) =>
+    Response.json(
+      { type: "error", error: { type: "invalid_request_error", message } },
+      { status: 400, headers: { "request-id": "req_fake" } }
+    );
+  const large = claudeTurn("x".repeat(5000));
+  const send = async () => {
+    const response = await app.request("/anthropic/v1/messages", {
+      method: "POST",
+      body: large,
+    });
+    return { status: response.status, body: await response.text() };
+  };
+
+  await withLocalClaudeUpstream(
+    () => anthropicError("messages: Field required"),
+    async (received) => {
+      expect((await send()).status).toBe(400);
+      expect(received.map((request) => request.encoding)).toEqual(["gzip"]);
+    }
+  );
+
+  await withLocalClaudeUpstream(
+    (request) =>
+      request.encoding === "gzip"
+        ? anthropicError("The request body is not valid JSON: unexpected byte")
+        : Response.json({ type: "message", content: [], usage }),
+    async (received) => {
+      expect(await send()).toMatchObject({ status: 200 });
+      expect(await send()).toMatchObject({ status: 200 });
+      expect(received.map((request) => request.encoding)).toEqual([
+        "gzip",
+        null,
+        null,
+      ]);
+      expect(received[1]?.body).toBe(received[0]?.body.trimEnd());
+    }
+  );
+});
