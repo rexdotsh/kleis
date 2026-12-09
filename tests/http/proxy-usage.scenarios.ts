@@ -2166,14 +2166,15 @@ test("Claude TTL rewrites leave the rest of the body byte-identical", async () =
   expect(upgraded.body).toBe(explicit.body);
 });
 
-test("Claude requests without cache_control are forwarded unchanged without the TTL beta", async () => {
-  const body = JSON.stringify({
+test("Claude requests without cache_control keep their content without the TTL beta", async () => {
+  const body = {
     model: "claude-fake",
     system: [{ type: "text", text: CLAUDE_SYSTEM_IDENTITY }],
     messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-  });
-  const forwarded = await forwardClaude(body);
-  expect(forwarded.body).toBe(body);
+  };
+  const forwarded = await forwardClaude(JSON.stringify(body));
+  const { metadata: _metadata, ...content } = JSON.parse(forwarded.body);
+  expect(content).toEqual(body);
   expect(forwarded.extendedBeta).toBe(false);
 });
 
@@ -2237,4 +2238,71 @@ test("Claude client SDK, session and tracing headers never reach Anthropic", asy
   expect(
     Object.entries(client).filter(([name, value]) => headers[name] === value)
   ).toEqual([]);
+});
+
+test("Claude session, prompt and tools-used headers follow the conversation like Claude Code", async () => {
+  const toolTurns = [
+    {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "toolu_fake", name: "read", input: {} },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "toolu_fake", content: "" },
+      ],
+    },
+  ];
+  // The second variant is pi without a session header: its breakpoint moves
+  // and a lone text block becomes a string.
+  for (const [headers, firstTurn] of [
+    [{ "x-opencode-session-id": "ses_fake" }, userTurn("hi")],
+    [
+      {},
+      {
+        role: "user",
+        content: [{ type: "text", text: "hi", cache_control: breakpoint }],
+      },
+    ],
+  ] as const) {
+    const sent = [];
+    for (const messages of [
+      [firstTurn],
+      [{ role: "user", content: "hi" }, ...toolTurns],
+      [
+        userTurn("hi"),
+        ...toolTurns,
+        { role: "assistant", content: "ok" },
+        userTurn("next"),
+      ],
+      // Two compactions, each followed by the same prompt.
+      ...["first", "second"].map((summary) => [
+        userTurn(summary),
+        { role: "assistant", content: "ok" },
+        userTurn("continue"),
+      ]),
+    ]) {
+      sent.push(await sendClaude({ messages }, headers));
+    }
+    const ids = sent.map(({ headers: forwarded, body }) => ({
+      session: forwarded["x-claude-code-session-id"],
+      prompt: forwarded["x-claude-code-prompt-id"],
+      toolsUsed: forwarded["x-claude-code-sandy-plover"],
+      userSession: JSON.parse(body.metadata?.user_id ?? "{}").session_id,
+    }));
+    expect(
+      new Set(ids.flatMap((id) => [id.session, id.userSession])).size
+    ).toBe(1);
+    expect(ids[1]?.prompt).toBe(ids[0]?.prompt);
+    expect(new Set(ids.map((id) => id.prompt)).size).toBe(4);
+    expect(ids.map((id) => id.toolsUsed)).toEqual([
+      "[]",
+      '[{"name":"mcp_Read"}]',
+      '[{"name":"mcp_Read"}]',
+      "[]",
+      "[]",
+    ]);
+  }
 });

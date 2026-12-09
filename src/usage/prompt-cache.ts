@@ -33,7 +33,7 @@ const CODEX_TTL_MS = 5 * MINUTE_MS;
 // Claude Code 2.1.86+ and OpenCode send a session header.
 // https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#2186
 // https://github.com/anomalyco/opencode/blob/a517687fde98a7329ada3ae644a01a9fc6c4e99e/packages/core/src/session/model-request.ts#L282-L291
-const CLAUDE_SESSION_HEADERS = [
+export const CLAUDE_SESSION_HEADERS = [
   "x-claude-code-session-id",
   "x-opencode-session-id",
   "x-session-affinity",

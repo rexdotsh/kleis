@@ -2,13 +2,15 @@ import type { ClaudeAccountMetadata } from "../metadata";
 
 import {
   ANTHROPIC_API_BASE_URL,
+  CLAUDE_BETA_HEADERS,
+  CLAUDE_CACHE_DIAGNOSIS_BETA_HEADER,
   CLAUDE_CLI_USER_AGENT,
   CLAUDE_EXTENDED_CACHE_TTL_BETA_HEADER,
-  CLAUDE_REQUIRED_BETA_HEADERS,
   CLAUDE_STAINLESS_HEADERS,
   CLAUDE_SYSTEM_IDENTITY,
 } from "../constants";
 import { requireProxyEndpointRoute } from "../proxy-endpoints";
+import { CLAUDE_SESSION_HEADERS } from "../../usage/prompt-cache";
 import {
   readAnthropicUsageFromResponse,
   readAnthropicIterations,
@@ -388,6 +390,134 @@ const mergeBetaHeaders = (headers: Headers, required: readonly string[]) => {
   return [...new Set([...required, ...incoming])].join(",");
 };
 
+const readClaudeBetas = (model: unknown, cacheFound: boolean): string[] => {
+  const undated = typeof model === "string" ? model.replace(/-\d{8}$/, "") : "";
+  return [
+    ...CLAUDE_BETA_HEADERS.filter((entry) => entry.when?.(undated) ?? true).map(
+      (entry) => entry.beta
+    ),
+    ...(cacheFound ? [CLAUDE_EXTENDED_CACHE_TTL_BETA_HEADER] : []),
+    CLAUDE_CACHE_DIAGNOSIS_BETA_HEADER,
+  ];
+};
+
+const readClaudeSessionHeader = (headers: Headers): string | undefined =>
+  CLAUDE_SESSION_HEADERS.map((name) => headers.get(name)?.trim()).find(Boolean);
+
+const sha256Hex = (value: string): string =>
+  new Bun.CryptoHasher("sha256").update(value).digest("hex");
+
+// Shaped like the random v4 UUIDs Claude Code sends as session IDs.
+const hashUuid = (value: string): string => {
+  const hex = sha256Hex(value);
+  const variant = "89ab".charAt(Number.parseInt(hex.charAt(16), 16) % 4);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+};
+
+const readMessageContent = (message: unknown): unknown[] => {
+  if (!isObjectRecord(message)) {
+    return [];
+  }
+  if (typeof message.content === "string") {
+    return [{ type: "text", text: message.content }];
+  }
+  return Array.isArray(message.content) ? message.content : [];
+};
+
+const readMessageText = (message: unknown): string =>
+  readMessageContent(message)
+    .filter(isTextBlock)
+    .map((block) => block.text)
+    .join("\n");
+
+const isUserPrompt = (message: unknown): boolean =>
+  isObjectRecord(message) &&
+  message.role === "user" &&
+  readMessageContent(message).some(
+    (block) => !(isObjectRecord(block) && block.type === "tool_result")
+  );
+
+const HEADERLESS_SESSION_IDLE_MS = 60 * 60_000;
+const MAX_REMEMBERED_IDS = 5000;
+const headerlessSessions = new Map<string, { id: string; at: number }>();
+const promptIds = new Map<string, string>();
+
+// Re-adding each entry keeps the map in last-use order, oldest first.
+const remember = <T>(map: Map<string, T>, key: string, value: T): void => {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_REMEMBERED_IDS) {
+    map.delete(map.keys().next().value ?? "");
+  }
+};
+
+// Claude Code keeps one session ID while it runs. A client that sends no
+// session header gets one per API key and account until it idles for an hour,
+// so compaction keeps it, and concurrent conversations share it.
+const readHeaderlessSessionId = (sessionKey: string): string => {
+  const now = Date.now();
+  for (const [key, session] of headerlessSessions) {
+    if (now - session.at < HEADERLESS_SESSION_IDLE_MS) {
+      break;
+    }
+    headerlessSessions.delete(key);
+  }
+  const id = headerlessSessions.get(sessionKey)?.id ?? crypto.randomUUID();
+  remember(headerlessSessions, sessionKey, { id, at: now });
+  return id;
+};
+
+// Claude Code draws a random prompt ID for each user prompt and keeps it for
+// the tool calls that answer it. A request ending in a prompt draws a new one;
+// later requests find it by the conversation's text up to that prompt.
+const readPromptId = (sessionId: string, messages: unknown[]): string => {
+  let promptEnd = messages.length;
+  while (promptEnd > 0 && !isUserPrompt(messages[promptEnd - 1])) {
+    promptEnd -= 1;
+  }
+  const key = sha256Hex(
+    JSON.stringify([
+      sessionId,
+      ...messages
+        .slice(0, promptEnd)
+        .map((message) => [
+          isObjectRecord(message) ? message.role : null,
+          readMessageText(message),
+        ]),
+    ])
+  );
+  const known = promptIds.get(key);
+  const id = known && promptEnd < messages.length ? known : crypto.randomUUID();
+  remember(promptIds, key, id);
+  return id;
+};
+
+// Claude Code lists the tools the session has called, as {name} objects, in
+// x-claude-code-sandy-plover, up to 64 of them.
+const readToolsUsedHeader = (payload: unknown): string => {
+  const names = new Set<string>();
+  const messages =
+    isObjectRecord(payload) && Array.isArray(payload.messages)
+      ? payload.messages
+      : [];
+  for (const message of messages) {
+    for (const block of readMessageContent(message)) {
+      if (
+        isObjectRecord(block) &&
+        block.type === "tool_use" &&
+        typeof block.name === "string"
+      ) {
+        names.add(block.name);
+      }
+    }
+  }
+  return JSON.stringify(
+    Array.from(names)
+      .slice(0, 64)
+      .map((name) => ({ name }))
+  );
+};
+
 const STAINLESS_OS_NAMES: Record<string, string> = {
   darwin: "MacOS",
   linux: "Linux",
@@ -400,6 +530,7 @@ type ClaudeProxyPreparationInput = {
   bodyText: string;
   bodyJson: unknown;
   accessToken: string;
+  apiKeyId?: string;
   providerAccountId?: string;
   metadata: ClaudeAccountMetadata | null;
   onTokenUsage?: ((usage: TokenUsage) => void) | null;
@@ -417,9 +548,30 @@ export const prepareClaudeProxyRequest = (
   input: ClaudeProxyPreparationInput
 ): ClaudeProxyPreparationResult => {
   const incoming = new Headers(input.headers);
+  const messages =
+    isObjectRecord(input.bodyJson) && Array.isArray(input.bodyJson.messages)
+      ? input.bodyJson.messages
+      : [];
+  // Sessions and devices are per API key and account, so neither is shared
+  // between keys or accounts.
+  const sessionKey = `${input.apiKeyId ?? ""}:${input.providerAccountId ?? ""}`;
+  const clientSession = readClaudeSessionHeader(incoming);
+  const sessionId = clientSession
+    ? hashUuid(`${sessionKey}:session:${clientSession}`)
+    : readHeaderlessSessionId(sessionKey);
   const { payload, toolNames } = mapClaudeRequestToolNames(input.bodyJson);
   let transformedPayload = isObjectRecord(payload)
-    ? { ...payload, system: withClaudeSystemIdentity(payload.system) }
+    ? {
+        ...payload,
+        system: withClaudeSystemIdentity(payload.system),
+        metadata: {
+          user_id: JSON.stringify({
+            device_id: sha256Hex(`device:${sessionKey}`),
+            account_uuid: input.metadata?.accountUuid ?? "",
+            session_id: sessionId,
+          }),
+        },
+      }
     : payload;
   const cache = { found: false };
   if (isObjectRecord(transformedPayload)) {
@@ -450,12 +602,10 @@ export const prepareClaudeProxyRequest = (
     "anthropic-beta",
     mergeBetaHeaders(
       incoming,
-      cache.found
-        ? [
-            ...CLAUDE_REQUIRED_BETA_HEADERS,
-            CLAUDE_EXTENDED_CACHE_TTL_BETA_HEADER,
-          ]
-        : CLAUDE_REQUIRED_BETA_HEADERS
+      readClaudeBetas(
+        isObjectRecord(input.bodyJson) ? input.bodyJson.model : null,
+        cache.found
+      )
     )
   );
   input.headers.set("anthropic-dangerous-direct-browser-access", "true");
@@ -464,6 +614,18 @@ export const prepareClaudeProxyRequest = (
   input.headers.set("content-type", "application/json");
   input.headers.set("user-agent", CLAUDE_CLI_USER_AGENT);
   input.headers.set("x-app", "cli");
+  input.headers.set("x-claude-1p-request-class", "main");
+  input.headers.set(
+    "x-claude-code-prompt-id",
+    readPromptId(sessionId, messages)
+  );
+  input.headers.set("x-claude-code-request-class", "main");
+  input.headers.set(
+    "x-claude-code-sandy-plover",
+    readToolsUsedHeader(transformedPayload)
+  );
+  input.headers.set("x-claude-code-session-id", sessionId);
+  input.headers.set("x-client-request-id", crypto.randomUUID());
   input.headers.set("x-stainless-arch", process.arch);
   input.headers.set(
     "x-stainless-os",
