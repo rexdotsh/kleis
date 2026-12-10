@@ -5,6 +5,10 @@ import {
   classifyRequestOutcome,
   type UsageRequestSource,
 } from "../../usage/request-outcome";
+import {
+  PROMPT_CACHE_MISS_GROUPS,
+  type PromptCacheMissGroup,
+} from "../../usage/prompt-cache";
 import type { TokenUsage } from "../../usage/token-usage";
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
@@ -52,6 +56,45 @@ export type RecordTokenUsageInput = {
   tokenUsage: TokenUsage;
 };
 
+export const CACHE_REPAID_COLUMNS = {
+  main: {
+    account: "cacheRepaidMainAccountTokens",
+    expired: "cacheRepaidMainExpiredTokens",
+    changed: "cacheRepaidMainChangedTokens",
+    unknown: "cacheRepaidMainUnknownTokens",
+  },
+  side: {
+    account: "cacheRepaidSideAccountTokens",
+    expired: "cacheRepaidSideExpiredTokens",
+    changed: "cacheRepaidSideChangedTokens",
+    unknown: "cacheRepaidSideUnknownTokens",
+  },
+} as const;
+
+type CacheRepaidColumn =
+  (typeof CACHE_REPAID_COLUMNS)[keyof typeof CACHE_REPAID_COLUMNS][PromptCacheMissGroup];
+
+export const CACHE_REPAID_GROUP_COLUMNS = [
+  ...Object.values(CACHE_REPAID_COLUMNS.main),
+  ...Object.values(CACHE_REPAID_COLUMNS.side),
+] as const;
+
+const cacheRepaidColumns = (
+  miss: TokenUsage["cacheMiss"]
+): Record<CacheRepaidColumn, number> => {
+  const columns = Object.fromEntries(
+    CACHE_REPAID_GROUP_COLUMNS.map((column) => [column, 0])
+  ) as Record<CacheRepaidColumn, number>;
+  if (miss) {
+    const traffic = miss.isMain ? "main" : "side";
+    const group = PROMPT_CACHE_MISS_GROUPS[miss.reason];
+    columns[CACHE_REPAID_COLUMNS[traffic][group]] = toNonNegativeInteger(
+      miss.repaidTokens
+    );
+  }
+  return columns;
+};
+
 const tokenColumns = (tokenUsage: TokenUsage | null | undefined) => {
   const inputTokens = toNonNegativeInteger(tokenUsage?.inputTokens);
   const outputTokens = toNonNegativeInteger(tokenUsage?.outputTokens);
@@ -63,7 +106,10 @@ const tokenColumns = (tokenUsage: TokenUsage | null | undefined) => {
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    cacheRepaidTokens: toNonNegativeInteger(tokenUsage?.cacheRepaidTokens),
+    cacheRepaidTokens: tokenUsage?.cacheMiss?.isMain
+      ? toNonNegativeInteger(tokenUsage.cacheMiss.repaidTokens)
+      : 0,
+    ...cacheRepaidColumns(tokenUsage?.cacheMiss),
     inputTotalTokens,
     reasoningTokens: toNonNegativeInteger(tokenUsage?.reasoningTokens),
     totalTokens: toNonNegativeInteger(
@@ -101,7 +147,7 @@ export type UsageBucketWrite = typeof requestUsageBuckets.$inferInsert & {
   reasoningTokens: number;
   totalTokens: number;
   lastRequestAt: number;
-};
+} & Record<CacheRepaidColumn, number>;
 
 export const buildRequestUsageRow = (
   input: RecordRequestUsageInput
@@ -187,6 +233,12 @@ export const upsertUsageRows = async (
           cacheReadTokens: addExcluded(buckets.cacheReadTokens),
           cacheWriteTokens: addExcluded(buckets.cacheWriteTokens),
           cacheRepaidTokens: addExcluded(buckets.cacheRepaidTokens),
+          ...Object.fromEntries(
+            CACHE_REPAID_GROUP_COLUMNS.map((column) => [
+              column,
+              addExcluded(buckets[column]),
+            ])
+          ),
           inputTotalTokens: sql`${storedInputTotalTokens} + ${excluded(buckets.inputTotalTokens)}`,
           reasoningTokens: sql`coalesce(${buckets.reasoningTokens}, 0) + ${excluded(buckets.reasoningTokens)}`,
           totalTokens: sql`coalesce(${buckets.totalTokens}, ${storedInputTotalTokens} + ${buckets.outputTokens}) + ${excluded(buckets.totalTokens)}`,

@@ -121,8 +121,6 @@ const logUpstreamResponse = async (
 
 export const flushProxyUsage = (): Promise<void> => usageBuffer.flush();
 
-export const readPromptCacheMissTotals = () => promptCacheTracker.missTotals();
-
 export const flushProxyFailureLogs = (): Promise<void> =>
   Promise.resolve(upstreamFailureLogger.flush());
 
@@ -234,8 +232,8 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
           usage,
         });
         promptCache = null;
-        if (miss?.isMain) {
-          usage = { ...usage, cacheRepaidTokens: miss.repaidTokens };
+        if (miss) {
+          usage = { ...usage, cacheMiss: miss };
         }
       }
       latestTokenUsage = usage;
