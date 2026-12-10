@@ -7,10 +7,20 @@ import {
 } from "./provider-account-tracking";
 import { describeClaudeResets } from "./reset-spends";
 
+// The requests a window limits. A model window covers each model ID in
+// `models` and every ID that extends it with "-", such as dated snapshots, so
+// "claude-opus" covers "claude-opus-5-5". "unknown" is a window Kleis cannot
+// tie to models, such as a surface or a Codex feature limit.
+type LimitScope =
+  | { kind: "all" }
+  | { kind: "model"; models: string[] }
+  | { kind: "unknown" };
+
 type LimitWindow = {
   label: string;
   usedPercent: number;
   resetsAt: number | null;
+  scope: LimitScope;
 };
 
 export type AccountLimits = {
@@ -43,9 +53,42 @@ const claudeWindowLabel = (key: string): string =>
     ? "7d incl. extra"
     : `${key.replace(/^seven_day_/u, "").replaceAll("_", " ")} 7d`;
 
+const ALL: LimitScope = { kind: "all" };
+const UNKNOWN: LimitScope = { kind: "unknown" };
+
+// Claude Code 2.1.337 names seven_day_overage_included (its 7d_oi header) the
+// "Fable limit".
+const CLAUDE_MODEL_WINDOWS: Partial<Record<string, string>> = {
+  seven_day_opus: "claude-opus",
+  seven_day_sonnet: "claude-sonnet",
+  seven_day_overage_included: "claude-fable",
+};
+
+const claudeWindowScope = (key: string): LimitScope => {
+  const model = CLAUDE_MODEL_WINDOWS[key];
+  return model ? { kind: "model", models: [model] } : UNKNOWN;
+};
+
+// A scoped row names its model by display name, a family ("Fable") or a model
+// ("Fable 5.1"), the way Claude's model IDs spell them: claude-fable-5-1.
+const claudeLimitScope = (
+  displayName: string | null,
+  modelId: string | null
+): LimitScope => {
+  if (displayName && /^[a-z]+(?: \d+(?:\.\d+)*)?$/iu.test(displayName)) {
+    const id = displayName.toLowerCase().replaceAll(/[ .]/gu, "-");
+    return { kind: "model", models: [`claude-${id}`] };
+  }
+  if (modelId && /^claude-[a-z0-9-]+$/u.test(modelId)) {
+    return { kind: "model", models: [modelId] };
+  }
+  return UNKNOWN;
+};
+
 const toWindow = (
   label: string,
   window: RawWindow | undefined,
+  scope: LimitScope,
   fetchedAt: number | null
 ): LimitWindow | null => {
   const percent = window?.usedPercent ?? window?.utilization;
@@ -66,6 +109,7 @@ const toWindow = (
     label,
     usedPercent: Math.max(0, Math.min(100, percent)),
     resetsAt,
+    scope,
   };
 };
 
@@ -78,7 +122,7 @@ export const describeAccountLimits = (
   const quota = tracked ? getCachedProviderAccountQuota(tracked) : null;
   const fetchedAt = quota?.fetchedAt ?? null;
   const data = quota?.data;
-  const windows: [string, RawWindow | undefined][] = [];
+  const windows: [string, RawWindow | undefined, LimitScope][] = [];
   let savedResets: number | null = null;
   if (data?.provider === "codex") {
     const status = data.status;
@@ -86,10 +130,12 @@ export const describeAccountLimits = (
       [
         spanLabel(status?.primaryWindow?.windowSeconds, "5h"),
         status?.primaryWindow,
+        ALL,
       ],
       [
         spanLabel(status?.secondaryWindow?.windowSeconds, "7d"),
         status?.secondaryWindow,
+        ALL,
       ]
     );
     for (const limit of status?.additionalRateLimits ?? []) {
@@ -98,10 +144,12 @@ export const describeAccountLimits = (
         [
           `${name} ${spanLabel(limit.primaryWindow?.windowSeconds, "5h")}`,
           limit.primaryWindow,
+          UNKNOWN,
         ],
         [
           `${name} ${spanLabel(limit.secondaryWindow?.windowSeconds, "7d")}`,
           limit.secondaryWindow,
+          UNKNOWN,
         ]
       );
     }
@@ -111,9 +159,9 @@ export const describeAccountLimits = (
       null;
   } else if (data?.provider === "claude") {
     const usage = data.subscription;
-    windows.push(["5h", usage?.fiveHour], ["7d", usage?.sevenDay]);
+    windows.push(["5h", usage?.fiveHour, ALL], ["7d", usage?.sevenDay, ALL]);
     for (const [key, window] of Object.entries(usage?.modelWindows ?? {})) {
-      windows.push([claudeWindowLabel(key), window]);
+      windows.push([claudeWindowLabel(key), window, claudeWindowScope(key)]);
     }
     for (const limit of usage?.limits ?? []) {
       if (limit.kind === "weekly_scoped") {
@@ -123,6 +171,7 @@ export const describeAccountLimits = (
             utilization: limit.percent ?? null,
             resetsAt: limit.resetsAt ?? null,
           },
+          claudeLimitScope(limit.modelDisplayName, limit.modelId),
         ]);
       }
     }
@@ -137,7 +186,9 @@ export const describeAccountLimits = (
     enabled: account.enabled,
     fetchedAt,
     windows: windows
-      .map(([label, window]) => toWindow(label, window, fetchedAt))
+      .map(([label, window, scope]) =>
+        toWindow(label, window, scope, fetchedAt)
+      )
       .filter((window): window is LimitWindow => window !== null),
     savedResets,
   };
