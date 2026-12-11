@@ -95,14 +95,11 @@ export const conversationBindings = sqliteTable(
       .notNull()
       .references(() => apiKeys.id, { onDelete: "cascade" }),
     provider: text("provider", { enum: providers }).notNull(),
-    providerAccountId: text("provider_account_id")
-      .notNull()
-      .references(() => providerAccounts.id, { onDelete: "cascade" }),
+    providerAccountId: text("provider_account_id").notNull(),
     parentId: text("parent_id"),
     client: text("client", {
       enum: ["opencode", "claude-code", "codex", "pi", "unknown"],
     }).notNull(),
-    label: text("label"),
     version: integer("version").notNull(),
     lastMoveId: text("last_move_id"),
     compactionPending: integer("compaction_pending"),

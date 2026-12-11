@@ -34,6 +34,12 @@ export const bindingMovesQuery = (database: Database, limit = 100) =>
     .orderBy(desc(bindingMoves.at))
     .limit(limit);
 
+const eligibleTarget = (row: Binding, to: string) => sql`exists (
+  select 1 from provider_accounts where id = ${to} and provider = ${row.provider}
+    and enabled = 1 and last_refresh_status is not 'reauthorize'
+    and (provider <> 'claude' or expires_at > ${Date.now()})
+)`;
+
 export const insertBinding = async (database: Database, row: Binding) => {
   const [, rows] = await database.batch([
     database.run(sql`
@@ -42,7 +48,7 @@ export const insertBinding = async (database: Database, row: Binding) => {
       select ${row.id}, ${row.apiKeyId}, ${row.provider}, ${row.providerAccountId},
         ${row.parentId}, ${row.client}, ${row.version}, ${row.createdAt}, ${row.boundAt}, ${row.lastSeenAt}
       where exists (select 1 from api_keys where id = ${row.apiKeyId})
-        and exists (select 1 from provider_accounts where id = ${row.providerAccountId} and provider = ${row.provider})
+        and ${eligibleTarget(row, row.providerAccountId)}
       on conflict (id) do nothing`),
     bindingQuery(database, row.id),
   ]);
@@ -120,7 +126,7 @@ export const compareAndMove = async (
       .update(bindings)
       .set({
         ...mainChanges(from),
-        providerAccountId: to,
+        providerAccountId: moving ? to : undefined,
         version: from.version + 1,
         lastMoveId: moveId,
         compactionPending: null,
@@ -128,12 +134,7 @@ export const compareAndMove = async (
         boundAt: moving ? sql`max(${bindings.boundAt}, ${at})` : undefined,
         lastSeenAt: sql`max(${bindings.lastSeenAt}, ${from.lastSeenAt}, ${at})`,
       })
-      .where(
-        and(
-          matches(from),
-          sql`exists (select 1 from provider_accounts where id = ${to} and provider = ${from.provider})`
-        )
-      ),
+      .where(and(matches(from), moving ? eligibleTarget(from, to) : undefined)),
     // The read-back and history must see exactly the CAS winner, even when
     // another writer is waiting. A same-account fence has no move to record.
     database.run(sql`

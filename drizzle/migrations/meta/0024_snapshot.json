@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "c0458bba-fc54-4250-957f-c1e05fa14ae9",
+  "id": "1077d73d-44c3-4cac-b0fa-6fad0e7d942d",
   "prevId": "98c7ea32-6ef5-4827-bdce-e11976753369",
   "tables": {
     "api_keys": {
@@ -219,13 +219,6 @@
           "notNull": true,
           "autoincrement": false
         },
-        "label": {
-          "name": "label",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
         "version": {
           "name": "version",
           "type": "integer",
@@ -343,15 +336,6 @@
           "tableFrom": "conversation_bindings",
           "tableTo": "api_keys",
           "columnsFrom": ["api_key_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "conversation_bindings_provider_account_id_provider_accounts_id_fk": {
-          "name": "conversation_bindings_provider_account_id_provider_accounts_id_fk",
-          "tableFrom": "conversation_bindings",
-          "tableTo": "provider_accounts",
-          "columnsFrom": ["provider_account_id"],
           "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"

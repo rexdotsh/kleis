@@ -42,7 +42,6 @@ const provisionalBinding = (input: Placement): Binding => {
     providerAccountId: input.providerAccountId,
     client: input.client,
     parentId: input.parentId == null ? null : requireDigest(input.parentId),
-    label: null,
     // A deleted and recreated conversation must reject the old incarnation's
     // in-flight touches, CAS writes and manual expectedVersion.
     version: randomInt(1, 2 ** 48),
@@ -75,12 +74,13 @@ export type ResolveAccount = (
 
 type WriteResult = BindingState & { applied: boolean };
 type Operation = { state: BindingState; done: Promise<WriteResult> };
-type Change = {
-  from: Binding;
-  to: string;
-  cause: MoveCause | null;
-  token: string;
-};
+const newChange = (from: Binding, to: string, cause: MoveCause | null) => ({
+  from,
+  to,
+  cause,
+  token: crypto.randomUUID(),
+});
+type Change = ReturnType<typeof newChange>;
 
 export type BindingObservation = {
   providerAccountId: string;
@@ -105,25 +105,24 @@ const toTouch = (
     version: row.version,
     lastSeenAt: startedAt,
   };
-  if (main) {
-    const { fingerprint, firstItemHash, compactionDigest } = main;
-    touch.main = {
-      lastMainAt: startedAt,
-      contextTokens: main.contextTokens,
-      cachedTokens: main.cachedTokens,
-      ...(fingerprint && {
-        mainSystemHash: requireDigest(fingerprint.mainSystemHash),
-        mainToolsHash: requireDigest(fingerprint.mainToolsHash),
-      }),
-      ...(firstItemHash !== undefined && {
-        firstItemHash: requireDigest(firstItemHash),
-      }),
-      ...(compactionDigest !== undefined && {
-        compactionHash:
-          compactionDigest === null ? null : requireDigest(compactionDigest),
-        compactionPending: compactionDigest === null ? null : row.version,
-      }),
-    };
+  if (!main) return touch;
+  const { fingerprint, firstItemHash, compactionDigest } = main;
+  touch.main = {
+    lastMainAt: startedAt,
+    contextTokens: main.contextTokens,
+    cachedTokens: main.cachedTokens,
+  };
+  if (fingerprint) {
+    touch.main.mainSystemHash = requireDigest(fingerprint.mainSystemHash);
+    touch.main.mainToolsHash = requireDigest(fingerprint.mainToolsHash);
+  }
+  if (firstItemHash !== undefined)
+    touch.main.firstItemHash = requireDigest(firstItemHash);
+  if (compactionDigest !== undefined) {
+    touch.main.compactionHash =
+      compactionDigest === null ? null : requireDigest(compactionDigest);
+    touch.main.compactionPending =
+      compactionDigest === null ? null : row.version;
   }
   return touch;
 };
@@ -237,19 +236,14 @@ export const createBindingStore = (
         const rows = await within(read, waitMs);
         if (!rows) throw new Error("Binding lookup timed out");
         if (operations.has(id) || cached !== cache.get(id)) {
-          return (
-            operations.get(id)?.state ??
-            snapshot(cache.get(id)?.binding ?? null)
-          );
+          return estimate(id, cache.get(id)?.binding ?? null);
         }
         const state = estimate(id, rows[0] ?? null);
         remember(id, state.binding);
         return state;
       } catch {
         frozenUntil = Date.now() + CACHE_MS;
-        return (
-          operations.get(id)?.state ?? snapshot(cache.get(id)?.binding ?? null)
-        );
+        return estimate(id, cache.get(id)?.binding ?? null);
       } finally {
         loading.delete(id);
       }
@@ -289,12 +283,7 @@ export const createBindingStore = (
         if (fence) {
           const to =
             (await resolve(from.providerAccountId)) ?? from.providerAccountId;
-          change = {
-            from,
-            to,
-            cause: "hard_override",
-            token: crypto.randomUUID(),
-          };
+          change = newChange(from, to, "hard_override");
         }
         const row = await within(persist(change), fenceMs);
         if (row === undefined) throw new Error("Binding write timed out");
@@ -306,7 +295,15 @@ export const createBindingStore = (
           return { ...snapshot(null), applied: false };
         }
         const replacement = await resolve(row.providerAccountId);
-        if (!replacement || replacement === row.providerAccountId) {
+        const rejectedTarget =
+          change.cause &&
+          row.version === from.version &&
+          replacement === change.to;
+        if (
+          !replacement ||
+          replacement === row.providerAccountId ||
+          rejectedTarget
+        ) {
           const binding = touches.reduce(overlay, row);
           remember(id, binding);
           const applied = initial.cause
@@ -314,22 +311,10 @@ export const createBindingStore = (
             : row.version === initial.from.version;
           return { ...snapshot(binding), applied };
         }
-        if (
-          change.cause &&
-          row.version === from.version &&
-          replacement === change.to
-        ) {
-          throw new Error("Replacement account unavailable");
-        }
         state.binding = row;
         state.targetId = replacement;
         state.status = "pending";
-        change = {
-          from: row,
-          to: replacement,
-          cause: "hard_override",
-          token: crypto.randomUUID(),
-        };
+        change = newChange(row, replacement, "hard_override");
         fence = false;
       } catch {
         frozenUntil = Date.now() + CACHE_MS;
@@ -358,13 +343,7 @@ export const createBindingStore = (
     const { id } = row;
     const active = operations.get(id);
     if (active) return { ...active.state, applied: false };
-    const cached = cache.get(id)?.binding;
-    const source =
-      cause &&
-      cached?.version === row.version &&
-      cached.providerAccountId === row.providerAccountId
-        ? cached
-        : row;
+    const source = cause ? touches.reduce(overlay, row) : row;
     if (cause && source.providerAccountId === targetId)
       return { ...snapshot(source), applied: false };
     if (
@@ -383,12 +362,7 @@ export const createBindingStore = (
       binding: source,
       targetId,
     };
-    const change = {
-      from: source,
-      to: targetId,
-      cause,
-      token: crypto.randomUUID(),
-    };
+    const change = newChange(source, targetId, cause);
     const done = reconcile(change, state, resolve).finally(() =>
       operations.delete(id)
     );
