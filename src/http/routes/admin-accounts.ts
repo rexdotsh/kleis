@@ -58,7 +58,6 @@ import {
   resolveImportedProviderAccountId,
   type ProviderAccountMetadata,
 } from "../../providers/metadata";
-import { readCodexAccessTokenUserId } from "../../providers/codex";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
 import { resolveUsageWindow, usageWindowQuerySchema } from "./usage-window";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
@@ -679,14 +678,6 @@ export const adminAccountsRoutes = new Hono()
           400
         );
       }
-      // Imports renew the account of the same ChatGPT user, so the user comes
-      // from the access token when the metadata leaves it out.
-      if (metadata.provider === "codex" && !metadata.chatgptUserId) {
-        metadata = {
-          ...metadata,
-          chatgptUserId: readCodexAccessTokenUserId(body.accessToken),
-        };
-      }
 
       const accountId = resolveImportedProviderAccountId(
         explicitAccountId,
@@ -724,7 +715,7 @@ export const adminAccountsRoutes = new Hono()
             refreshToken: body.refreshToken ?? null,
             expiresAt,
             accountId,
-            label: body.label ?? null,
+            ...(body.label !== undefined ? { label: body.label } : {}),
             metadata,
           },
           now
