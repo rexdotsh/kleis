@@ -6,7 +6,6 @@ type ProxyProviderMapping = {
   canonicalProvider: CanonicalProvider;
   routeBasePath: "/openai/v1" | "/anthropic/v1";
   npm: string;
-  defaultName: string;
 };
 
 export const proxyProviderMappings: readonly ProxyProviderMapping[] = [
@@ -15,14 +14,12 @@ export const proxyProviderMappings: readonly ProxyProviderMapping[] = [
     canonicalProvider: "openai",
     routeBasePath: "/openai/v1",
     npm: "@ai-sdk/openai",
-    defaultName: "OpenAI",
   },
   {
     internalProvider: "claude",
     canonicalProvider: "anthropic",
     routeBasePath: "/anthropic/v1",
     npm: "@ai-sdk/anthropic",
-    defaultName: "Anthropic",
   },
 ] as const;
 

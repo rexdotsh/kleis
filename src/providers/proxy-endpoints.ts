@@ -1,14 +1,13 @@
 export type CanonicalProvider = "openai" | "anthropic";
 
-export type ProxyEndpoint = "chat_completions" | "responses" | "messages";
+export type ProxyEndpoint = "responses" | "messages";
 
 export type ProxyOperation = "compact";
 
 export type ProxyRouteSuffix =
   | "/responses"
   | "/responses/compact"
-  | "/messages"
-  | "/chat/completions";
+  | "/messages";
 
 type ProxyEndpointRoute = {
   publicProvider: CanonicalProvider;
