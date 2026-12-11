@@ -87,6 +87,67 @@ export const oauthStates = sqliteTable("oauth_states", {
   expiresAt: integer("expires_at", { mode: "number" }).notNull(),
 });
 
+export const conversationBindings = sqliteTable(
+  "conversation_bindings",
+  {
+    id: text("id").primaryKey(),
+    apiKeyId: text("api_key_id")
+      .notNull()
+      .references(() => apiKeys.id, { onDelete: "cascade" }),
+    provider: text("provider", { enum: providers }).notNull(),
+    providerAccountId: text("provider_account_id")
+      .notNull()
+      .references(() => providerAccounts.id, { onDelete: "cascade" }),
+    parentId: text("parent_id"),
+    client: text("client", {
+      enum: ["opencode", "claude-code", "codex", "pi", "unknown"],
+    }).notNull(),
+    label: text("label"),
+    version: integer("version").notNull(),
+    lastMoveId: text("last_move_id"),
+    compactionPending: integer("compaction_pending"),
+    compactionHash: text("compaction_hash"),
+    mainSystemHash: text("main_system_hash"),
+    mainToolsHash: text("main_tools_hash"),
+    firstItemHash: text("first_item_hash"),
+    contextTokens: integer("context_tokens").notNull().default(0),
+    cachedTokens: integer("cached_tokens").notNull().default(0),
+    createdAt: integer("created_at").notNull(),
+    boundAt: integer("bound_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+    lastMainAt: integer("last_main_at"),
+  },
+  (table) => [
+    index("conversation_bindings_account_seen_idx").on(
+      table.providerAccountId,
+      table.lastSeenAt
+    ),
+    index("conversation_bindings_key_provider_idx").on(
+      table.apiKeyId,
+      table.provider
+    ),
+    index("conversation_bindings_seen_idx").on(table.lastSeenAt),
+  ]
+);
+
+export const bindingMoves = sqliteTable(
+  "binding_moves",
+  {
+    id: text("id").primaryKey(),
+    bindingId: text("binding_id").notNull(),
+    apiKeyId: text("api_key_id").notNull(),
+    provider: text("provider", { enum: providers }).notNull(),
+    fromAccountId: text("from_account_id").notNull(),
+    toAccountId: text("to_account_id").notNull(),
+    cause: text("cause", {
+      enum: ["manual", "hard_override", "idle", "compaction", "failover"],
+    }).notNull(),
+    at: integer("at").notNull(),
+    contextTokens: integer("context_tokens").notNull(),
+  },
+  (table) => [index("binding_moves_at_idx").on(table.at)]
+);
+
 export const requestUsageBuckets = sqliteTable(
   "request_usage_buckets",
   {
