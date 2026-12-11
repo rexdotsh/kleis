@@ -1,0 +1,41 @@
+import { zValidator } from "@hono/zod-validator";
+import { Hono } from "hono";
+import { z } from "zod";
+
+import type { Database } from "../../db";
+import {
+  getRoutingSettings,
+  patchRoutingSettings,
+} from "../../db/repositories/routing-settings";
+import { providers } from "../../db/schema";
+
+const validateProvider = zValidator(
+  "param",
+  z.strictObject({ provider: z.enum(providers) })
+);
+const settingsPatch = z
+  .partialRecord(z.enum(["pooling", "forcePrimary", "failover"]), z.boolean())
+  .refine((patch) => Object.keys(patch).length > 0);
+
+export const createRoutingSettingsRoutes = (database: Database) =>
+  new Hono()
+    .get("/", async (context) =>
+      context.json({ settings: await getRoutingSettings(database) })
+    )
+    .get("/:provider", validateProvider, async (context) => {
+      const { provider } = context.req.valid("param");
+      const settings = await getRoutingSettings(database);
+      return context.json({ settings: settings[provider] });
+    })
+    .patch(
+      "/:provider",
+      validateProvider,
+      zValidator("json", settingsPatch),
+      async (context) => {
+        const { provider } = context.req.valid("param");
+        const patch = context.req.valid("json");
+        return context.json({
+          settings: await patchRoutingSettings(database, provider, patch),
+        });
+      }
+    );
