@@ -7,6 +7,31 @@ const now = Date.parse("2026-10-19T00:00:00Z");
 const reset = now + 4 * 3_600_000;
 const required = "Usage credits are required for this model.";
 
+test("a rejected model window gets its reset without exhausting the shared allowance", () => {
+  const headers = new Headers({
+    "anthropic-ratelimit-unified-status": "rejected",
+    "anthropic-ratelimit-unified-representative-claim": "seven_day_opus",
+    "anthropic-ratelimit-unified-reset": String(reset / 1000),
+    "anthropic-ratelimit-unified-7d-utilization": "0.99999",
+  });
+  const windows = readClaudeLiveLimits(headers, {
+    error: {
+      message:
+        "This request would exceed your account's rate limit. Please try again later.",
+      details: { error_code: "extra_usage_out_of_credits" },
+    },
+  })?.windows;
+  expect(windows?.seven_day?.utilization).toBeCloseTo(99.999, 3);
+  expect(windows?.seven_day_opus).toEqual({
+    utilization: 100,
+    resetsAt: new Date(reset).toISOString(),
+  });
+  const terminal = readClaudeLiveLimits(headers, {
+    error: { message: required },
+  });
+  expect(terminal?.windows.seven_day_opus).toBeUndefined();
+});
+
 const rejected = async (
   error: { message: string; details?: { error_code: string } },
   reason?: string
@@ -79,11 +104,6 @@ test("billing lookup failures, temporary holds and exhausted credits keep the Cl
     await rejected({ message: required }, "org_level_disabled_until"),
     await rejected({
       message: required,
-      details: { error_code: "extra_usage_out_of_credits" },
-    }),
-    await rejected({
-      message:
-        "This request would exceed your account's rate limit. Please try again later.",
       details: { error_code: "extra_usage_out_of_credits" },
     }),
   ]) {
