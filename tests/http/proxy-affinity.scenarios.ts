@@ -1,0 +1,426 @@
+import {
+  afterAll,
+  beforeEach,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
+import { createClient } from "@libsql/client";
+import { migrate } from "drizzle-orm/libsql/migrator";
+import { Hono } from "hono";
+import { bindingStoreFor } from "../../src/domain/routing/binding-store";
+import { namespaceCodexKey } from "../../src/providers/proxies/codex-proxy";
+
+if (
+  process.env.TURSO_CONNECTION_URL !== ":memory:" ||
+  process.env.TURSO_AUTH_TOKEN
+) {
+  throw new Error("Affinity scenarios require an in-memory database");
+}
+// A primary change runs in a transaction on a new libSQL connection.
+process.env.TURSO_CONNECTION_URL = "file::memory:?cache=shared";
+const anchor = createClient({ url: process.env.TURSO_CONNECTION_URL });
+afterAll(() => anchor.close());
+const { db } = await import("../../src/db");
+const {
+  providerAccounts,
+  conversationBindings,
+  bindingMoves,
+  requestUsageBuckets,
+} = await import("../../src/db/schema");
+const { createApiKey, updateApiKey } =
+  await import("../../src/db/repositories/api-keys");
+const {
+  deleteProviderAccount,
+  setPrimaryProviderAccount,
+  markProviderAccountNeedsReauthorization,
+} = await import("../../src/db/repositories/provider-accounts");
+const { requireProxyApiKey } =
+  await import("../../src/http/middleware/api-key-auth");
+const { proxyRoutes, flushProxyUsage } =
+  await import("../../src/http/routes/proxy");
+await migrate(db, { migrationsFolder: "./drizzle/migrations" });
+const app = new Hono().use("*", requireProxyApiKey).route("/", proxyRoutes);
+const store = bindingStoreFor(db);
+let key: Awaited<ReturnType<typeof createApiKey>>;
+const calls: string[] = [];
+const message = () =>
+  Response.json({ type: "message", usage: { input_tokens: 6000 } });
+let respond: (init: RequestInit) => Response | Promise<Response>;
+globalThis.fetch = (async (_url, init) => {
+  calls.push(
+    new Headers(init?.headers).get("authorization")?.slice(7) ?? "missing"
+  );
+  return respond(init ?? {});
+}) as typeof fetch;
+const advance = (minutes: number) =>
+  setSystemTime(new Date(Date.now() + minutes * 60_000));
+
+beforeEach(async () => {
+  await flushProxyUsage();
+  await store.flush();
+  await db.delete(requestUsageBuckets);
+  await db.delete(bindingMoves);
+  await db.delete(conversationBindings);
+  await db.delete(providerAccounts);
+  advance(1);
+  const now = Date.now();
+  for (const id of ["a", "b", "c", "d", "off"]) {
+    await db.insert(providerAccounts).values({
+      id,
+      provider: id === "c" || id === "d" ? "codex" : "claude",
+      isPrimary: id === "a" || id === "c",
+      enabled: id !== "off",
+      accessToken: id,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: now + 24 * 3_600_000,
+    });
+  }
+  key = await createApiKey(db, {}, now);
+  calls.length = 0;
+  respond = message;
+});
+
+const pin = (...accountScopes: string[]) =>
+  updateApiKey(db, key.id, { ...key, accountScopes });
+const send = async (
+  path: string,
+  headers: Record<string, string>,
+  body: object
+) => {
+  const response = await app.request(path, {
+    method: "POST",
+    headers: { authorization: `Bearer ${key.key}`, ...headers },
+    body: JSON.stringify(body),
+  });
+  await response.text();
+  return response.status;
+};
+const claude = (session = "thread", headers = {}, body = {}) =>
+  send(
+    "/anthropic/v1/messages",
+    {
+      "x-claude-code-session-id": session,
+      "x-claude-code-request-class": "main",
+      ...headers,
+    },
+    {
+      model: "claude-sonnet",
+      messages: [{ role: "user", content: "hello" }],
+      ...body,
+    }
+  );
+const codex = (session: string, body = {}, headers = {}) =>
+  send(
+    "/openai/v1/responses",
+    {
+      "x-opencode-session-id": session,
+      ...headers,
+    },
+    { model: "openai/staged", input: "hello", ...body }
+  );
+const stream = (...events: object[]) =>
+  new Response(
+    events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } }
+  );
+
+test("a primary switch keeps the warm thread and its explicit fork; fresh agents start on the new primary", async () => {
+  await claude();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await claude();
+  await claude("thread", {
+    "x-claude-code-agent-id": "fork",
+    "x-claude-code-agent-type": "fork",
+  });
+  await claude("thread", { "x-claude-code-agent-id": "child" });
+  await claude("fresh");
+  expect(calls).toEqual(["a", "a", "a", "b", "b"]);
+  await flushProxyUsage();
+  const counts = await db.select().from(requestUsageBuckets);
+  expect(counts).toContainEqual(
+    expect.objectContaining({
+      providerAccountId: "a",
+      requestCount: 3,
+      inputTokens: 18000,
+    })
+  );
+  expect(counts).toContainEqual(
+    expect.objectContaining({
+      providerAccountId: "b",
+      requestCount: 2,
+      inputTokens: 12000,
+    })
+  );
+});
+
+test("warm turns use the in-memory binding and candidate pool without waiting for database reads or touches", async () => {
+  await pin("a");
+  await claude();
+  setSystemTime(new Date(Date.now() + 100));
+  const execute = spyOn(db.$client, "execute");
+  const batch = spyOn(db.$client, "batch");
+  try {
+    expect(await claude()).toBe(200);
+    expect(execute).not.toHaveBeenCalled();
+    expect(batch).not.toHaveBeenCalled();
+  } finally {
+    execute.mockRestore();
+    batch.mockRestore();
+  }
+  await store.flush();
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { lastMainAt: Date.now(), contextTokens: 6000 },
+  ]);
+});
+
+test("a pin edit during concurrent binding creation wins before either request is forwarded", async () => {
+  const batch = db.$client.batch.bind(db.$client);
+  const start = Promise.withResolvers<undefined>();
+  const resume = Promise.withResolvers<undefined>();
+  db.$client.batch = async (...args) => {
+    db.$client.batch = batch;
+    start.resolve(undefined);
+    await resume.promise;
+    return batch(...args);
+  };
+  const pending = Promise.all([claude(), claude()]);
+  await start.promise;
+  await pin("b");
+  resume.resolve(undefined);
+  expect(await pending).toEqual([200, 200]);
+  expect(calls).toEqual(["b", "b"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "b" },
+  ]);
+});
+
+test("a hard override applies to a title, but disabled and rejected pins cannot escape to another seat", async () => {
+  await claude();
+  await pin("b", "off", "c");
+  await claude("thread", { "x-claude-code-request-class": "title" });
+  await markProviderAccountNeedsReauthorization(db, "b", "b", Date.now());
+  expect(await claude()).toBe(502);
+  await pin("off", "c");
+  expect(await claude()).toBe(403);
+  expect(await codex("other-provider")).toBe(200);
+  expect(calls).toEqual(["a", "b", "c"]);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { cause: "hard_override", toAccountId: "b" },
+  ]);
+});
+
+test("a rejected Claude sign-in forces the next bound turn onto an eligible account", async () => {
+  await claude();
+  await markProviderAccountNeedsReauthorization(db, "a", "a", Date.now());
+  expect(await claude()).toBe(200);
+  expect(calls).toEqual(["a", "b"]);
+});
+
+test("only a matching tool-bearing main turn can spend the idle opportunity", async () => {
+  const turn = (body = {}) =>
+    send(
+      "/anthropic/v1/messages",
+      { "x-opencode-session-id": "s" },
+      {
+        model: "claude-sonnet",
+        system: "instructions",
+        tools: [{ name: "lookup" }],
+        messages: [],
+        ...body,
+      }
+    );
+  await turn();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  advance(61);
+  await turn({ tools: [] });
+  respond = () =>
+    Response.json({ type: "message", usage: { input_tokens: 100 } });
+  await turn({ system: "title" });
+  await turn();
+  expect(calls).toEqual(["a", "a", "a", "b"]);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { cause: "idle", contextTokens: 6000 },
+  ]);
+});
+
+test.each(["json", "sse"])(
+  "only a matching post-compaction main uses the %s marker",
+  async (transport) => {
+    const block = { type: "compaction", content: "summary" };
+    const usage = {
+      iterations: [
+        { type: "compaction", input_tokens: 50000 },
+        { type: "message", input_tokens: 500, cache_read_input_tokens: 1000 },
+      ],
+    };
+    respond = () =>
+      transport === "json"
+        ? Response.json({ type: "message", content: [block], usage })
+        : stream(
+            { type: "message_start", message: { usage } },
+            { type: "content_block_start", index: 0, content_block: block },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_stop" }
+          );
+    await claude();
+    await store.flush();
+    expect(await db.select().from(conversationBindings)).toMatchObject([
+      { contextTokens: 1500, cachedTokens: 1000 },
+    ]);
+    await setPrimaryProviderAccount(db, "b", Date.now());
+    advance(11);
+    respond = message;
+    const replay = (content = block.content) => ({
+      messages: [{ role: "assistant", content: [{ ...block, content }] }],
+    });
+    await claude(
+      "thread",
+      { "x-claude-code-request-class": "title" },
+      replay()
+    );
+    await claude("thread", {}, replay("other"));
+    await claude("thread", {}, replay());
+    await setPrimaryProviderAccount(db, "a", Date.now());
+    advance(11);
+    await claude("thread", {}, replay());
+    expect(calls).toEqual(["a", "a", "a", "b", "b"]);
+  }
+);
+
+test("gateway handoffs respect dwell and scoped capacity without a paid pressure move", async () => {
+  const hint = { "x-claude-code-context-compacted": "manual" };
+  const limits = (name: string) => () =>
+    Response.json(
+      { type: "message" },
+      {
+        headers: {
+          [`anthropic-ratelimit-unified-${name}-utilization`]: "0.99",
+        },
+      }
+    );
+  respond = limits("5h");
+  await claude();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await claude("thread", hint);
+  advance(11);
+  await claude();
+  respond = limits("7d_oi");
+  await claude("another");
+  await claude("thread", hint, { model: "claude-fable" });
+  await claude("thread", hint);
+  expect(calls).toEqual(["a", "a", "a", "b", "a", "b"]);
+});
+
+test("a successful matching turn during dwell consumes the marker even without a move", async () => {
+  const block = { type: "compaction", content: "summary" };
+  respond = () =>
+    Response.json({
+      type: "message",
+      content: [block],
+      usage: { iterations: [{ type: "compaction", input_tokens: 8000 }] },
+    });
+  await claude();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  respond = message;
+  const replay = { messages: [{ role: "assistant", content: [block] }] };
+  advance(1);
+  await claude("thread", {}, replay);
+  advance(10);
+  await claude("thread", {}, replay);
+  expect(calls).toEqual(["a", "a", "a"]);
+});
+
+test("a Codex continuation stays on its owner, even when a child shares its cache key, and fails closed after repinning", async () => {
+  const seen: string[] = [];
+  respond = (init) => {
+    seen.push(new Headers(init.headers).get("session-id") ?? "");
+    return Response.json({ status: "completed" });
+  };
+  const shared = { "x-session-affinity": "parent" };
+  const history = {
+    input: [{ type: "reasoning", encrypted_content: "opaque" }],
+  };
+  await codex("parent", {}, shared);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  advance(61);
+  await codex("child", { model: "other" }, shared);
+  await codex("parent", history, shared);
+  await pin("d");
+  expect(await codex("parent", history, shared)).toBe(409);
+  expect(calls).toEqual(["c", "d", "c"]);
+  expect(seen).toEqual(
+    await Promise.all(
+      calls.map((id) => namespaceCodexKey(`${key.id}:${id}`, "parent"))
+    )
+  );
+});
+
+test("a plaintext side call cannot reassign a deleted owner's sealed history", async () => {
+  const history = { previous_response_id: "old" };
+  await codex("thread", history);
+  await deleteProviderAccount(db, "c");
+  await codex("thread", { input: "write a title" });
+  expect(await codex("thread", history)).toBe(409);
+  expect(await codex("fresh")).toBe(200);
+  expect(calls).toEqual(["c", "d"]);
+});
+
+const denial = () =>
+  Response.json(
+    {
+      detail:
+        "The 'staged' model is not supported when using Codex with a ChatGPT account.",
+    },
+    { status: 400 }
+  );
+test("a failed stream does not establish model access; a completed JSON response does", async () => {
+  await pin("d");
+  respond = () =>
+    stream({
+      type: "response.failed",
+      response: { status: "failed", usage: { input_tokens: 200 } },
+    });
+  await codex("failed");
+  await pin();
+  respond = () => Response.json({ status: "incomplete" });
+  await codex("unknown");
+  await pin("d");
+  respond = () => Response.json({ status: "completed" });
+  await codex("completed");
+  await pin();
+  await codex("new");
+  expect(calls).toEqual(["d", "c", "d", "d"]);
+});
+test("a portable denied first turn can be retried by the client; model evidence never moves legacy history", async () => {
+  respond = denial;
+  expect(await codex("first")).toBe(400);
+  expect(calls).toEqual(["c"]);
+  respond = () =>
+    stream({ type: "response.completed", response: { status: "completed" } });
+  await codex("first");
+  advance(21);
+  await codex("new");
+  await codex("legacy", { previous_response_id: "old" });
+  await codex("different-model", { model: "not-staged" });
+  expect(calls).toEqual(["c", "d", "d", "c", "c"]);
+});
+
+test("a concurrent first turn prevents a model denial from displacing the owner", async () => {
+  const started = Promise.withResolvers<undefined>();
+  const gate = Promise.withResolvers<Response>();
+  respond = () => {
+    started.resolve(undefined);
+    return gate.promise;
+  };
+  const first = codex("shared");
+  await started.promise;
+  respond = message;
+  await codex("shared", { model: "other" });
+  gate.resolve(denial());
+  expect(await first).toBe(400);
+  expect(await codex("shared")).toBe(400);
+  expect(calls).toEqual(["c", "c"]);
+});

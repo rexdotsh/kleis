@@ -15,6 +15,7 @@ import {
 } from "../../usage/token-usage";
 import CODEX_DEFAULT_INSTRUCTIONS from "../codex-default-instructions.txt";
 import { createOpenAiSseUsagePassthrough } from "./openai-sse-passthrough";
+import { isCompletedResponse } from "./openai-responses-event";
 import {
   isEventStreamResponse,
   passthroughProxyResponse,
@@ -213,10 +214,13 @@ export const transformCodexRequestBody = (
 
 const transformCodexResponse = async (
   response: Response,
-  onTokenUsage: ((usage: TokenUsage) => void) | null | undefined,
   isStreamingRequest: boolean,
-  providerAccountId: string | undefined,
-  onStreamEnd: ((statusCode: number) => void) | null | undefined
+  {
+    onTokenUsage,
+    providerAccountId,
+    onStreamEnd,
+    onCompleted,
+  }: CodexProxyPreparationInput
 ): Promise<Response> => {
   if (!response.body) {
     return passthroughProxyResponse(response);
@@ -234,6 +238,7 @@ const transformCodexResponse = async (
       providerAccountId,
       onTokenUsage,
       onStreamEnd,
+      onCompleted,
     });
   }
   if (isStreamingRequest && !contentType.includes("application/json")) {
@@ -242,7 +247,10 @@ const transformCodexResponse = async (
 
   return transformJsonResponse({
     response,
-    readUsage: readOpenAiResponsesUsageFromResponse,
+    readUsage: (payload) => {
+      if (response.ok && isCompletedResponse(payload)) onCompleted?.();
+      return readOpenAiResponsesUsageFromResponse(payload);
+    },
     onTokenUsage,
   });
 };
@@ -317,6 +325,7 @@ type CodexProxyPreparationInput = {
   promptCacheKey?: string | null;
   onTokenUsage?: ((usage: TokenUsage) => void) | null;
   onStreamEnd?: ((statusCode: number) => void) | null;
+  onCompleted?: () => void;
 };
 
 type CodexProxyPreparationResult = {
@@ -377,12 +386,6 @@ export const prepareCodexProxyRequest = (
     bodyJson,
     bodyText: bodyJson ? JSON.stringify(bodyJson) : input.bodyText,
     transformResponse: (response: Response): Promise<Response> =>
-      transformCodexResponse(
-        response,
-        input.onTokenUsage,
-        isStreamingRequest,
-        input.providerAccountId,
-        input.onStreamEnd
-      ),
+      transformCodexResponse(response, isStreamingRequest, input),
   };
 };

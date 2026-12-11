@@ -11,6 +11,7 @@ import {
 import { parseBearerToken } from "../utils/bearer";
 import {
   isModelInScope,
+  type ProxyRoute,
   readProxyRequestBody,
   resolveProxyRoute,
 } from "../proxy-routing";
@@ -80,6 +81,21 @@ export const requireApiKey = createMiddleware(async (context, next) => {
   await next();
 });
 
+export const proxyScopeError = (
+  key: ApiKeyRecord,
+  route: ProxyRoute,
+  model: string | null
+) => {
+  if (
+    key.providerScopes?.length &&
+    !key.providerScopes.includes(route.provider)
+  )
+    return `API key is not allowed to access provider: ${route.provider}`;
+  if (model && !isModelInScope({ model, route, modelScopes: key.modelScopes }))
+    return `API key is not allowed to access model: ${model}`;
+  return null;
+};
+
 export const requireProxyApiKey = createMiddleware(async (context, next) => {
   const auth = await authenticateApiKey(context);
   if (auth instanceof Response) {
@@ -117,35 +133,12 @@ export const requireProxyApiKey = createMiddleware(async (context, next) => {
     return invalidApiKeyResponse(context);
   }
 
-  if (route && apiKey.providerScopes?.length) {
-    if (!apiKey.providerScopes.includes(route.provider)) {
-      return context.json(
-        {
-          error: "forbidden",
-          message: `API key is not allowed to access provider: ${route.provider}`,
-        },
-        403
-      );
-    }
+  if (route) {
+    const message = proxyScopeError(apiKey, route, requestedModel);
+    if (message) return context.json({ error: "forbidden", message }, 403);
   }
 
-  if (isProxyRequest && apiKey.modelScopes?.length) {
-    const allowed = isModelInScope({
-      model: requestedModel,
-      route,
-      modelScopes: apiKey.modelScopes,
-    });
-    if (!allowed) {
-      return context.json(
-        {
-          error: "forbidden",
-          message: `API key is not allowed to access model: ${requestedModel}`,
-        },
-        403
-      );
-    }
-  }
-
+  context.set("apiKey", apiKey);
   context.set("proxyApiKeyId", apiKey.id);
   context.set("proxyApiKeyAccountScopeIds", apiKey.accountScopes);
   await next();
