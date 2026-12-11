@@ -13,7 +13,10 @@ import type {
 } from "../../src/providers/metadata";
 import type { CodexLiveLimits } from "../../src/providers/account-tracking/live-limits";
 import { prepareClaudeProxyRequest } from "../../src/providers/proxies/claude-proxy";
-import { prepareCodexProxyRequest } from "../../src/providers/proxies/codex-proxy";
+import {
+  namespaceCodexKey,
+  prepareCodexProxyRequest,
+} from "../../src/providers/proxies/codex-proxy";
 import {
   closeCodexWebSocketSessions,
   setCodexWebSocketConstructorForTests,
@@ -1823,6 +1826,44 @@ describe("proxy contract: codex", () => {
       "user-agent": "fake-client/1.2.3",
       "openai-beta": "fake_beta=1,responses_websockets=2026-02-06",
     });
+  });
+
+  test("OpenCode children keep independent sockets under their parent's Codex affinity", async () => {
+    const handshakes: Record<string, string>[] = [];
+    const sent: unknown[] = [];
+    installCodexWebSocketMock(
+      [{ id: "resp_parent" }, { id: "resp_child" }, { id: "resp_next" }],
+      sent,
+      handshakes
+    );
+    const accountKey = "key-1:account-1";
+    const sessionId = "ses_parent";
+    const upstreamSessionId = await namespaceCodexKey(accountKey, sessionId);
+    const send = (ownId: string) =>
+      tryProxyCodexWebSocket({
+        accountKey,
+        sessionId,
+        upstreamSessionId,
+        headers: new Headers({
+          "x-opencode-session-id": ownId,
+          "x-session-affinity": upstreamSessionId,
+        }),
+        bodyJson: codexStreamingUsageBody,
+      });
+
+    const [parent, child] = await Promise.all([
+      send(sessionId),
+      send("ses_child"),
+    ]);
+    expect(await parent?.text()).toContain("resp_parent");
+    expect(await child?.text()).toContain("resp_child");
+    await (await send(sessionId))?.text();
+
+    expect(handshakes.map((headers) => headers["x-session-affinity"])).toEqual([
+      upstreamSessionId,
+      upstreamSessionId,
+    ]);
+    expect(sent[2]).toMatchObject({ previous_response_id: "resp_parent" });
   });
 
   test("uses websocket cached delta transport for streaming requests", async () => {
