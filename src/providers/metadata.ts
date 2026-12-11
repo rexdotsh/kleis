@@ -71,13 +71,6 @@ export const parseImportedProviderAccountMetadata = (input: {
   return parsed.data;
 };
 
-export const resolveImportedProviderAccountId = (
-  explicitAccountId: string | null,
-  metadata: ProviderAccountMetadata
-): string | null =>
-  explicitAccountId ||
-  (metadata.provider === "codex" ? metadata.chatgptAccountId : null);
-
 export const parseProviderAccountMetadata = (
   metadataJson: string | null
 ): ProviderAccountMetadata | null => {

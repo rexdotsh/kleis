@@ -55,7 +55,6 @@ import { providers } from "../../db/schema";
 import {
   parseImportedProviderAccountMetadata,
   providerAccountMetadataSchema,
-  resolveImportedProviderAccountId,
   type ProviderAccountMetadata,
 } from "../../providers/metadata";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
@@ -657,32 +656,19 @@ export const adminAccountsRoutes = new Hono()
     async (context) => {
       const { provider } = context.req.valid("param");
       const body = context.req.valid("json");
-      const explicitAccountId = body.accountId ?? null;
+      const accountId = body.accountId ?? null;
 
       let metadata: ProviderAccountMetadata;
       try {
         metadata = parseImportedProviderAccountMetadata({
           provider,
-          accountId: explicitAccountId,
+          accountId,
           metadata: body.metadata,
         });
-      } catch (error) {
-        return context.json(
-          {
-            error: "bad_request",
-            message:
-              error instanceof Error
-                ? error.message
-                : "Invalid provider metadata payload",
-          },
-          400
-        );
+      } catch {
+        return context.json(invalidMetadataBody, 400);
       }
 
-      const accountId = resolveImportedProviderAccountId(
-        explicitAccountId,
-        metadata
-      );
       const now = Date.now();
       const expiresAt = toMillisecondsTimestamp(body.expiresAt);
       if (expiresAt <= now) {
