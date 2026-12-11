@@ -518,6 +518,26 @@ const readToolsUsedHeader = (payload: unknown): string => {
   );
 };
 
+// Claude Code 2.1.337 classifies the same request differently for each header.
+// Match both together so unrelated client labels can't be mixed and forwarded.
+const CLAUDE_REQUEST_CLASS_PAIRS = [
+  ["auxiliary", "summary-extraction"],
+  ["subagent", "blocking-subagent"],
+  ["workflow", "background-task"],
+  ["compaction", "main"],
+] as const;
+
+const readClaudeRequestClasses = (headers: Headers) => {
+  const codeClass = headers.get("x-claude-code-request-class");
+  const firstPartyClass = headers.get("x-claude-1p-request-class");
+  return (
+    CLAUDE_REQUEST_CLASS_PAIRS.find(
+      ([code, firstParty]) =>
+        code === codeClass && firstParty === firstPartyClass
+    ) ?? (["main", "main"] as const)
+  );
+};
+
 const STAINLESS_OS_NAMES: Record<string, string> = {
   darwin: "MacOS",
   linux: "Linux",
@@ -614,12 +634,13 @@ export const prepareClaudeProxyRequest = (
   input.headers.set("content-type", "application/json");
   input.headers.set("user-agent", CLAUDE_CLI_USER_AGENT);
   input.headers.set("x-app", "cli");
-  input.headers.set("x-claude-1p-request-class", "main");
+  const [codeClass, firstPartyClass] = readClaudeRequestClasses(incoming);
+  input.headers.set("x-claude-1p-request-class", firstPartyClass);
   input.headers.set(
     "x-claude-code-prompt-id",
     readPromptId(sessionId, messages)
   );
-  input.headers.set("x-claude-code-request-class", "main");
+  input.headers.set("x-claude-code-request-class", codeClass);
   input.headers.set(
     "x-claude-code-sandy-plover",
     readToolsUsedHeader(transformedPayload)
