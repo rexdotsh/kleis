@@ -4,10 +4,7 @@ import {
   claudeWindowScope,
   limitAppliesToModel,
 } from "../account-tracking/limit-scope";
-import {
-  CLAUDE_WINDOW_HEADERS,
-  type LiveLimits,
-} from "../account-tracking/live-limits";
+import type { LiveLimits } from "../account-tracking/live-limits";
 import { requiresClaudeExtraUsage } from "../claude-extra-usage";
 import {
   createProxyResponseHeaders,
@@ -78,30 +75,22 @@ const exhaustedResets = (
     const windows = limits?.provider === "claude" ? limits.windows : {};
     let unifiedReset = hints.unifiedReset;
     const resets: number[] = [];
-    let claimFull = false;
-    for (const [key, name] of Object.entries(CLAUDE_WINDOW_HEADERS)) {
-      // Cached percentages round near-full fractions up to 100%.
-      const fraction = headers.get(
-        `anthropic-ratelimit-unified-${name}-utilization`
-      );
-      const full = (nonnegativeNumber(fraction) ?? 0) >= 1;
-      if (key === claim) {
-        claimFull = full;
-        continue;
-      }
-      const at = futureTimestamp(Date.parse(windows[key]?.resetsAt ?? ""), now);
+    for (const [key, window] of Object.entries(windows)) {
+      if (key === claim) continue;
+      const at = futureTimestamp(Date.parse(window.resetsAt ?? ""), now);
       if (at === null) continue;
-      if (full && applies(key)) resets.push(at);
+      if ((window.utilization ?? 0) >= 100 && applies(key)) resets.push(at);
       else if (at === unifiedReset) {
         // A unified hint can repeat a window that doesn't block this model.
         unifiedReset = null;
       }
     }
     // A rejected claim is itself evidence of exhaustion, even without a reading.
-    const claimBlocks = (rejected || claimFull) && applies(claim);
-    const claimedAt = windows[claim]?.resetsAt;
+    const { utilization, resetsAt } = windows[claim] ?? {};
+    const claimBlocks =
+      (rejected || (utilization ?? 0) >= 100) && applies(claim);
     const claimedReset = claimBlocks
-      ? futureTimestamp(claimedAt ? Date.parse(claimedAt) : unifiedReset, now)
+      ? futureTimestamp(resetsAt ? Date.parse(resetsAt) : unifiedReset, now)
       : null;
     if (!rejected && claimedReset === null) return [];
     if (claimedReset !== null) resets.push(claimedReset);
