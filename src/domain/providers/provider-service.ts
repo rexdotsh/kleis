@@ -5,9 +5,9 @@ import {
   findProviderAccountById,
   findProviderAccountsByIds,
   findProviderAccountsWithIdentity,
-  findPrimaryProviderAccount,
   hasActiveProviderAccountRefreshLock,
   isUniqueConstraintError,
+  listProviderAccounts,
   markProviderAccountNeedsReauthorization,
   oauthIdentityKey,
   recordProviderAccountRefreshFailure,
@@ -843,11 +843,7 @@ const refreshProviderAccountOnce = async (
 };
 
 const ROUTABLE_ACCOUNT_CACHE_TTL_MS = 15_000;
-const routableAccountCache = createLookupCache<ProviderAccountRecord | null>(
-  ROUTABLE_ACCOUNT_CACHE_TTL_MS
-);
-
-const pinnedAccountCache = createLookupCache<ProviderAccountRecord[]>(
+const accountCache = createLookupCache<ProviderAccountRecord[]>(
   ROUTABLE_ACCOUNT_CACHE_TTL_MS
 );
 
@@ -873,41 +869,59 @@ export const findPinnedProviderAccounts = (
   if (!ids.length) {
     return Promise.resolve([]);
   }
-  return pinnedAccountCache.get(
+  return accountCache.get(
     database,
-    `pinned:${provider}:${ids.join(",")}`,
-    async () =>
-      (await findProviderAccountsByIds(database, ids)).filter(
-        (candidate) => candidate.provider === provider
-      )
+    `pinned:${provider}:${JSON.stringify(ids)}`,
+    async () => {
+      const rows = await findProviderAccountsByIds(database, ids);
+      if (rows.length !== ids.length) throw new Error("Missing pinned account");
+      return rows.filter((candidate) => candidate.provider === provider);
+    }
   );
 };
 
-// Requests use the key's pinned accounts for the provider when it has any,
-// and the provider's primary account otherwise.
-export const findRoutingCandidates = async (
+export type RoutingPool = {
+  pinned: boolean;
+  accounts: readonly ProviderAccountRecord[];
+};
+
+export const findRoutingPool = async (
   database: Database,
   provider: Provider,
   allowedAccountIds: readonly string[] | null | undefined
-): Promise<ProviderAccountRecord[]> => {
+): Promise<RoutingPool> => {
   const pinned = await findPinnedProviderAccounts(
     database,
     provider,
     allowedAccountIds
   );
-  if (pinned.length) {
-    return pinned;
-  }
-  const primary = await routableAccountCache.get(
-    database,
-    `primary:${provider}`,
-    () => findPrimaryProviderAccount(database, provider)
+  if (pinned.length) return { pinned: true, accounts: pinned };
+  const accounts = await accountCache.get(database, provider, () =>
+    listProviderAccounts(database, provider)
   );
-  return primary ? [primary] : [];
+  return { pinned: false, accounts };
 };
 
-// The account a request routes to; an expired or rejected one is still
-// chosen, and its refresh or reauthorization error fails the request.
+const needsReauthorization = (account: ProviderAccountRecord, now: number) =>
+  account.lastRefreshStatus === "reauthorize" ||
+  (account.provider === "claude" && account.expiresAt <= now);
+
+export const eligibleAccounts = (pool: RoutingPool, now: number) =>
+  pool.accounts.filter(
+    (account) => account.enabled && !needsReauthorization(account, now)
+  );
+
+export const findRoutingCandidates = async (
+  database: Database,
+  provider: Provider,
+  allowedAccountIds: readonly string[] | null | undefined
+): Promise<readonly ProviderAccountRecord[]> => {
+  const pool = await findRoutingPool(database, provider, allowedAccountIds);
+  return pool.pinned
+    ? pool.accounts
+    : pool.accounts.filter((account) => account.isPrimary && account.enabled);
+};
+
 export const selectRoutedAccount = (
   candidates: readonly ProviderAccountRecord[]
 ): ProviderAccountRecord | null =>
@@ -917,16 +931,28 @@ export const getRoutableProviderAccount = async (
   database: Database,
   provider: Provider,
   now: number,
-  input?: {
-    allowedAccountIds?: readonly string[] | null;
-  }
+  input?:
+    | { allowedAccountIds?: readonly string[] | null }
+    | { pool: RoutingPool; account: ProviderAccountRecord | null }
 ): Promise<ProviderAccountRecord | null> => {
-  const account = selectRoutedAccount(
-    await findRoutingCandidates(database, provider, input?.allowedAccountIds)
-  );
-  if (!account) {
-    return null;
+  const pool =
+    input && "pool" in input
+      ? input.pool
+      : await findRoutingPool(database, provider, input?.allowedAccountIds);
+  const account =
+    input && "account" in input
+      ? pool.accounts.find((row) => row.id === input.account?.id)
+      : eligibleAccounts(pool, now)[0];
+  const candidate = account ?? selectRoutedAccount(pool.accounts);
+  if (!candidate?.enabled || candidate.provider !== provider) return null;
+  if (candidate.provider === "claude" && needsReauthorization(candidate, now)) {
+    await flagClaudeReauthorization(database, candidate);
+    throw new ProviderAccountNeedsReauthorizationError(
+      "Claude sign-in has expired or was rejected; reauthorize the account in Kleis"
+    );
   }
+  assertProviderRefreshAllowed(candidate);
+  if (!account) return null;
 
   if (!isRefreshDue(account, now)) {
     return account;

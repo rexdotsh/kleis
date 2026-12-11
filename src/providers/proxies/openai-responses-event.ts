@@ -10,6 +10,16 @@ const STRING_FIELDS = ["id", "item_id", "response_id", "call_id", "delta"];
 const INDEX_FIELDS = ["output_index", "content_index", "summary_index"];
 const OBJECT_FIELDS = ["response", "item"] as const;
 
+// HTTP 200 also carries failed and incomplete responses. Only a completed
+// response establishes access to this model.
+export const isCompletedResponse = (response: unknown, event?: unknown) =>
+  isObjectRecord(response) &&
+  !response.error &&
+  (event === undefined
+    ? response.status === "completed"
+    : (event === "response.completed" || event === "response.done") &&
+      (response.status === undefined || response.status === "completed"));
+
 export const readOpenAiResponsesEventShapeIssue = (
   payload: Record<string, unknown>
 ): OpenAiResponsesEventShapeIssue | null => {

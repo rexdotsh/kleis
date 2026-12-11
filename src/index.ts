@@ -20,6 +20,7 @@ import {
   proxyRoutes,
 } from "./http/routes/proxy";
 import { db } from "./db";
+import { bindingStoreFor } from "./domain/routing/binding-store";
 import { createAccountSnapshotStore } from "./domain/providers/account-snapshot-store";
 import {
   restoreProviderAccountSnapshots,
@@ -61,7 +62,17 @@ app.route("/", proxyRoutes);
 const accountSnapshots = createAccountSnapshotStore(db);
 const restoredAccounts = restoreProviderAccountSnapshots(db, accountSnapshots);
 const stopProviderAccountRefresh = scheduleProviderAccountRefresh(db);
+const bindings = bindingStoreFor(db);
+const prune = () => {
+  bindings.prune().catch(() => logWarn("binding_prune_failed", {}));
+};
+prune();
+const pruneTimer = setInterval(prune, 24 * 60 * 60_000).unref();
 
+gracefulShutdown.beforeExit(async () => {
+  clearInterval(pruneTimer);
+  await bindings.shutdown();
+});
 gracefulShutdown.beforeExit(flushProxyUsage);
 gracefulShutdown.beforeExit(accountSnapshots.flush);
 gracefulShutdown.beforeExit(flushProxyFailureLogs);
