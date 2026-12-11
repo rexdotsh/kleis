@@ -1,0 +1,170 @@
+import { expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
+import { migrate } from "drizzle-orm/libsql/migrator";
+import { Hono } from "hono";
+
+if (
+  process.env.TURSO_CONNECTION_URL !== ":memory:" ||
+  process.env.TURSO_AUTH_TOKEN !== ""
+) {
+  throw new Error(
+    "Account pin scenarios require an isolated in-memory database"
+  );
+}
+
+const { db } = await import("../../src/db");
+const { providerAccounts } = await import("../../src/db/schema");
+const {
+  createApiKey,
+  findActiveApiKeyByValue,
+  findApiKeyById,
+  listApiKeys,
+  revokeApiKey,
+} = await import("../../src/db/repositories/api-keys");
+const { findRoutingCandidates } =
+  await import("../../src/domain/providers/provider-service");
+const { adminAccountsRoutes } =
+  await import("../../src/http/routes/admin-accounts");
+const { adminKeysRoutes } = await import("../../src/http/routes/admin-keys");
+await migrate(db, { migrationsFolder: "./drizzle/migrations" });
+
+const app = new Hono()
+  .route("/accounts", adminAccountsRoutes)
+  .route("/keys", adminKeysRoutes);
+const remove = (id: string) =>
+  app.request(`/accounts/${id}`, { method: "DELETE" });
+const write = (path: string, body: object, method = "POST") =>
+  app.request(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+const add = async (
+  provider: "codex" | "claude" = "codex",
+  isPrimary = false
+) => {
+  const id = crypto.randomUUID();
+  await db.insert(providerAccounts).values({
+    id,
+    provider,
+    isPrimary,
+    accessToken: "fake",
+    expiresAt: Date.now() + 3_600_000,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+  return id;
+};
+
+test("deletion cannot send a pinned key to the primary; explicit reassignment releases the account", async () => {
+  const primary = await add("codex", true);
+  const pinned = await add();
+  const other = await add("claude", true);
+  const key = await createApiKey(db, { accountScopes: [pinned] }, Date.now());
+  const response = await remove(pinned);
+  expect(response.status).toBe(409);
+  const scopes = (await findActiveApiKeyByValue(db, key.key, Date.now()))
+    ?.accountScopes;
+  expect((await findRoutingCandidates(db, "codex", scopes))[0]?.id).toBe(
+    pinned
+  );
+  expect((await findRoutingCandidates(db, "claude", scopes))[0]?.id).toBe(
+    other
+  );
+
+  expect(
+    (await write(`/keys/${key.id}`, { accountScopes: [primary] }, "PATCH"))
+      .status
+  ).toBe(200);
+  expect((await remove(pinned)).status).toBe(200);
+  expect((await remove(pinned)).status).toBe(404);
+  expect((await remove(primary)).status).toBe(409);
+  // An in-flight request can still hold the original scopes.
+  await expect(findRoutingCandidates(db, "codex", scopes)).rejects.toThrow();
+});
+
+test.each(["revoked", "expired"])(
+  "%s keys keep their pins until explicitly removed",
+  async (state) => {
+    const id = await add();
+    const key = await createApiKey(
+      db,
+      {
+        accountScopes: [id],
+        expiresAt: state === "expired" ? Date.now() - 1 : null,
+      },
+      Date.now()
+    );
+    if (state === "revoked") await revokeApiKey(db, key.id, Date.now());
+    expect((await remove(id)).status).toBe(409);
+  }
+);
+
+// Commit another admin's change after a read, before the handler gets its result.
+const afterRead = (table: string, change: () => Promise<void>) => {
+  const client = db.$client;
+  const execute = client.execute.bind(client);
+  client.execute = (async (statement: Parameters<typeof client.execute>[0]) => {
+    const result = await execute(statement);
+    const text = typeof statement === "string" ? statement : statement.sql;
+    if (text.startsWith("select") && text.includes(`from "${table}"`)) {
+      client.execute = execute;
+      await change();
+    }
+    return result;
+  }) as typeof client.execute;
+};
+
+test.each(["POST", "PATCH"])(
+  "%s cannot commit a pin deleted after validation",
+  async (method) => {
+    const id = await add();
+    const key = await createApiKey(db, {}, Date.now());
+    const before = (await listApiKeys(db)).length;
+    afterRead("provider_accounts", async () => {
+      expect((await remove(id)).status).toBe(200);
+    });
+    const response = await write(
+      method === "POST" ? "/keys" : `/keys/${key.id}`,
+      { accountScopes: [id] },
+      method
+    );
+    expect(response.status).toBe(409);
+    expect((await listApiKeys(db)).length).toBe(before);
+    expect((await findApiKeyById(db, key.id))?.accountScopes).toBeNull();
+  }
+);
+
+test("renewing an expired key cannot erase a concurrent pin", async () => {
+  const id = await add();
+  const key = await createApiKey(db, { expiresAt: Date.now() - 1 }, Date.now());
+  const path = `/keys/${key.id}`;
+  afterRead("api_keys", async () => {
+    expect((await write(path, { accountScopes: [id] }, "PATCH")).status).toBe(
+      200
+    );
+  });
+  expect((await write(path, { expiresAt: null }, "PATCH")).status).toBe(409);
+  expect((await findApiKeyById(db, key.id))?.accountScopes).toEqual([id]);
+  expect(
+    (await findActiveApiKeyByValue(db, key.key, Date.now()))?.id
+  ).toBeUndefined();
+});
+
+test("an orphaned pin cannot authorize or rotate until repaired", async () => {
+  const id = await add();
+  const key = await createApiKey(db, { accountScopes: [id] }, Date.now());
+  await db.delete(providerAccounts).where(eq(providerAccounts.id, id));
+  expect(
+    (await findActiveApiKeyByValue(db, key.key, Date.now()))?.id
+  ).toBeUndefined();
+  expect((await write(`/keys/${key.id}/rotate`, {})).status).toBe(409);
+  const replacement = await add();
+  expect(
+    (await write(`/keys/${key.id}`, { accountScopes: [replacement] }, "PATCH"))
+      .status
+  ).toBe(200);
+  expect(
+    (await findActiveApiKeyByValue(db, key.key, Date.now()))?.accountScopes
+  ).toEqual([replacement]);
+});

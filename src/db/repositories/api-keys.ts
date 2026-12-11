@@ -1,13 +1,25 @@
-import { and, desc, eq, gt, isNull, or, type SQL } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  isNull,
+  or,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 
 import {
   apiKeys,
+  providerAccounts,
   providers,
   requestUsageBuckets,
   type Provider,
 } from "../schema";
 import type { Database } from "../index";
 import { createLookupCache, invalidateLookupCaches } from "../lookup-cache";
+import { MissingPinnedAccountError } from "./provider-accounts";
 
 type ScopeList = string[] | null;
 type ProviderScopeList = Provider[] | null;
@@ -41,6 +53,7 @@ export type UpdateApiKeyInput = {
   providerScopes: Provider[] | null;
   modelScopes: string[] | null;
   accountScopes: string[] | null;
+  expectedAccountScopes?: ScopeList;
   expiresAt: number | null;
 };
 
@@ -144,13 +157,31 @@ const newApiKeyRow = (
   createdAt: now,
 });
 
+// An account can disappear between admin validation and the key write.
+const pinsExist = (scopes: string | null | typeof apiKeys.accountScopeJson) =>
+  sql`not exists (
+    select 1 from json_each(${scopes}) as pin
+    where not exists (select 1 from ${providerAccounts} where id = pin.value)
+  )`;
+
 export const createApiKey = async (
   database: Database,
   input: CreateApiKeyInput,
   now: number
 ): Promise<ApiKeyRecord> => {
   const row = newApiKeyRow(input, now);
-  await database.insert(apiKeys).values(row);
+  // INSERT ... SELECT uses the table's column order.
+  const columns = Object.keys(getTableColumns(apiKeys)) as (keyof typeof row)[];
+  const values = sql.join(
+    columns.map((column) => sql`${row[column]}`),
+    sql`, `
+  );
+  const result = await database
+    .insert(apiKeys)
+    .select(sql`select ${values} where ${pinsExist(row.accountScopeJson)}`);
+  if (!result.rowsAffected) {
+    throw new MissingPinnedAccountError();
+  }
   invalidateLookupCaches();
   return toRecord(row);
 };
@@ -162,7 +193,13 @@ export const rotateApiKey = async (
   const [row] = await database
     .update(apiKeys)
     .set({ key: newApiKeySecret() })
-    .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)))
+    .where(
+      and(
+        eq(apiKeys.id, id),
+        isNull(apiKeys.revokedAt),
+        pinsExist(apiKeys.accountScopeJson)
+      )
+    )
     .returning();
   invalidateLookupCaches();
 
@@ -188,23 +225,30 @@ export const updateApiKey = async (
   id: string,
   input: UpdateApiKeyInput
 ): Promise<ApiKeyRecord | null> => {
-  const result = await database
+  const accountScopeJson = serializeScopeList(input.accountScopes);
+  const [row] = await database
     .update(apiKeys)
     .set({
       label: input.label,
       providerScopeJson: serializeScopeList(input.providerScopes),
       modelScopeJson: serializeScopeList(input.modelScopes),
-      accountScopeJson: serializeScopeList(input.accountScopes),
+      accountScopeJson,
       expiresAt: input.expiresAt,
     })
-    .where(eq(apiKeys.id, id));
+    .where(
+      and(
+        eq(apiKeys.id, id),
+        pinsExist(accountScopeJson),
+        // A stale label or expiry edit must not undo a concurrent pin change.
+        input.expectedAccountScopes === undefined
+          ? undefined
+          : sql`${apiKeys.accountScopeJson} is ${serializeScopeList(input.expectedAccountScopes)}`
+      )
+    )
+    .returning();
   invalidateLookupCaches();
 
-  if (result.rowsAffected === 0) {
-    return null;
-  }
-
-  return findApiKeyById(database, id);
+  return row ? toRecord(row) : null;
 };
 
 type DeleteRevokedApiKeyResult = "deleted" | "not_found" | "not_revoked";
@@ -270,6 +314,7 @@ const findActiveApiKey = async (
     where: and(
       predicate,
       isNull(apiKeys.revokedAt),
+      pinsExist(apiKeys.accountScopeJson),
       or(isNull(apiKeys.expiresAt), gt(apiKeys.expiresAt, now))
     ),
   });
