@@ -379,7 +379,7 @@ const accountIdConflict = () =>
     "Another Kleis account already uses this provider account ID and user"
   );
 
-export const signedInUser = ({
+const signedInUser = ({
   metadata,
 }: {
   metadata: ProviderAccountMetadata | null;
