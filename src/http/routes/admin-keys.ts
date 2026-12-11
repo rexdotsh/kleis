@@ -16,7 +16,11 @@ import {
   rotateApiKey,
   updateApiKey,
 } from "../../db/repositories/api-keys";
-import { findProviderAccountsByIds } from "../../db/repositories/provider-accounts";
+import {
+  findProviderAccountsByIds,
+  MissingPinnedAccountError,
+  type ProviderAccountRecord,
+} from "../../db/repositories/provider-accounts";
 import { providers, type Provider } from "../../db/schema";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
@@ -69,6 +73,12 @@ const invalidAccountScopesBody = {
   message: "accountScopes must reference existing provider accounts",
 } as const;
 
+const pinConflictBody = {
+  error: "conflict",
+  message:
+    "Account pins changed or an account is missing. Reload and check the API key's pins before retrying.",
+} as const;
+
 const invalidScopedAccountProvidersBody = {
   error: "bad_request",
   message: "accountScopes must belong to providers allowed by providerScopes",
@@ -91,9 +101,14 @@ const validateAccountScopes = async (input: {
     return null;
   }
 
-  const accounts = await findProviderAccountsByIds(db, input.accountScopes);
-  if (accounts.length !== input.accountScopes.length) {
-    return invalidAccountScopesBody;
+  let accounts: ProviderAccountRecord[];
+  try {
+    accounts = await findProviderAccountsByIds(db, input.accountScopes);
+  } catch (error) {
+    if (error instanceof MissingPinnedAccountError) {
+      return invalidAccountScopesBody;
+    }
+    throw error;
   }
 
   const seenProviders = new Set<Provider>();
@@ -171,17 +186,25 @@ export const adminKeysRoutes = new Hono()
       return context.json(accountScopeError, 400);
     }
 
-    const key = await createApiKey(
-      db,
-      {
-        label: input.label ?? null,
-        expiresAt,
-        ...(providerScopes ? { providerScopes } : {}),
-        ...(modelScopes ? { modelScopes } : {}),
-        ...(accountScopes ? { accountScopes } : {}),
-      },
-      now
-    );
+    let key: ApiKeyRecord;
+    try {
+      key = await createApiKey(
+        db,
+        {
+          label: input.label ?? null,
+          expiresAt,
+          providerScopes,
+          modelScopes,
+          accountScopes,
+        },
+        now
+      );
+    } catch (error) {
+      if (error instanceof MissingPinnedAccountError) {
+        return context.json(pinConflictBody, 409);
+      }
+      throw error;
+    }
     return context.json(
       {
         key: toApiKeyView(resolveExternalRequestUrl(context.req.raw), key),
@@ -243,10 +266,13 @@ export const adminKeysRoutes = new Hono()
         providerScopes,
         modelScopes,
         accountScopes,
+        expectedAccountScopes: existing.accountScopes,
         expiresAt,
       });
       if (!updated) {
-        return context.json(apiKeyNotFoundBody, 404);
+        return (await findApiKeyById(db, id))
+          ? context.json(pinConflictBody, 409)
+          : context.json(apiKeyNotFoundBody, 404);
       }
 
       return context.json({
@@ -268,8 +294,12 @@ export const adminKeysRoutes = new Hono()
         });
       }
 
-      if (!(await findApiKeyById(db, id))) {
+      const existing = await findApiKeyById(db, id);
+      if (!existing) {
         return context.json(apiKeyNotFoundBody, 404);
+      }
+      if (existing.revokedAt === null) {
+        return context.json(pinConflictBody, 409);
       }
 
       return context.json(
