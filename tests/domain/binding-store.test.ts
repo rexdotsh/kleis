@@ -1,0 +1,355 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+
+import type { Database } from "../../src/db";
+import {
+  bindingMovesQuery,
+  bindingQuery,
+  boundCountsQuery,
+  type Binding,
+} from "../../src/db/repositories/conversation-bindings";
+import { apiKeys, bindingMoves, providerAccounts } from "../../src/db/schema";
+import {
+  bindingIdForSession,
+  classifyTurn,
+  compactionDigest,
+  mainFingerprint,
+  readConversationRequest,
+} from "../../src/domain/providers/conversation-request";
+import {
+  bindingStoreFor,
+  createBindingStore,
+} from "../../src/domain/routing/binding-store";
+import { createResetDatabase } from "../helpers/reset-database";
+
+const session = (key: string, agent?: string) => ({
+  id: bindingIdForSession(key, "claude", "session", agent),
+  apiKeyId: key,
+  provider: "claude" as const,
+  providerAccountId: "a",
+  client: "opencode" as const,
+});
+const allow = (id: string) => id;
+const source = session("key1");
+const marker = (tokens: number) => ({
+  type: "compaction",
+  content: `marker${tokens}`,
+});
+const request = (tokens: number) => {
+  const turn = readConversationRequest("claude", {
+    apiKeyId: source.apiKeyId,
+    headers: new Headers({ "x-opencode-session-id": "session" }),
+    body: {
+      system: `system${tokens}`,
+      tools: [{ name: "tool" }],
+      messages: [{ role: "assistant", content: [marker(tokens)] }],
+    },
+  });
+  if (!turn) throw new Error("Missing session");
+  return turn;
+};
+const observation = (startedAt: number, tokens: number) => {
+  const turn = request(tokens);
+  return {
+    startedAt,
+    providerAccountId: "a",
+    main: {
+      contextTokens: tokens,
+      cachedTokens: tokens - 100,
+      fingerprint: mainFingerprint(turn, tokens),
+      firstItemHash: turn.firstItemHash,
+      compactionDigest: compactionDigest(marker(tokens)),
+    },
+  };
+};
+
+describe("conversation bindings", () => {
+  let fixture: Awaited<ReturnType<typeof createResetDatabase>>;
+  let database: Database;
+  let store: ReturnType<typeof createBindingStore>;
+  let contender: typeof store;
+  let row: Binding;
+
+  beforeEach(async () => {
+    fixture = await createResetDatabase();
+    database = fixture.database;
+    await database.batch([
+      database.delete(bindingMoves),
+      database.delete(apiKeys),
+      database.insert(apiKeys).values(
+        ["key1", "key2"].map((id) => ({
+          id,
+          key: `fake-${id}`,
+          createdAt: 1,
+        }))
+      ),
+      database.insert(providerAccounts).values(
+        ["a", "b", "c"].map((id) => ({
+          id,
+          provider: "claude" as const,
+          accessToken: "fake",
+          createdAt: 1,
+          updatedAt: 1,
+          expiresAt: Date.now() + 60_000,
+        }))
+      ),
+    ]);
+    store = bindingStoreFor(database);
+    contender = bindingStoreFor(fixture.contender);
+    const created = await store.create(source, allow);
+    if (!created.binding) throw new Error("Expected a binding");
+    row = created.binding;
+  });
+
+  afterEach(async () => {
+    await store.shutdown();
+    await contender.shutdown();
+    await database.batch([
+      database.delete(apiKeys),
+      database.delete(bindingMoves),
+    ]);
+    await fixture.close();
+  });
+
+  test("repeated creates converge without sharing an agent or another key's session", async () => {
+    await contender.create({ ...source, providerAccountId: "b" }, allow);
+    await store.create({ ...session("key2"), providerAccountId: "b" }, allow);
+    await store.create(
+      { ...session("key1", "child"), parentId: row.id },
+      allow
+    );
+    expect((await contender.get(row.id)).binding).toEqual(row);
+    expect(await boundCountsQuery(database, "key1")).toEqual([
+      { provider: "claude", providerAccountId: "a", bound: 2 },
+    ]);
+  });
+
+  test("two stores racing a move adopt the same winner with one history entry", async () => {
+    const results = await Promise.all([
+      store.move(row, "b", "manual", allow),
+      contender.move(row, "c", "idle", allow),
+    ]);
+    const moves = await bindingMovesQuery(database);
+    expect(moves).toHaveLength(1);
+    const [history] = moves;
+    expect(results.filter((result) => result.applied)).toHaveLength(1);
+    for (const result of results) {
+      expect(result.binding).toMatchObject({
+        version: row.version + 1,
+        lastMoveId: history?.id,
+        providerAccountId: history?.toAccountId,
+      });
+    }
+  });
+
+  test("lost CAS immediately moves off a newly forbidden winner", async () => {
+    await contender.move(row, "c", "manual", allow);
+    const result = await store.move(row, "b", "failover", (id) =>
+      id === "c" ? "b" : id
+    );
+    expect(result.applied).toBe(false);
+    expect(result.binding).toMatchObject({
+      version: row.version + 2,
+      providerAccountId: "b",
+    });
+    expect(await bindingMovesQuery(database)).toContainEqual(
+      expect.objectContaining({
+        fromAccountId: "c",
+        toAccountId: "b",
+        cause: "hard_override",
+      })
+    );
+  });
+
+  test("an old lookup finishing after a move cannot repopulate the cache", async () => {
+    const client = fixture.contender.$client;
+    const execute = client.execute.bind(client);
+    const selected = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const spy = spyOn(client, "execute").mockImplementationOnce(
+      async (statement) => {
+        const result = await execute(statement);
+        selected.resolve(undefined);
+        await release.promise;
+        return result;
+      }
+    );
+    try {
+      const lookup = contender.get(row.id);
+      await selected.promise;
+      const moved = await contender.move(row, "b", "manual", allow);
+      release.resolve(undefined);
+      expect((await lookup).binding).toEqual(moved.binding);
+      expect((await contender.get(row.id)).binding).toEqual(moved.binding);
+    } finally {
+      release.resolve(undefined);
+      spy.mockRestore();
+    }
+  });
+
+  test("a provisional create retries and adopts a competing placement", async () => {
+    store = createBindingStore(database, {
+      waitMs: 5,
+      fenceMs: 30,
+      retryMs: 1,
+    });
+    const input = session("key2");
+    const release = Promise.withResolvers<undefined>();
+    const adopted = Promise.withResolvers<string>();
+    const batch = database.$client.batch.bind(database.$client);
+    let late: Promise<unknown> | undefined;
+    const spy = spyOn(database.$client, "batch").mockImplementationOnce(
+      (...args) => {
+        const delayed = release.promise.then(() => batch(...args));
+        late = delayed;
+        return delayed;
+      }
+    );
+    try {
+      const provisional = await store.create(input, (id) => {
+        adopted.resolve(id);
+        return id;
+      });
+      expect(provisional.status).toBe("provisional");
+      const winner = await contender.create(
+        { ...input, providerAccountId: "b" },
+        allow
+      );
+      expect(await adopted.promise).toBe("b");
+      release.resolve(undefined);
+      await late;
+      expect((await store.get(input.id)).binding).toEqual(winner.binding);
+      expect(await bindingQuery(database, input.id)).toEqual([winner.binding]);
+    } finally {
+      release.resolve(undefined);
+      spy.mockRestore();
+    }
+  });
+
+  test.each([true, false])(
+    "a timed-out write cannot undo the fence (already committed: %s)",
+    async (committed) => {
+      store = createBindingStore(database, { fenceMs: 20 });
+      const gate = Promise.withResolvers<undefined>();
+      const batch = database.$client.batch.bind(database.$client);
+      let late: Promise<unknown> | undefined;
+      const spy = spyOn(database.$client, "batch").mockImplementationOnce(
+        (...args) => {
+          const request = committed
+            ? batch(...args)
+            : gate.promise.then(() => batch(...args));
+          late = request;
+          return gate.promise.then(() => request);
+        }
+      );
+      try {
+        const move = store.move(row, "b", "manual", allow);
+        expect((await store.get(row.id)).status).toBe("pending");
+        expect((await store.move(row, "c", "idle", allow)).applied).toBe(false);
+        const result = await move;
+        expect(result.binding).toMatchObject({
+          providerAccountId: committed ? "b" : "a",
+          version: row.version + 1,
+        });
+        gate.resolve(undefined);
+        await late;
+        expect(await bindingQuery(database, row.id)).toEqual([result.binding]);
+        expect(await bindingMovesQuery(database)).toHaveLength(
+          committed ? 1 : 0
+        );
+      } finally {
+        gate.resolve(undefined);
+        spy.mockRestore();
+      }
+    }
+  );
+
+  test("an uncertain move fences onto a safe target when the source is forbidden", async () => {
+    const spy = spyOn(database.$client, "batch").mockRejectedValueOnce(
+      new Error("lost response")
+    );
+    try {
+      const result = await store.move(row, "b", "failover", (id) =>
+        id === "a" ? "c" : id
+      );
+      expect(result.binding?.providerAccountId).toBe("c");
+      expect(await bindingMovesQuery(database)).toMatchObject([
+        { fromAccountId: "a", toAccountId: "c" },
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("an outage freezes known bindings and keeps unknown creates provisional", async () => {
+    store = createBindingStore(database, { waitMs: 10 });
+    await store.get(row.id);
+    const spy = spyOn(database.$client, "batch").mockRejectedValue(
+      new Error("unavailable")
+    );
+    try {
+      const provisional = await store.create(session("key2"), allow);
+      expect(provisional.status).toBe("provisional");
+      expect((await store.get(row.id)).status).toBe("frozen");
+      expect(await store.move(row, "b", "idle", allow)).toMatchObject({
+        applied: false,
+        binding: row,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await bindingQuery(database, row.id)).toEqual([row]);
+  });
+
+  test("late same-version and side responses preserve newer main stats and marker across processes", async () => {
+    const start = row.createdAt;
+    store.touch(row, observation(start + 20, 8000));
+    store.touch(row, observation(start + 10, 4000));
+    store.touch(row, { providerAccountId: "a", startedAt: start + 30 });
+    const estimate = store.estimate(row.id, row);
+    expect(estimate.binding).toMatchObject({
+      lastSeenAt: start + 30,
+      lastMainAt: start + 20,
+      contextTokens: 8000,
+      cachedTokens: 7900,
+      compactionPending: row.version,
+      compactionHash: request(8000).compactionDigests[0],
+      firstItemHash: request(8000).firstItemHash,
+    });
+    expect(classifyTurn(request(8000), estimate.binding)).toBe("main");
+    expect(await bindingQuery(database, row.id)).toEqual([row]);
+    await store.flush();
+    contender.touch(row, observation(start + 15, 6000));
+    await contender.shutdown();
+    expect(await bindingQuery(database, row.id)).toEqual([estimate.binding]);
+  });
+
+  test("a move carries buffered context but clears the marker and rejects the old stream", async () => {
+    store.touch(row, observation(row.createdAt + 5, 8000));
+    const move = await store.move(row, "b", "compaction", allow);
+    expect(move.binding).toMatchObject({
+      contextTokens: 8000,
+      compactionHash: null,
+      compactionPending: null,
+    });
+    expect(await bindingMovesQuery(database)).toMatchObject([
+      { contextTokens: 8000 },
+    ]);
+    contender.touch(row, observation(row.createdAt + 10, 9000));
+    if (!move.binding) throw new Error("Missing winner");
+    store.touch(move.binding, observation(row.createdAt + 30, 5000));
+    await store.flush();
+    await contender.flush();
+    expect((await contender.get(row.id)).binding).toEqual(move.binding);
+    expect(await bindingQuery(database, row.id)).toEqual([move.binding]);
+  });
+
+  test("expiry and re-creation cannot revive a stale writer", async () => {
+    await store.prune(row.lastSeenAt + 31 * 24 * 3600_000);
+    expect((await store.get(row.id)).binding).toBeNull();
+    const fresh = await store.create(source, allow);
+    expect((await contender.move(row, "b", "manual", allow)).applied).toBe(
+      false
+    );
+    expect(await bindingQuery(database, row.id)).toEqual([fresh.binding]);
+  });
+});
