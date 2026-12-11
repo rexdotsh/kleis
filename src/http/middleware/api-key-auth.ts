@@ -112,7 +112,10 @@ export const requireProxyApiKey = createMiddleware(async (context, next) => {
   }
 
   const apiKey = await reauthenticateIfChanged(auth);
-  if (!apiKey) {
+  if (
+    !apiKey ||
+    (apiKey.expiresAt !== null && apiKey.expiresAt <= Date.now())
+  ) {
     return invalidApiKeyResponse(context);
   }
 
