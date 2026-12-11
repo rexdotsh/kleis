@@ -11,6 +11,7 @@ import {
 import { readOpenAiResponseStatus } from "./openai-event-types";
 import {
   normalizeOpenAiResponsesEvent,
+  readOpenAiIncompleteReason,
   readOpenAiResponsesEventShapeIssue,
 } from "./openai-responses-event";
 import { readSseData, replaceSseData } from "./sse-events";
@@ -36,19 +37,14 @@ const readSseTerminalAnomaly = (
 
   if (payload.type === "response.incomplete") {
     const response = isObjectRecord(payload.response) ? payload.response : null;
-    const incompleteDetails = isObjectRecord(response?.incomplete_details)
-      ? response.incomplete_details
-      : null;
-    if (incompleteDetails?.reason === "max_output_tokens") {
+    const incompleteReason = readOpenAiIncompleteReason(response);
+    if (incompleteReason === "max_output_tokens") {
       return null;
     }
     return {
       terminalAnomaly: "response.incomplete",
       responseStatus: readOpenAiResponseStatus(response?.status),
-      incompleteReason:
-        incompleteDetails?.reason === "content_filter"
-          ? "content_filter"
-          : "unknown",
+      incompleteReason,
     };
   }
   if (payload.type === "response.failed" || payload.type === "error") {
