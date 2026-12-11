@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 
 import type { Database } from "../index";
 import { providerAccounts, providerAccountSnapshots } from "../schema";
@@ -23,12 +23,24 @@ export type ProviderAccountSnapshotWrite = {
   updatedAt: number;
 };
 
-// A row written for another identity of the same account keeps nothing from
-// the old one: the section not being written is cleared.
-const keepForSameIdentity = (column: string) =>
-  sql.raw(
-    `case when account_identity = excluded.account_identity then ${column} else null end`
-  );
+const identityChanged = sql`account_identity <> excluded.account_identity`;
+
+// Failed checks retain the last successful fetch time. Break ties by write
+// time so a delayed flush cannot undo a later error or recovery.
+const freshSection = (section: "profile" | "quota") => {
+  const at = sql.identifier(`${section}_fetched_at`);
+  const json = sql.identifier(`${section}_json`);
+  return sql`(${json} is null
+    or excluded.${at} > ${at}
+    or (${at} is null and excluded.${at} is not null)
+    or (excluded.${at} is ${at} and excluded.updated_at >= updated_at))`;
+};
+
+// On an identity change, even omitted sections must be replaced with null.
+const mergeColumn = (fresh: SQL, key: keyof ProviderAccountSnapshotRow) => {
+  const name = sql.identifier(providerAccountSnapshots[key].name);
+  return sql`case when ${identityChanged} or ${fresh} then excluded.${name} else ${name} end`;
+};
 
 const upsertStatement = (
   database: Database,
@@ -45,38 +57,24 @@ const upsertStatement = (
     lastErrorStatus: write.quota?.errorStatus ?? null,
     updatedAt: write.updatedAt,
   };
-  const profile = write.profile
-    ? {
-        profileJson: sql`excluded.profile_json`,
-        profileFetchedAt: sql`excluded.profile_fetched_at`,
-      }
-    : {
-        profileJson: keepForSameIdentity("profile_json"),
-        profileFetchedAt: keepForSameIdentity("profile_fetched_at"),
-      };
-  const quota = write.quota
-    ? {
-        quotaJson: sql`excluded.quota_json`,
-        quotaFetchedAt: sql`excluded.quota_fetched_at`,
-        lastError: sql`excluded.last_error`,
-        lastErrorStatus: sql`excluded.last_error_status`,
-      }
-    : {
-        quotaJson: keepForSameIdentity("quota_json"),
-        quotaFetchedAt: keepForSameIdentity("quota_fetched_at"),
-        lastError: keepForSameIdentity("last_error"),
-        lastErrorStatus: keepForSameIdentity("last_error_status"),
-      };
+  const profile = write.profile ? freshSection("profile") : sql`false`;
+  const quota = write.quota ? freshSection("quota") : sql`false`;
   return database
     .insert(providerAccountSnapshots)
     .values(values)
     .onConflictDoUpdate({
       target: providerAccountSnapshots.providerAccountId,
+      setWhere: sql`case when ${identityChanged} then excluded.updated_at >= updated_at
+        else ${profile} or ${quota} end`,
       set: {
-        ...profile,
-        ...quota,
+        profileJson: mergeColumn(profile, "profileJson"),
+        profileFetchedAt: mergeColumn(profile, "profileFetchedAt"),
+        quotaJson: mergeColumn(quota, "quotaJson"),
+        quotaFetchedAt: mergeColumn(quota, "quotaFetchedAt"),
+        lastError: mergeColumn(quota, "lastError"),
+        lastErrorStatus: mergeColumn(quota, "lastErrorStatus"),
         accountIdentity: sql`excluded.account_identity`,
-        updatedAt: sql`excluded.updated_at`,
+        updatedAt: sql`max(updated_at, excluded.updated_at)`,
       },
     });
 };

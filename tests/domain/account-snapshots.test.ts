@@ -529,6 +529,115 @@ describe("account snapshots", () => {
     expect(await readSnapshot(kept)).toBeUndefined();
   });
 
+  test.each(["quota", "profile"])(
+    "keeps both fresh sections when the newer %s flushes first",
+    async (first) => {
+      const providerAccountId = await insertAccount("codex");
+      const account = { providerAccountId, accountIdentity: "" };
+      const newerQuota = {
+        ...account,
+        profile: { json: "{}", fetchedAt: 100 },
+        quota: {
+          json: '{"usedPercent":100}',
+          fetchedAt: 200,
+          error: null,
+          errorStatus: null,
+        },
+        updatedAt: 200,
+      };
+      const newerProfile = {
+        ...account,
+        profile: { json: '{"planType":"pro"}', fetchedAt: 300 },
+        quota: {
+          json: "{}",
+          fetchedAt: 100,
+          error: "failed",
+          errorStatus: 503,
+        },
+        updatedAt: 300,
+      };
+      await upsertProviderAccountSnapshots(
+        database,
+        first === "quota"
+          ? [newerQuota, newerProfile]
+          : [newerProfile, newerQuota]
+      );
+      expect(await readSnapshot(providerAccountId)).toMatchObject({
+        profileJson: newerProfile.profile.json,
+        profileFetchedAt: 300,
+        quotaJson: newerQuota.quota.json,
+        quotaFetchedAt: 200,
+        lastError: null,
+        lastErrorStatus: null,
+        updatedAt: 300,
+      });
+    }
+  );
+
+  test("a failed check keeps the last reading and an older flush cannot erase its error", async () => {
+    const providerAccountId = await insertAccount("codex");
+    const account = { providerAccountId, accountIdentity: "" };
+    const quota = {
+      json: '{"usedPercent":100}',
+      fetchedAt: 100,
+      error: null,
+      errorStatus: null,
+    };
+    const success = { ...account, quota, updatedAt: 100 };
+    await upsertProviderAccountSnapshots(database, [
+      success,
+      {
+        ...account,
+        quota: { ...quota, error: "failed", errorStatus: 503 },
+        updatedAt: 200,
+      },
+      success,
+      {
+        ...account,
+        quota: { ...quota, fetchedAt: null, json: "{}" },
+        updatedAt: 300,
+      },
+    ]);
+    expect(await readSnapshot(providerAccountId)).toMatchObject({
+      quotaJson: quota.json,
+      quotaFetchedAt: 100,
+      lastError: "failed",
+      lastErrorStatus: 503,
+      updatedAt: 200,
+    });
+  });
+
+  test("a delayed flush from a previous identity cannot replace a new account's snapshot", async () => {
+    const providerAccountId = await insertAccount("codex", {
+      accountId: "new",
+    });
+    const previous = {
+      providerAccountId,
+      accountIdentity: "old",
+      profile: { json: "{}", fetchedAt: 100 },
+      quota: { json: "{}", fetchedAt: 100, error: "failed", errorStatus: 503 },
+      updatedAt: 100,
+    };
+    await upsertProviderAccountSnapshots(database, [
+      previous,
+      {
+        providerAccountId,
+        accountIdentity: "new",
+        profile: { json: "{}", fetchedAt: null },
+        updatedAt: 200,
+      },
+      previous,
+    ]);
+    expect(await readSnapshot(providerAccountId)).toMatchObject({
+      accountIdentity: "new",
+      profileFetchedAt: null,
+      quotaJson: null,
+      quotaFetchedAt: null,
+      lastError: null,
+      lastErrorStatus: null,
+    });
+  });
+
   test("boot shows stored plans and limits at once and only refreshes stale limits", async () => {
     const now = Date.now();
     const fresh = await insertAccount("claude");
