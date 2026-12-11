@@ -932,9 +932,6 @@ test("Claude compaction usage iterations are counted once in JSON and SSE", asyn
 test("concurrent first turns are not compared, and a later cold turn logs and records one content-free miss", async () => {
   const original = globalThis.fetch;
   const info = spyOn(console, "info").mockImplementation(() => undefined);
-  const gates: ((response: Response) => void)[] = [];
-  globalThis.fetch = (() =>
-    new Promise<Response>((resolve) => gates.push(resolve))) as typeof fetch;
   const recorded = async (provider: string) => {
     await flushProxyUsage();
     const rows = await db.select().from(requestUsageBuckets);
@@ -990,26 +987,29 @@ test("concurrent first turns are not compared, and a later cold turn logs and re
         accountId: () => codexAccount.id,
       },
     ]) {
-      gates.length = 0;
-      const send = () =>
-        app.request(entry.path, {
+      const bothStarted = Promise.withResolvers<undefined>();
+      let arrivals = 0;
+      globalThis.fetch = (async () => {
+        arrivals++;
+        if (arrivals === 2) bothStarted.resolve(undefined);
+        await bothStarted.promise;
+        return Response.json(entry.cold);
+      }) as typeof fetch;
+      const send = async () => {
+        const response = await app.request(entry.path, {
           method: "POST",
           headers: entry.headers,
           body: JSON.stringify(entry.body),
         });
-      const finish = async (pending: Promise<Response>, gate: number) => {
-        while (gates.length <= gate) await Bun.sleep(1);
-        gates[gate]?.(Response.json(entry.cold));
-        await (await pending).text();
+        expect(response.status).toBe(200);
+        await response.text();
       };
-      const [first, second] = [send(), send()];
-      await finish(first, 0);
-      await finish(second, 1);
+      await Promise.all([send(), send()]);
       expect(missLines()).toHaveLength(0);
 
       setSystemTime(new Date(Date.now() + 10 * 60_000));
       try {
-        await finish(send(), 2);
+        await send();
       } finally {
         setSystemTime();
       }
