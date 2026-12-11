@@ -579,71 +579,45 @@ const matchesLoweredResponseItems = (
 
 const buildContinuationBody = (
   webSocketBody: Record<string, unknown>,
-  cached: CachedSocket | null
+  continuation: ContinuationState | null
 ): Record<string, unknown> | null => {
   if (
-    !cached?.continuation ||
+    !continuation ||
     Object.hasOwn(webSocketBody, "previous_response_id") ||
-    Object.hasOwn(cached.continuation.lastRequestBody, "previous_response_id")
-  ) {
-    return null;
-  }
-  if (!Array.isArray(webSocketBody.input)) {
-    cached.continuation = null;
-    return null;
-  }
-
-  const { continuation } = cached;
-  if (!Array.isArray(continuation.lastRequestBody.input)) {
-    cached.continuation = null;
-    return null;
-  }
-  if (
+    Object.hasOwn(continuation.lastRequestBody, "previous_response_id") ||
+    !Array.isArray(webSocketBody.input) ||
+    !Array.isArray(continuation.lastRequestBody.input) ||
     !sameJson(
       withoutContinuationFields(webSocketBody),
       withoutContinuationFields(continuation.lastRequestBody)
     )
   ) {
-    cached.continuation = null;
     return null;
   }
 
-  const baseline = [
-    ...continuation.lastRequestBody.input,
-    ...continuation.lastResponseItems,
-  ];
+  const cachedInput = continuation.lastRequestBody.input;
+  const baseline = [...cachedInput, ...continuation.lastResponseItems];
   if (webSocketBody.input.length < baseline.length) {
-    cached.continuation = null;
     return null;
   }
 
   const prefix = webSocketBody.input.slice(0, baseline.length);
   if (!sameJson(prefix, baseline)) {
-    const cachedInput = continuation.lastRequestBody.input;
-    const responsePrefix = webSocketBody.input.slice(
-      cachedInput.length,
-      baseline.length
-    );
     if (
-      !sameJson(
-        webSocketBody.input.slice(0, cachedInput.length),
-        cachedInput
-      ) ||
+      !sameJson(prefix.slice(0, cachedInput.length), cachedInput) ||
       !matchesLoweredResponseItems(
         continuation.lastResponseItems,
-        responsePrefix
+        prefix.slice(cachedInput.length)
       )
     ) {
-      cached.continuation = null;
       return null;
     }
   }
 
-  const delta = webSocketBody.input.slice(baseline.length);
   return {
     ...webSocketBody,
     previous_response_id: continuation.lastResponseId,
-    input: delta,
+    input: webSocketBody.input.slice(baseline.length),
   };
 };
 
@@ -847,7 +821,11 @@ export const tryProxyCodexWebSocket = async (
   let requestPayloadText: string;
   try {
     acquired = await acquireSocket(headers, cacheKey, input.signal);
-    const continuationBody = buildContinuationBody(fullBody, acquired.cached);
+    const continuation = acquired.cached?.continuation ?? null;
+    if (acquired.cached) {
+      acquired.cached.continuation = null;
+    }
+    const continuationBody = buildContinuationBody(fullBody, continuation);
     requestKind = continuationBody ? "synthesized_delta" : "original";
     requestPayloadText = encodeRequest(continuationBody ?? fullBody);
   } catch (error) {
@@ -1093,8 +1071,6 @@ export const tryProxyCodexWebSocket = async (
           lastResponseId: responseId,
           lastResponseItems: responseItems,
         };
-      } else {
-        active.cached.continuation = null;
       }
       active.cached.skipNextContinuationStore = false;
     }
