@@ -77,7 +77,7 @@ type ConversationState = {
 };
 
 type SessionState = ConversationState &
-  Pick<PromptCacheRequest, "conversation" | "model"> &
+  Pick<PromptCacheRequest, "model"> &
   Pick<ConversationRequest, "systemHash" | "toolsHash">;
 
 export type PromptCacheTurn = PromptCacheRequest & {
@@ -232,7 +232,6 @@ export const createPromptCacheTracker = () => {
       } else if (continuesSession) {
         remember(sessions, turn.session, {
           ...state,
-          conversation: turn.conversation,
           model: turn.model,
           systemHash:
             turn.affinity.systemHash ?? previousSession?.systemHash ?? null,

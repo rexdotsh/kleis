@@ -12,7 +12,6 @@ export type ConversationRequest = {
   id: string;
   parentId: string | null;
   forkParentId: string | null;
-  agentHash: string | null;
   client: "claude-code" | "opencode" | "codex" | "pi" | "unknown";
   isSubagent: boolean;
   turnHint: "main" | "side" | "match";
@@ -181,7 +180,6 @@ export const readConversationRequest = (
     parentId,
     forkParentId:
       agent && header("x-claude-code-agent-type") === "fork" ? parentId : null,
-    agentHash: agent && digest([apiKeyId, provider, agent]),
     client,
     isSubagent: Boolean(
       agent ||
