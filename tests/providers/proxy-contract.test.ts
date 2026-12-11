@@ -73,11 +73,16 @@ const createSseResponse = (
   );
 };
 
-type MockCodexWebSocketResponse = {
-  id: string;
-  items?: readonly unknown[];
-  terminalType?: "response.completed" | "response.done" | "response.incomplete";
-};
+type MockCodexWebSocketResponse =
+  | { events: readonly unknown[] }
+  | {
+      id: string;
+      items?: readonly unknown[];
+      terminalType?:
+        | "response.completed"
+        | "response.done"
+        | "response.incomplete";
+    };
 
 type MockWebSocketOptions = {
   headers?: Record<string, string>;
@@ -125,6 +130,12 @@ const installCodexWebSocketMock = (
 
       queueMicrotask(() => {
         callback?.();
+        if ("events" in response) {
+          for (const event of response.events) {
+            this.dispatch("message", { data: JSON.stringify(event) });
+          }
+          return;
+        }
         for (const event of [
           { type: "response.created", response: { id: response.id } },
           ...(response.items ?? []).map((item) => ({
@@ -2650,6 +2661,131 @@ describe("proxy contract: codex", () => {
     };
     expect(thirdBody.previous_response_id).toBeUndefined();
     expect(thirdBody.input).toEqual(thirdInput);
+  });
+
+  describe("lost websocket continuation", () => {
+    const first = { role: "user", content: "hello" };
+    const reply = { role: "assistant", content: "hi" };
+    const next = { role: "user", content: "continue" };
+    const history = [first, reply, next];
+    const missing = {
+      type: "error",
+      status: 400,
+      error: { code: "previous_response_not_found" },
+    };
+    const invalid = {
+      type: "response.failed",
+      response: { error: { code: "invalid_previous_response_id" } },
+    };
+    const start = async (
+      events: unknown[],
+      recovery: MockCodexWebSocketResponse = { id: "resp_new" }
+    ) => {
+      const sent: unknown[] = [];
+      const handshakes: Record<string, string>[] = [];
+      installCodexWebSocketMock(
+        [
+          { id: "resp_old", items: [reply] },
+          { events },
+          recovery,
+          { id: "resp_last" },
+        ],
+        sent,
+        handshakes
+      );
+      const send = (
+        input: readonly unknown[],
+        extra: Record<string, unknown> = {}
+      ) =>
+        tryProxyCodexWebSocket({
+          accountKey: "key-1:account-1",
+          sessionId: "lost-continuation",
+          headers: new Headers({
+            authorization: "Bearer fake",
+            [CODEX_ACCOUNT_ID_HEADER]: "acct_fake",
+          }),
+          bodyJson: { ...codexStreamingUsageBody, input, ...extra },
+        });
+      await (await send([first]))?.text();
+      return { sent, handshakes, send };
+    };
+
+    test.each([missing, invalid])(
+      "recovers a rejected delta (%j) from the original input on a fresh socket",
+      async (error) => {
+        const { sent, handshakes, send } = await start([error, missing]);
+        const text = await (await send(history))?.text();
+        expect(sent[1]).toMatchObject({
+          previous_response_id: "resp_old",
+          input: [next],
+        });
+        expect(sent[2]).toEqual({
+          ...codexUsageBody,
+          type: "response.create",
+          input: history,
+        });
+        expect(handshakes).toHaveLength(2);
+        expect(handshakes[1]).toEqual(handshakes[0]);
+        expect(text).toContain("resp_new");
+        expect(text).not.toContain("error");
+
+        await (await send([...history, first]))?.text();
+        expect(sent[3]).toMatchObject({
+          previous_response_id: "resp_new",
+          input: [first],
+        });
+      }
+    );
+
+    test.each([
+      missing,
+      { type: "error", error: { code: "websocket_connection_limit_reached" } },
+    ])(
+      "returns the full request's rejection without chaining retries (%j)",
+      async (error) => {
+        const { sent, send } = await start([invalid], { events: [error] });
+        expect(await (await send(history))?.json()).toEqual(error);
+        expect(sent).toHaveLength(3);
+      }
+    );
+
+    test.each([
+      ["a client delta", [next], { previous_response_id: "resp_old" }, missing],
+      ["an unrelated full request", [next], {}, missing],
+      [
+        "an item reference",
+        [...history, { type: "item_reference", id: "rs_1" }],
+        {},
+        missing,
+      ],
+      [
+        "a failure with output",
+        history,
+        {},
+        { ...invalid, response: { ...invalid.response, output: [reply] } },
+      ],
+      [
+        "a message without an explicit code",
+        history,
+        {},
+        { type: "error", error: { message: "previous_response_not_found" } },
+      ],
+    ] as const)("does not replay %s", async (_, input, extra, error) => {
+      const { sent, send } = await start([error]);
+      expect(await (await send(input, extra))?.json()).toEqual(error);
+      expect(sent).toHaveLength(2);
+    });
+
+    test("relays the error after output without replaying the turn", async () => {
+      const { sent, send } = await start([
+        { type: "response.output_text.delta", delta: "partial" },
+        missing,
+      ]);
+      const text = await (await send(history))?.text();
+      expect(text).toContain("partial");
+      expect(text).toContain("previous_response_not_found");
+      expect(sent).toHaveLength(2);
+    });
   });
 
   test("retries websocket connection limit errors before streaming output", async () => {

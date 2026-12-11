@@ -577,25 +577,26 @@ const matchesLoweredResponseItems = (
   );
 };
 
-const buildRequestBody = (
+const buildContinuationBody = (
   webSocketBody: Record<string, unknown>,
   cached: CachedSocket | null
-): Record<string, unknown> => {
+): Record<string, unknown> | null => {
   if (
     !cached?.continuation ||
-    Object.hasOwn(webSocketBody, "previous_response_id")
+    Object.hasOwn(webSocketBody, "previous_response_id") ||
+    Object.hasOwn(cached.continuation.lastRequestBody, "previous_response_id")
   ) {
-    return webSocketBody;
+    return null;
   }
   if (!Array.isArray(webSocketBody.input)) {
     cached.continuation = null;
-    return webSocketBody;
+    return null;
   }
 
   const { continuation } = cached;
   if (!Array.isArray(continuation.lastRequestBody.input)) {
     cached.continuation = null;
-    return webSocketBody;
+    return null;
   }
   if (
     !sameJson(
@@ -604,7 +605,7 @@ const buildRequestBody = (
     )
   ) {
     cached.continuation = null;
-    return webSocketBody;
+    return null;
   }
 
   const baseline = [
@@ -613,7 +614,7 @@ const buildRequestBody = (
   ];
   if (webSocketBody.input.length < baseline.length) {
     cached.continuation = null;
-    return webSocketBody;
+    return null;
   }
 
   const prefix = webSocketBody.input.slice(0, baseline.length);
@@ -634,7 +635,7 @@ const buildRequestBody = (
       )
     ) {
       cached.continuation = null;
-      return webSocketBody;
+      return null;
     }
   }
 
@@ -645,6 +646,9 @@ const buildRequestBody = (
     input: delta,
   };
 };
+
+const encodeRequest = (body: Record<string, unknown>): string =>
+  JSON.stringify({ ...body, type: "response.create" });
 
 const encodeSse = (payload: unknown): Uint8Array =>
   textEncoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
@@ -709,6 +713,33 @@ const readPayloadStatus = (payload: Record<string, unknown>): number => {
 
 const isErrorPayload = (payload: Record<string, unknown>): boolean =>
   payload.type === "error" || payload.type === "response.failed";
+
+const isLostContinuation = (payload: Record<string, unknown>): boolean => {
+  if (!isErrorPayload(payload)) {
+    return false;
+  }
+  const response = isObjectRecord(payload.response) ? payload.response : null;
+  if (
+    response?.usage != null ||
+    (Array.isArray(response?.output) && response.output.length)
+  ) {
+    return false;
+  }
+  const error = payload.error ?? response?.error;
+  const code = isObjectRecord(error) ? error.code : payload.code;
+  return (
+    code === "previous_response_not_found" ||
+    code === "invalid_previous_response_id"
+  );
+};
+
+const hasCompleteInput = (body: Record<string, unknown>): boolean =>
+  body.conversation == null &&
+  Array.isArray(body.input) &&
+  body.input.length > 0 &&
+  !body.input.some(
+    (item) => isObjectRecord(item) && item.type === "item_reference"
+  );
 
 const isExpectedUsageLimitPayload = (
   payload: Record<string, unknown>
@@ -812,17 +843,13 @@ export const tryProxyCodexWebSocket = async (
 
   let acquired: Awaited<ReturnType<typeof acquireSocket>> | null = null;
   const fullBody = withoutTransportFields(body);
-  let requestBody: Record<string, unknown>;
+  let requestKind: "original" | "synthesized_delta" | "recovery";
   let requestPayloadText: string;
-  let requestBytes: number;
   try {
     acquired = await acquireSocket(headers, cacheKey, input.signal);
-    requestBody = buildRequestBody(fullBody, acquired.cached);
-    requestPayloadText = JSON.stringify({
-      ...requestBody,
-      type: "response.create",
-    });
-    requestBytes = textEncoder.encode(requestPayloadText).byteLength;
+    const continuationBody = buildContinuationBody(fullBody, acquired.cached);
+    requestKind = continuationBody ? "synthesized_delta" : "original";
+    requestPayloadText = encodeRequest(continuationBody ?? fullBody);
   } catch (error) {
     acquired?.release(false);
     if (!input.signal?.aborted && !isSessionConcurrencyError(error)) {
@@ -851,7 +878,6 @@ export const tryProxyCodexWebSocket = async (
   let canFallback = true;
   let emittedPayload = false;
   let connectionLimitAttempts = 0;
-  let retryingConnectionLimit = false;
   let responseIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let clearStreamKeepAlive: (() => void) | null = null;
   let payloadCount = 0;
@@ -884,7 +910,7 @@ export const tryProxyCodexWebSocket = async (
       bufferedFrameCount,
       bufferedFrameBytes,
       connectionLimitAttempts,
-      requestBytes,
+      requestBytes: Buffer.byteLength(requestPayloadText),
       requestId,
       payloadCount,
       upstreamIdleMs: Date.now() - lastUpstreamEventAt,
@@ -978,20 +1004,7 @@ export const tryProxyCodexWebSocket = async (
     }
   };
 
-  const retryConnectionLimit = async (): Promise<void> => {
-    if (settled || retryingConnectionLimit) {
-      return;
-    }
-    if (connectionLimitAttempts >= CONNECTION_LIMIT_RETRIES) {
-      fail(
-        "connection_limit_retries_exhausted",
-        new Error(CONNECTION_LIMIT_REACHED_CODE)
-      );
-      return;
-    }
-
-    connectionLimitAttempts++;
-    retryingConnectionLimit = true;
+  const retryOnFreshSocket = async (failureStage: string): Promise<void> => {
     // Invalidate events already dispatched (or still queued) from the socket
     // being replaced; they must not fail the retried stream.
     socketEpoch++;
@@ -1017,9 +1030,7 @@ export const tryProxyCodexWebSocket = async (
       attachSocketListeners();
       sendRequest();
     } catch (error) {
-      fail("connection_limit_retry_failed", error);
-    } finally {
-      retryingConnectionLimit = false;
+      fail(failureStage, error);
     }
   };
 
@@ -1119,8 +1130,7 @@ export const tryProxyCodexWebSocket = async (
     messageChain = messageChain
       .then(() => {
         if (terminal || eventEpoch !== socketEpoch) {
-          // A close from a socket replaced by a connection-limit retry must
-          // not fail the stream or mark session fallback.
+          // A stale close must not fail the stream or mark session fallback.
           wakePull();
           return;
         }
@@ -1209,13 +1219,33 @@ export const tryProxyCodexWebSocket = async (
     payloadCount++;
     lastUpstreamEventAt = Date.now();
 
-    if (!emittedPayload && isConnectionLimitPayload(payload)) {
-      // This explicit rejection precedes admission of the turn on this socket.
-      canFallback = true;
-      retryConnectionLimit().catch((error: unknown) => {
-        fail("connection_limit_retry_failed", error);
-      });
-      return { bytes: frameBytes, queued: false };
+    if (!emittedPayload && requestKind !== "recovery") {
+      if (
+        requestKind === "synthesized_delta" &&
+        isLostContinuation(payload) &&
+        hasCompleteInput(fullBody)
+      ) {
+        // Only a proxy-generated delta has a full request to restore. The
+        // replacement is the last attempt, even if it hits a connection limit.
+        requestKind = "recovery";
+        requestPayloadText = encodeRequest(fullBody);
+        await retryOnFreshSocket("continuation_retry_failed");
+        return { bytes: frameBytes, queued: false };
+      }
+      if (isConnectionLimitPayload(payload)) {
+        // This explicit rejection precedes admission of the turn on this socket.
+        canFallback = true;
+        if (connectionLimitAttempts >= CONNECTION_LIMIT_RETRIES) {
+          fail(
+            "connection_limit_retries_exhausted",
+            new Error(CONNECTION_LIMIT_REACHED_CODE)
+          );
+        } else {
+          connectionLimitAttempts++;
+          await retryOnFreshSocket("connection_limit_retry_failed");
+        }
+        return { bytes: frameBytes, queued: false };
+      }
     }
 
     if (isTerminalPayload(payload)) {
