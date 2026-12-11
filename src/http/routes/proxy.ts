@@ -533,7 +533,10 @@ const proxyRequest = async (
   const liveLimits =
     route.provider === "codex"
       ? readCodexLiveLimits(attempt.response.headers)
-      : readClaudeLiveLimits(attempt.response.headers);
+      : readClaudeLiveLimits(
+          attempt.response.headers,
+          attempt.response.status === 429 ? errorPayload : null
+        );
   recordProviderAccountLiveLimits(account, liveLimits);
 
   const usageLimitResponse = attempt.transformResponse

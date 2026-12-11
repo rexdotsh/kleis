@@ -1,3 +1,4 @@
+import { requiresClaudeExtraUsage } from "../claude-extra-usage";
 import type { ClaudeSubscriptionUsage } from "./claude";
 import type { CodexRateLimitWindow, CodexUsageStatus } from "./codex";
 import { readBoolean, readNumber, readObject, readString } from "./decode";
@@ -61,7 +62,8 @@ const readHeaderBoolean = (value: string | null): boolean | null => {
 };
 
 export const readClaudeLiveLimits = (
-  headers: Headers
+  headers: Headers,
+  rateLimitError?: unknown
 ): ClaudeLiveLimits | null => {
   const header = (name: string) =>
     headers.get(`anthropic-ratelimit-unified-${name}`);
@@ -81,9 +83,13 @@ export const readClaudeLiveLimits = (
       windows[key] = window;
     }
   }
-  // A rejected request means the window that decided it is used up.
+  // A paid-feature refusal can carry a rejected claim even with quota left.
   const claim = header("representative-claim")?.trim() ?? "";
-  if (header("status") === "rejected" && isClaudeWindowKey(claim)) {
+  if (
+    header("status") === "rejected" &&
+    isClaudeWindowKey(claim) &&
+    !requiresClaudeExtraUsage(headers, rateLimitError)
+  ) {
     windows[claim] = {
       ...windows[claim],
       utilization: Math.max(windows[claim]?.utilization ?? 0, 100),
