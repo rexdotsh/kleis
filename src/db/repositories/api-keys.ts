@@ -48,13 +48,8 @@ export type CreateApiKeyInput = {
   expiresAt?: number | null;
 };
 
-export type UpdateApiKeyInput = {
-  label: string | null;
-  providerScopes: Provider[] | null;
-  modelScopes: string[] | null;
-  accountScopes: string[] | null;
-  expectedAccountScopes?: ScopeList;
-  expiresAt: number | null;
+export type UpdateApiKeyInput = Required<CreateApiKeyInput> & {
+  expected?: ApiKeyRecord;
 };
 
 const parseJsonStringList = (value: string | null): string[] => {
@@ -225,6 +220,7 @@ export const updateApiKey = async (
   id: string,
   input: UpdateApiKeyInput
 ): Promise<ApiKeyRecord | null> => {
+  const { expected } = input;
   const accountScopeJson = serializeScopeList(input.accountScopes);
   const [row] = await database
     .update(apiKeys)
@@ -239,10 +235,15 @@ export const updateApiKey = async (
       and(
         eq(apiKeys.id, id),
         pinsExist(accountScopeJson),
-        // A stale label or expiry edit must not undo a concurrent pin change.
-        input.expectedAccountScopes === undefined
-          ? undefined
-          : sql`${apiKeys.accountScopeJson} is ${serializeScopeList(input.expectedAccountScopes)}`
+        // PATCH fills omitted fields from the same snapshot it validates.
+        expected &&
+          sql`
+          ${apiKeys.label} is ${expected.label}
+          and ${apiKeys.providerScopeJson} is ${serializeScopeList(expected.providerScopes)}
+          and ${apiKeys.modelScopeJson} is ${serializeScopeList(expected.modelScopes)}
+          and ${apiKeys.accountScopeJson} is ${serializeScopeList(expected.accountScopes)}
+          and ${apiKeys.expiresAt} is ${expected.expiresAt}
+        `
       )
     )
     .returning();

@@ -174,6 +174,25 @@ test("renaming a pinned account cannot erase an identity learned during refresh"
   ]);
 });
 
+test.each([
+  { providerScopes: ["codex"] },
+  { modelScopes: ["gpt-fake"] },
+  { expiresAt: Date.now() + 3_600_000 },
+])(
+  "renaming a key cannot undo a concurrent restriction: %j",
+  async (change) => {
+    const key = await createApiKey(db, {}, Date.now());
+    const path = `/keys/${key.id}`;
+    afterRead("api_keys", async () => {
+      expect((await write(path, change, "PATCH")).status).toBe(200);
+    });
+
+    const response = await write(path, { label: "Renamed" }, "PATCH");
+    expect(response.status).toBe(409);
+    expect(await findApiKeyById(db, key.id)).toMatchObject(change);
+  }
+);
+
 test("renewing an expired key cannot erase a concurrent pin", async () => {
   const id = await add();
   const key = await createApiKey(db, { expiresAt: Date.now() - 1 }, Date.now());

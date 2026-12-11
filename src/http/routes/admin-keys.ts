@@ -73,10 +73,10 @@ const invalidAccountScopesBody = {
   message: "accountScopes must reference existing provider accounts",
 } as const;
 
-const pinConflictBody = {
+const keyConflictBody = {
   error: "conflict",
   message:
-    "Account pins changed or an account is missing. Reload and check the API key's pins before retrying.",
+    "The API key changed or a pinned account is missing. Reload and check the key before retrying.",
 } as const;
 
 const invalidScopedAccountProvidersBody = {
@@ -201,7 +201,7 @@ export const adminKeysRoutes = new Hono()
       );
     } catch (error) {
       if (error instanceof MissingPinnedAccountError) {
-        return context.json(pinConflictBody, 409);
+        return context.json(keyConflictBody, 409);
       }
       throw error;
     }
@@ -266,12 +266,12 @@ export const adminKeysRoutes = new Hono()
         providerScopes,
         modelScopes,
         accountScopes,
-        expectedAccountScopes: existing.accountScopes,
         expiresAt,
+        expected: existing,
       });
       if (!updated) {
         return (await findApiKeyById(db, id))
-          ? context.json(pinConflictBody, 409)
+          ? context.json(keyConflictBody, 409)
           : context.json(apiKeyNotFoundBody, 404);
       }
 
@@ -299,7 +299,7 @@ export const adminKeysRoutes = new Hono()
         return context.json(apiKeyNotFoundBody, 404);
       }
       if (existing.revokedAt === null) {
-        return context.json(pinConflictBody, 409);
+        return context.json(keyConflictBody, 409);
       }
 
       return context.json(
