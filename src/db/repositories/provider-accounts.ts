@@ -838,38 +838,33 @@ export const updateProviderAccountProfile = withInvalidation(
     database: Database,
     id: string,
     input: {
-      label: string | null;
-      accountId: string | null;
-      metadata: ProviderAccountMetadata | null;
+      label: string | null | undefined;
+      accountId: string | null | undefined;
+      metadata: ProviderAccountMetadata | null | undefined;
       now: number;
     }
   ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
     try {
-      const result = await database
+      const [updated] = await database
         .update(providerAccounts)
         .set({
           label: input.label,
           accountId: input.accountId,
-          metadataJson: serializeProviderAccountMetadata(input.metadata),
+          metadataJson:
+            input.metadata === undefined
+              ? undefined
+              : serializeProviderAccountMetadata(input.metadata),
           updatedAt: input.now,
         })
-        .where(eq(providerAccounts.id, id));
-      if (result.rowsAffected === 0) {
-        return null;
-      }
+        .where(eq(providerAccounts.id, id))
+        .returning();
+      return updated ? toProviderAccountRecord(updated) : null;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         return "account_id_conflict";
       }
       throw error;
     }
-
-    const updated = await findProviderAccountById(database, id);
-    if (!updated) {
-      throw new Error("Failed to load updated provider account");
-    }
-
-    return updated;
   }
 );
 

@@ -157,13 +157,9 @@ const resolveUpdatedAccountMetadata = (input: {
   account: ProviderAccountRecord;
   accountId: string | null;
   patch: Record<string, unknown> | null | undefined;
-}): ProviderAccountMetadata | null | "invalid" => {
-  if (input.patch === undefined) {
-    return input.account.metadata;
-  }
-
-  if (input.patch === null) {
-    return null;
+}): ProviderAccountMetadata | null | undefined | "invalid" => {
+  if (input.patch === undefined || input.patch === null) {
+    return input.patch;
   }
 
   const baseMetadata =
@@ -416,18 +412,10 @@ export const adminAccountsRoutes = new Hono()
         return context.json(accountNotFoundBody, 404);
       }
 
-      const label = resolvePatchedValue(
-        existing.label,
-        normalizeEditableText(body.label)
-      );
-      const accountId = resolvePatchedValue(
-        existing.accountId,
-        normalizeEditableText(body.accountId)
-      );
-
+      const accountId = normalizeEditableText(body.accountId);
       const metadata = resolveUpdatedAccountMetadata({
         account: existing,
-        accountId,
+        accountId: resolvePatchedValue(existing.accountId, accountId),
         patch: body.metadata,
       });
 
@@ -436,7 +424,7 @@ export const adminAccountsRoutes = new Hono()
       }
 
       const updated = await updateProviderAccountProfile(db, id, {
-        label,
+        label: normalizeEditableText(body.label),
         accountId,
         metadata,
         now: Date.now(),
