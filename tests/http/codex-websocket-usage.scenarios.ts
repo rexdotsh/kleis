@@ -65,29 +65,40 @@ const recorded = async () => {
   return db.select().from(requestUsageBuckets);
 };
 beforeEach(async () => {
+  await flushProxyUsage();
   await db.delete(requestUsageBuckets);
 });
 
 const created = { type: "response.created" };
 const usage = { input_tokens: 7, output_tokens: 2 };
 
-test("an in-stream rate limit keeps the SSE response and counts the failed turn once", async () => {
-  const response = await request(created, {
-    type: "response.failed",
-    response: { error: { code: "usage_limit_reached" }, usage },
-  });
-  expect(response.status).toBe(200);
-  expect(await response.text()).toContain("usage_limit_reached");
-  expect(await recorded()).toMatchObject([
-    {
-      requestCount: 1,
-      successCount: 0,
-      rateLimitCount: 1,
-      inputTokens: 7,
-      outputTokens: 2,
-    },
-  ]);
-});
+test.each([
+  { when: "first frame", prefix: [], status: 429 },
+  { when: "midstream", prefix: [created], status: 200 },
+])(
+  "a rate limit counts the failed turn and tokens once ($when)",
+  async ({ prefix, status }) => {
+    const failure = {
+      type: "response.failed",
+      response: { error: { code: "usage_limit_reached" }, usage },
+    };
+    const response = await request(...prefix, failure);
+    expect(response.status).toBe(status);
+    if (status === 200) {
+      expect(await response.text()).toContain("usage_limit_reached");
+    }
+    expect(await recorded()).toMatchObject([
+      {
+        requestCount: 1,
+        successCount: 0,
+        rateLimitCount: 1,
+        inputTokens: 7,
+        outputTokens: 2,
+      },
+    ]);
+    if (status === 429) expect(await response.json()).toEqual(failure);
+  }
+);
 
 test("a first-frame completion includes tokens in the current usage bucket", async () => {
   const startedAt = Date.now();
@@ -122,13 +133,5 @@ test("a socket closing after output counts as an upstream failure", async () => 
       serverErrorCount: 1,
       upstreamErrorCount: 1,
     },
-  ]);
-});
-
-test("an error before streaming counts immediately", async () => {
-  const response = await request({ type: "error", status_code: 429 });
-  expect(response.status).toBe(429);
-  expect(await recorded()).toMatchObject([
-    { requestCount: 1, successCount: 0, rateLimitCount: 1 },
   ]);
 });
