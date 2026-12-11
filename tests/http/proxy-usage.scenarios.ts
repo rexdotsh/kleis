@@ -1644,6 +1644,110 @@ test("exhausted 429s expose only the blocking window's reset and account", async
   }
 });
 
+test("Claude 429s wait until the last window blocking the requested model resets", async () => {
+  const key = await createApiKey(db, {}, Date.now());
+  const authenticated = new Hono();
+  authenticated.use("*", requireProxyApiKey);
+  authenticated.route("/", proxyRoutes);
+  const originalFetch = globalThis.fetch;
+  const now = Math.floor(Date.now() / 1000);
+  const clock = spyOn(Date, "now").mockReturnValue(now * 1000);
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  const hour = 3600;
+  const fiveDays = 5 * 86400;
+  const opus = "claude-opus-5-5";
+  const fable = "anthropic/claude-fable-5-1";
+  const fullFable = {
+    "anthropic-ratelimit-unified-7d_oi-utilization": "1",
+    "anthropic-ratelimit-unified-7d_oi-reset": String(now + fiveDays),
+  };
+  const fullShared = {
+    "anthropic-ratelimit-unified-5h-utilization": "1",
+    "anthropic-ratelimit-unified-5h-reset": String(now + hour),
+  };
+  try {
+    for (const { model, headers, wait } of [
+      {
+        model: opus,
+        headers: {
+          ...fullShared,
+          ...fullFable,
+          "anthropic-ratelimit-unified-7d-utilization": "0.99999",
+          "anthropic-ratelimit-unified-7d-reset": String(now + 2 * hour),
+        },
+        wait: hour,
+      },
+      {
+        model: fable,
+        headers: {
+          "anthropic-ratelimit-unified-representative-claim": "five_hour",
+          "anthropic-ratelimit-unified-5h-reset": String(now + hour),
+          ...fullFable,
+        },
+        wait: fiveDays,
+      },
+      {
+        model: opus,
+        headers: {
+          "anthropic-ratelimit-unified-representative-claim":
+            "seven_day_overage_included",
+          "anthropic-ratelimit-unified-reset": String(now + fiveDays),
+          ...fullShared,
+        },
+        wait: hour,
+      },
+      {
+        model: opus,
+        headers: {
+          ...fullShared,
+          "anthropic-ratelimit-unified-representative-claim": "seven_day_opus",
+          "anthropic-ratelimit-unified-reset": String(now + 2 * hour),
+        },
+        wait: 2 * hour,
+      },
+      {
+        model: opus,
+        headers: {
+          ...fullFable,
+          "anthropic-ratelimit-unified-reset": String(now + fiveDays),
+        },
+        wait: null,
+      },
+    ]) {
+      globalThis.fetch = (async () =>
+        Response.json(
+          { error: { type: "rate_limit_error" } },
+          {
+            status: 429,
+            headers: {
+              "anthropic-ratelimit-unified-status": "rejected",
+              ...headers,
+            },
+          }
+        )) as typeof fetch;
+      const response = await authenticated.request("/anthropic/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${key.key}` },
+        body: JSON.stringify({ model }),
+      });
+      expect(response.status).toBe(429);
+      expect(response.headers.get("retry-after")).toBe(
+        wait === null ? null : String(wait)
+      );
+      expect(await response.json()).toMatchObject({
+        error: {
+          resets_at:
+            wait === null ? null : new Date((now + wait) * 1000).toISOString(),
+        },
+      });
+    }
+  } finally {
+    clock.mockRestore();
+    warn.mockRestore();
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("short or missing retry hints preserve non-exhausted 429 bytes and headers", async () => {
   const originalFetch = globalThis.fetch;
   const now = Math.floor(Date.now() / 1000) * 1000;
