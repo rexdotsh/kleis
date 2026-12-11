@@ -27,7 +27,10 @@ import {
   readOpenAiResponsesEventShapeIssue,
 } from "./openai-responses-event";
 import { createCodexStreamDiagnostics } from "./codex-stream-diagnostics";
-import { readUpstreamErrorFields } from "./upstream-error";
+import {
+  readStreamErrorStatus,
+  readUpstreamErrorFields,
+} from "./upstream-error";
 import { readOpenAiResponseStatus } from "./openai-event-types";
 import {
   extractWebSocketCloseError,
@@ -84,6 +87,7 @@ type CodexWebSocketInput = {
   sessionId?: string | null;
   upstreamSessionId?: string | null;
   onTokenUsage?: ((usage: TokenUsage) => void) | null;
+  onStreamEnd?: ((statusCode: number) => void) | null;
   onLiveLimits?: ((limits: CodexLiveLimits | null) => void) | null;
   signal?: AbortSignal;
 };
@@ -664,7 +668,10 @@ const readMessageDataByteLength = (data: unknown): number => {
   return 0;
 };
 
-const readPayloadStatus = (payload: Record<string, unknown>): number => {
+const readPayloadStatus = (
+  payload: Record<string, unknown>,
+  fallback = 502
+): number => {
   const status = payload.status ?? payload.status_code;
   if (typeof status === "number" && status >= 400 && status <= 599) {
     return status;
@@ -682,7 +689,7 @@ const readPayloadStatus = (payload: Record<string, unknown>): number => {
     return 429;
   }
 
-  return 502;
+  return fallback;
 };
 
 const isErrorPayload = (payload: Record<string, unknown>): boolean =>
@@ -858,6 +865,7 @@ export const tryProxyCodexWebSocket = async (
   let connectionLimitAttempts = 0;
   let responseIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let clearStreamKeepAlive: (() => void) | null = null;
+  let onStreamEnd: CodexWebSocketInput["onStreamEnd"];
   let payloadCount = 0;
   let lastUpstreamEventAt = startedAt;
   let lastDownstreamWriteAt = startedAt;
@@ -1048,9 +1056,10 @@ export const tryProxyCodexWebSocket = async (
     }
     firstPayloadReject?.(error);
     wakePull();
+    onStreamEnd?.(isUserCancelledStage(stage) ? 499 : 502);
   };
 
-  const finish = (): void => {
+  const finish = (statusCode: number): void => {
     if (settled) {
       return;
     }
@@ -1079,6 +1088,7 @@ export const tryProxyCodexWebSocket = async (
     }
     active.release(keepSocket);
     wakePull();
+    onStreamEnd?.(statusCode);
   };
 
   const onAbort = (): void =>
@@ -1232,6 +1242,10 @@ export const tryProxyCodexWebSocket = async (
         ? readString(payload.response.status)
         : null;
     }
+    // First-frame errors return JSON and are accounted for by the route.
+    if (!emittedPayload && !isErrorPayload(payload)) {
+      onStreamEnd = input.onStreamEnd;
+    }
     emittedPayload = true;
     queue.push({ payload, bytes: frameBytes });
     if (queue.length === 1) {
@@ -1316,8 +1330,9 @@ export const tryProxyCodexWebSocket = async (
 
   if (isErrorPayload(first)) {
     keepSocket = false;
-    finish();
-    return Response.json(first, { status: readPayloadStatus(first) });
+    const status = readPayloadStatus(first);
+    finish(status);
+    return Response.json(first, { status });
   }
 
   const processPayload = (
@@ -1344,14 +1359,25 @@ export const tryProxyCodexWebSocket = async (
       finalResponseStatus = isObjectRecord(payload.response)
         ? readString(payload.response.status)
         : null;
+      let status = 200;
       if (payload.type === "response.incomplete") {
         keepSocket = false;
+        const details = isObjectRecord(payload.response)
+          ? payload.response.incomplete_details
+          : null;
+        if (
+          !isObjectRecord(details) ||
+          details.reason !== "max_output_tokens"
+        ) {
+          status = 502;
+        }
         logStreamAnomaly("codex_websocket_response_incomplete", {
           responseStatus: readOpenAiResponseStatus(finalResponseStatus),
         });
       }
       if (isErrorPayload(payload)) {
         keepSocket = false;
+        status = readPayloadStatus(payload, readStreamErrorStatus(payload));
         if (!isExpectedUsageLimitPayload(payload)) {
           logStreamAnomaly("codex_websocket_error_payload", {
             responseStatus: readOpenAiResponseStatus(finalResponseStatus),
@@ -1361,7 +1387,7 @@ export const tryProxyCodexWebSocket = async (
       }
       controller.enqueue(encodeDoneSse());
       lastDownstreamWriteAt = Date.now();
-      finish();
+      finish(status);
     }
   };
 
