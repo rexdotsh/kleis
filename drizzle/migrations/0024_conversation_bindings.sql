@@ -18,7 +18,6 @@ CREATE TABLE `conversation_bindings` (
 	`provider_account_id` text NOT NULL,
 	`parent_id` text,
 	`client` text NOT NULL,
-	`label` text,
 	`version` integer NOT NULL,
 	`last_move_id` text,
 	`compaction_pending` integer,
@@ -32,8 +31,7 @@ CREATE TABLE `conversation_bindings` (
 	`bound_at` integer NOT NULL,
 	`last_seen_at` integer NOT NULL,
 	`last_main_at` integer,
-	FOREIGN KEY (`api_key_id`) REFERENCES `api_keys`(`id`) ON UPDATE no action ON DELETE cascade,
-	FOREIGN KEY (`provider_account_id`) REFERENCES `provider_accounts`(`id`) ON UPDATE no action ON DELETE cascade
+	FOREIGN KEY (`api_key_id`) REFERENCES `api_keys`(`id`) ON UPDATE no action ON DELETE cascade
 );
 --> statement-breakpoint
 CREATE INDEX `conversation_bindings_account_seen_idx` ON `conversation_bindings` (`provider_account_id`,`last_seen_at`);--> statement-breakpoint

@@ -2,11 +2,16 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import type { Database } from "../../src/db";
 import {
+  deleteRevokedApiKey,
+  revokeApiKey,
+} from "../../src/db/repositories/api-keys";
+import {
   bindingMovesQuery,
   bindingQuery,
   boundCountsQuery,
   type Binding,
 } from "../../src/db/repositories/conversation-bindings";
+import { deleteProviderAccount } from "../../src/db/repositories/provider-accounts";
 import { apiKeys, bindingMoves, providerAccounts } from "../../src/db/schema";
 import {
   bindingIdForSession,
@@ -30,6 +35,14 @@ const session = (key: string, agent?: string) => ({
 });
 const allow = (id: string) => id;
 const source = session("key1");
+const account = (id: string) => ({
+  id,
+  provider: "claude" as const,
+  accessToken: "fake",
+  createdAt: 1,
+  updatedAt: 1,
+  expiresAt: Date.now() + 60_000,
+});
 const marker = (tokens: number) => ({
   type: "compaction",
   content: `marker${tokens}`,
@@ -62,6 +75,26 @@ const observation = (startedAt: number, tokens: number) => {
   };
 };
 
+const delayBatch = (database: Database, committed = false) => {
+  const gate = Promise.withResolvers<undefined>();
+  const batch = database.$client.batch.bind(database.$client);
+  let late: Promise<unknown> | undefined;
+  const spy = spyOn(database.$client, "batch").mockImplementationOnce(
+    (...args) => {
+      const request = committed
+        ? batch(...args)
+        : gate.promise.then(() => batch(...args));
+      late = request;
+      return gate.promise.then(() => request);
+    }
+  );
+  return async () => {
+    spy.mockRestore();
+    gate.resolve(undefined);
+    await late;
+  };
+};
+
 describe("conversation bindings", () => {
   let fixture: Awaited<ReturnType<typeof createResetDatabase>>;
   let database: Database;
@@ -82,16 +115,7 @@ describe("conversation bindings", () => {
           createdAt: 1,
         }))
       ),
-      database.insert(providerAccounts).values(
-        ["a", "b", "c"].map((id) => ({
-          id,
-          provider: "claude" as const,
-          accessToken: "fake",
-          createdAt: 1,
-          updatedAt: 1,
-          expiresAt: Date.now() + 60_000,
-        }))
-      ),
+      database.insert(providerAccounts).values(["a", "b", "c"].map(account)),
     ]);
     store = bindingStoreFor(database);
     contender = bindingStoreFor(fixture.contender);
@@ -121,6 +145,57 @@ describe("conversation bindings", () => {
     expect(await boundCountsQuery(database, "key1")).toEqual([
       { provider: "claude", providerAccountId: "a", bound: 2 },
     ]);
+  });
+
+  test("a deleted Codex seat still owns its sealed conversation until key deletion", async () => {
+    await database.insert(providerAccounts).values(
+      ["owner", "other"].map((id) => ({
+        ...account(id),
+        provider: "codex" as const,
+      }))
+    );
+    const input = {
+      ...source,
+      id: bindingIdForSession("key1", "codex", "thread"),
+      provider: "codex" as const,
+      providerAccountId: "owner",
+    };
+    const original = await store.create(input, allow);
+    expect(original.applied).toBe(true);
+    await deleteProviderAccount(database, "owner");
+    expect((await contender.get(input.id)).binding).toEqual(original.binding);
+    const retry = await contender.create(
+      { ...input, providerAccountId: "other" },
+      () => null
+    );
+    expect(retry.binding).toEqual(original.binding);
+    await revokeApiKey(database, input.apiKeyId, Date.now());
+    await deleteRevokedApiKey(database, input.apiKeyId);
+    expect(await bindingQuery(database, input.id)).toEqual([]);
+  });
+
+  test("stale routing choices cannot create or move a binding onto an unavailable seat", async () => {
+    await database.insert(providerAccounts).values([
+      { ...account("disabled"), enabled: false },
+      { ...account("reauth"), lastRefreshStatus: "reauthorize" },
+      { ...account("expired"), expiresAt: 1 },
+      { ...account("wrong-provider"), provider: "codex" },
+    ]);
+    for (const id of [
+      "disabled",
+      "reauth",
+      "expired",
+      "wrong-provider",
+      "absent",
+    ]) {
+      const attempt = await store.create(
+        { ...session("key2"), providerAccountId: id },
+        allow
+      );
+      expect(attempt.binding).toBeNull();
+      expect((await store.move(row, id, "manual", allow)).binding).toEqual(row);
+    }
+    expect(await bindingMovesQuery(database)).toEqual([]);
   });
 
   test("two stores racing a move adopt the same winner with one history entry", async () => {
@@ -193,73 +268,55 @@ describe("conversation bindings", () => {
       retryMs: 1,
     });
     const input = session("key2");
-    const release = Promise.withResolvers<undefined>();
     const adopted = Promise.withResolvers<string>();
-    const batch = database.$client.batch.bind(database.$client);
-    let late: Promise<unknown> | undefined;
-    const spy = spyOn(database.$client, "batch").mockImplementationOnce(
-      (...args) => {
-        const delayed = release.promise.then(() => batch(...args));
-        late = delayed;
-        return delayed;
-      }
-    );
+    const release = delayBatch(database);
+    let winner: Binding | null;
     try {
       const provisional = await store.create(input, (id) => {
         adopted.resolve(id);
         return id;
       });
       expect(provisional.status).toBe("provisional");
-      const winner = await contender.create(
+      const result = await contender.create(
         { ...input, providerAccountId: "b" },
         allow
       );
+      winner = result.binding;
       expect(await adopted.promise).toBe("b");
-      release.resolve(undefined);
-      await late;
-      expect((await store.get(input.id)).binding).toEqual(winner.binding);
-      expect(await bindingQuery(database, input.id)).toEqual([winner.binding]);
     } finally {
-      release.resolve(undefined);
-      spy.mockRestore();
+      await release();
     }
+    expect((await store.get(input.id)).binding).toEqual(winner);
+    expect(await bindingQuery(database, input.id)).toEqual([winner]);
   });
 
   test.each([true, false])(
     "a timed-out write cannot undo the fence (already committed: %s)",
     async (committed) => {
       store = createBindingStore(database, { fenceMs: 20 });
-      const gate = Promise.withResolvers<undefined>();
-      const batch = database.$client.batch.bind(database.$client);
-      let late: Promise<unknown> | undefined;
-      const spy = spyOn(database.$client, "batch").mockImplementationOnce(
-        (...args) => {
-          const request = committed
-            ? batch(...args)
-            : gate.promise.then(() => batch(...args));
-          late = request;
-          return gate.promise.then(() => request);
-        }
-      );
+      const release = delayBatch(database, committed);
+      let winner: Binding | null;
       try {
-        const move = store.move(row, "b", "manual", allow);
+        const move = store.move(
+          row,
+          "b",
+          "manual",
+          committed ? allow : () => null
+        );
         expect((await store.get(row.id)).status).toBe("pending");
         expect((await store.move(row, "c", "idle", allow)).applied).toBe(false);
-        const result = await move;
-        expect(result.binding).toMatchObject({
+        if (!committed)
+          await deleteProviderAccount(fixture.contender, row.providerAccountId);
+        winner = (await move).binding;
+        expect(winner).toMatchObject({
           providerAccountId: committed ? "b" : "a",
           version: row.version + 1,
         });
-        gate.resolve(undefined);
-        await late;
-        expect(await bindingQuery(database, row.id)).toEqual([result.binding]);
-        expect(await bindingMovesQuery(database)).toHaveLength(
-          committed ? 1 : 0
-        );
       } finally {
-        gate.resolve(undefined);
-        spy.mockRestore();
+        await release();
       }
+      expect(await bindingQuery(database, row.id)).toEqual([winner]);
+      expect(await bindingMovesQuery(database)).toHaveLength(committed ? 1 : 0);
     }
   );
 
