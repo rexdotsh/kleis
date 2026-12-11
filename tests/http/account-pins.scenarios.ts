@@ -14,6 +14,8 @@ if (
 
 const { db } = await import("../../src/db");
 const { providerAccounts } = await import("../../src/db/schema");
+const { updateProviderAccountTokens } =
+  await import("../../src/db/repositories/provider-accounts");
 const {
   createApiKey,
   findActiveApiKeyByValue,
@@ -131,6 +133,43 @@ test.each(["POST", "PATCH"])(
     expect((await findApiKeyById(db, key.id))?.accountScopes).toBeNull();
   }
 );
+
+test("renaming a pinned account cannot erase an identity learned during refresh", async () => {
+  const id = await add();
+  afterRead("provider_accounts", async () => {
+    await updateProviderAccountTokens(db, id, {
+      accessToken: "fake-rotated",
+      refreshToken: "fake-refresh",
+      expiresAt: Date.now() + 3_600_000,
+      accountId: "fake-team",
+      metadata: {
+        provider: "codex",
+        chatgptAccountId: "fake-team",
+        chatgptUserId: "fake-user",
+        email: null,
+        scope: null,
+      },
+      lastRefreshStatus: "success",
+      now: Date.now(),
+    });
+  });
+
+  const response = await write(
+    `/accounts/${id}`,
+    { label: "Renamed" },
+    "PATCH"
+  );
+  expect(response.status).toBe(200);
+  expect(await findRoutingCandidates(db, "codex", [id])).toMatchObject([
+    {
+      id,
+      label: "Renamed",
+      accountId: "fake-team",
+      accountUserId: "fake-user",
+      accessToken: "fake-rotated",
+    },
+  ]);
+});
 
 test("renewing an expired key cannot erase a concurrent pin", async () => {
   const id = await add();
