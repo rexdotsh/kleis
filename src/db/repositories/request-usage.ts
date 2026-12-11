@@ -1,4 +1,4 @@
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, gte, sql } from "drizzle-orm";
 
 import type { ProxyEndpoint } from "../../providers/proxy-endpoints";
 import {
@@ -205,16 +205,38 @@ const addExcluded = (column: { name: string }) =>
   sql`${column} + ${excluded(column)}`;
 const storedInputTotalTokens = sql`coalesce(${buckets.inputTotalTokens}, ${buckets.inputTokens} + ${buckets.cacheReadTokens} + ${buckets.cacheWriteTokens})`;
 
+// INSERT ... SELECT expects values in table order, not the row builder's order.
+const bucketFields = Object.keys(
+  getTableColumns(buckets)
+) as (keyof UsageBucketWrite)[];
+const bucketColumns = bucketFields.map((field) =>
+  sql.identifier(buckets[field].name)
+);
+
+// Check existence inside the write: streams can finish after key deletion,
+// but rotated and revoked keys still own their usage.
+const rowsForExistingKeys = (rows: readonly UsageBucketWrite[]) => {
+  const values = rows.map(
+    (row) => sql`${bucketFields.map((field) => row[field])}`
+  );
+  return sql`
+    with incoming ${bucketColumns} as (values ${sql.join(values, sql`, `)})
+    select * from incoming where api_key_id in (select ${apiKeys.id} from ${apiKeys})
+  `;
+};
+
 // Adds each row to its bucket. Rows from before the token columns existed
 // derive their totals from the legacy input and cache columns.
 export const upsertUsageRows = async (
   database: Database,
   rows: readonly UsageBucketWrite[]
 ): Promise<void> => {
+  const statements = [];
   for (let index = 0; index < rows.length; index += USAGE_UPSERT_BATCH_SIZE) {
-    await database
+    const chunk = rows.slice(index, index + USAGE_UPSERT_BATCH_SIZE);
+    const statement = database
       .insert(buckets)
-      .values(rows.slice(index, index + USAGE_UPSERT_BATCH_SIZE))
+      .select(rowsForExistingKeys(chunk))
       .onConflictDoUpdate({
         target: usageBucketConflictTarget,
         set: {
@@ -245,6 +267,12 @@ export const upsertUsageRows = async (
           lastRequestAt: sql`max(${buckets.lastRequestAt}, ${excluded(buckets.lastRequestAt)})`,
         },
       });
+    statements.push(statement);
+  }
+  // The buffer retries the whole flush, so every chunk must commit together.
+  const [first, ...rest] = statements;
+  if (first) {
+    await database.batch([first, ...rest]);
   }
 };
 

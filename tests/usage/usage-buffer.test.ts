@@ -1,9 +1,16 @@
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, test } from "bun:test";
+import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
+import {
+  createApiKey,
+  deleteRevokedApiKey,
+  revokeApiKey,
+  rotateApiKey,
+} from "../../src/db/repositories/api-keys";
 import {
   buildRequestUsageRow,
   buildTokenUsageRow,
@@ -16,7 +23,6 @@ import { createUsageBuffer } from "../../src/usage/usage-buffer";
 
 const anchor = Date.parse("2026-10-01T12:00:30Z");
 const base = {
-  apiKeyId: "key",
   providerAccountId: "account",
   provider: "claude" as const,
   endpoint: "messages" as const,
@@ -43,8 +49,7 @@ const failedRequest = {
   durationMs: 40,
   occurredAt: anchor + 70_000,
 };
-const requests = [okRequest, rateLimitedRequest, failedRequest];
-const tokens = [
+const streamTokens = [
   {
     ...base,
     occurredAt: anchor,
@@ -66,17 +71,18 @@ const tokens = [
       reasoningTokens: 7,
     },
   },
-];
+] as const;
 
 describe("usage buffer", () => {
   const clients: ReturnType<typeof createClient>[] = [];
 
-  const openDatabase = async (): Promise<Database> => {
-    const client = createClient({ url: ":memory:" });
+  const openDatabase = async (url = ":memory:") => {
+    const client = createClient({ url });
     clients.push(client);
     const database = drizzle(client, { schema });
     await migrate(database, { migrationsFolder: "./drizzle/migrations" });
-    return database;
+    const { id: apiKeyId } = await createApiKey(database, {}, anchor);
+    return { database, apiKeyId };
   };
 
   const readBuckets = (database: Database) =>
@@ -90,20 +96,26 @@ describe("usage buffer", () => {
   });
 
   test("writes the same buckets as recording each request directly", async () => {
-    const direct = await openDatabase();
-    for (const input of requests) await recordRequestUsage(direct, input);
-    for (const input of tokens) await recordTokenUsage(direct, input);
+    const { database, apiKeyId } = await openDatabase();
+    const requests = [okRequest, rateLimitedRequest, failedRequest].map(
+      (input) => ({ ...input, apiKeyId })
+    );
+    const tokens = streamTokens.map((input) => ({ ...input, apiKeyId }));
+    for (const input of requests) await recordRequestUsage(database, input);
+    for (const input of tokens) await recordTokenUsage(database, input);
+    const direct = await readBuckets(database);
+    await database.delete(requestUsageBuckets);
 
-    const buffered = await openDatabase();
-    const buffer = createUsageBuffer(buffered, { flushIntervalMs: 60_000 });
+    const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
     for (const input of requests) buffer.add(buildRequestUsageRow(input));
     for (const input of tokens) buffer.add(buildTokenUsageRow(input));
     expect(buffer.pendingRows()).toBe(2);
     await buffer.flush();
 
     expect(buffer.pendingRows()).toBe(0);
-    expect(await readBuckets(buffered)).toEqual(await readBuckets(direct));
-    expect((await readBuckets(buffered))[0]).toMatchObject({
+    const buffered = await readBuckets(database);
+    expect(buffered).toEqual(direct);
+    expect(buffered[0]).toMatchObject({
       requestCount: 2,
       successCount: 1,
       rateLimitCount: 1,
@@ -115,10 +127,10 @@ describe("usage buffer", () => {
   });
 
   test("adds to buckets already in the database", async () => {
-    const database = await openDatabase();
-    await recordRequestUsage(database, okRequest);
+    const { database, apiKeyId } = await openDatabase();
+    await recordRequestUsage(database, { ...okRequest, apiKeyId });
     const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
-    buffer.add(buildRequestUsageRow(rateLimitedRequest));
+    buffer.add(buildRequestUsageRow({ ...rateLimitedRequest, apiKeyId }));
     await buffer.flush();
 
     expect((await readBuckets(database))[0]).toMatchObject({
@@ -128,29 +140,55 @@ describe("usage buffer", () => {
     });
   });
 
-  test("keeps rows from a failed flush for the next one", async () => {
-    const database = await openDatabase();
-    let failNextInsert = true;
-    const flaky = new Proxy(database, {
-      get(target, property, receiver) {
-        if (property === "insert" && failNextInsert) {
-          failNextInsert = false;
-          return () => {
-            throw new Error("turso unavailable");
-          };
-        }
-        return Reflect.get(target, property, receiver);
-      },
-    });
-    const buffer = createUsageBuffer(flaky, { flushIntervalMs: 60_000 });
-    buffer.add(buildRequestUsageRow(okRequest));
+  test("retries a failed second chunk without counting the first twice", async () => {
+    const { database, apiKeyId } = await openDatabase();
+    await database.run(sql`
+      create trigger reject_last before insert on request_usage_buckets
+      when new.model = 'last'
+      begin select raise(abort, 'failed second chunk'); end
+    `);
+    const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
+    for (let i = 0; i < 100; i++) {
+      buffer.add(
+        buildRequestUsageRow({ ...okRequest, apiKeyId, model: `model-${i}` })
+      );
+    }
+    buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId, model: "last" }));
 
     await buffer.flush();
-    expect(buffer.pendingRows()).toBe(1);
+    expect(buffer.pendingRows()).toBe(101);
     expect(await readBuckets(database)).toHaveLength(0);
 
+    await database.run(sql`drop trigger reject_last`);
     await buffer.flush();
     expect(buffer.pendingRows()).toBe(0);
-    expect((await readBuckets(database))[0]?.requestCount).toBe(1);
+    const rows = await readBuckets(database);
+    expect(rows).toHaveLength(101);
+    expect(rows.every((row) => row.requestCount === 1)).toBe(true);
+  });
+
+  test("drops buffered requests and late stream tokens only for permanently deleted keys", async () => {
+    // Keep the in-memory database alive across the deletion transaction.
+    const url = "file::memory:?cache=shared";
+    clients.push(createClient({ url }));
+    const { database, apiKeyId } = await openDatabase(url);
+    const { id: deleted } = await createApiKey(database, {}, anchor);
+    const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
+    for (const id of [deleted, apiKeyId]) {
+      buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId: id }));
+    }
+    await rotateApiKey(database, apiKeyId);
+    await revokeApiKey(database, deleted, anchor + 1);
+    expect(await deleteRevokedApiKey(database, deleted)).toBe("deleted");
+    await buffer.flush();
+
+    await revokeApiKey(database, apiKeyId, anchor + 2);
+    for (const id of [deleted, apiKeyId]) {
+      buffer.add(buildTokenUsageRow({ ...streamTokens[0], apiKeyId: id }));
+    }
+    await buffer.flush();
+    expect(await readBuckets(database)).toMatchObject([
+      { apiKeyId, requestCount: 1, totalTokens: 335 },
+    ]);
   });
 });

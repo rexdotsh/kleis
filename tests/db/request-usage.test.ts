@@ -31,8 +31,10 @@ describe("request usage token accounting", () => {
 
   test("stores rich usage and derives totals for historical rows", async () => {
     const now = Date.now();
+    const { id: richKey } = await createApiKey(database, {}, now);
+    const { id: legacyKey } = await createApiKey(database, {}, now);
     await recordRequestUsage(database, {
-      apiKeyId: "rich-key",
+      apiKeyId: richKey,
       providerAccountId: "codex-account",
       provider: "codex",
       endpoint: "responses",
@@ -52,7 +54,7 @@ describe("request usage token accounting", () => {
     });
     await database.insert(requestUsageBuckets).values({
       bucketStart: now - (now % 60_000),
-      apiKeyId: "legacy-key",
+      apiKeyId: legacyKey,
       providerAccountId: "codex-account",
       provider: "codex",
       endpoint: "responses",
@@ -66,7 +68,7 @@ describe("request usage token accounting", () => {
       lastRequestAt: now,
     });
     await recordTokenUsage(database, {
-      apiKeyId: "legacy-key",
+      apiKeyId: legacyKey,
       providerAccountId: "codex-account",
       provider: "codex",
       endpoint: "responses",
@@ -81,10 +83,8 @@ describe("request usage token accounting", () => {
     });
 
     const summaries = await listApiKeyUsageSummaries(database, now - 60_000);
-    const rich = summaries.find((summary) => summary.apiKeyId === "rich-key");
-    const legacy = summaries.find(
-      (summary) => summary.apiKeyId === "legacy-key"
-    );
+    const rich = summaries.find((summary) => summary.apiKeyId === richKey);
+    const legacy = summaries.find((summary) => summary.apiKeyId === legacyKey);
 
     expect(rich).toMatchObject({
       inputTokens: 70,

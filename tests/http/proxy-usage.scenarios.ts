@@ -39,12 +39,13 @@ const { adminUsageRoutes } = await import("../../src/http/routes/admin-usage");
 const { namespaceCodexKey } =
   await import("../../src/providers/proxies/codex-proxy");
 
+let defaultKeyId: string;
 const app = new Hono();
 installErrorHandler(app);
 app.use("*", async (context, next) => {
   context.set(
     "proxyApiKeyId",
-    context.req.header("x-test-api-key-id") ?? "fake-key"
+    context.req.header("x-test-api-key-id") ?? defaultKeyId
   );
   context.set("proxyApiKeyAccountScopeIds", null);
   const text = await context.req.text();
@@ -61,6 +62,7 @@ let account: Awaited<ReturnType<typeof upsertProviderAccount>>;
 let codexAccount: typeof account;
 beforeAll(async () => {
   await migrate(db, { migrationsFolder: "./drizzle/migrations" });
+  defaultKeyId = (await createApiKey(db, {}, Date.now())).id;
   account = await upsertProviderAccount(db, {
     provider: "claude",
     accountId: "fake-account",
@@ -619,7 +621,7 @@ test("Codex session headers and prompt cache keys are namespaced independently a
     return Response.json({ output: [] });
   }) as typeof fetch;
   const namespaced = (key: string) =>
-    namespaceCodexKey(`fake-key:${codexAccount.id}`, key);
+    namespaceCodexKey(`${defaultKeyId}:${codexAccount.id}`, key);
   try {
     for (const entry of [
       { path: "responses", session: "s1", key: "k1", affinity: "s1" },
@@ -1018,7 +1020,7 @@ test("concurrent first turns are not compared, and a later cold turn logs and re
       expect(rest).toHaveLength(0);
       expect(line).not.toMatch(/SECRET|fake-(claude|codex)-session/);
       const expected = {
-        apiKeyId: "fake-key",
+        apiKeyId: defaultKeyId,
         providerAccountId: entry.accountId(),
         reason: entry.reason,
         repaidTokens: 20_000,
