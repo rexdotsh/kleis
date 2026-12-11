@@ -13,6 +13,7 @@ import {
   updateApiKey,
 } from "../../src/db/repositories/api-keys";
 import { findProviderAccountById } from "../../src/db/repositories/provider-accounts";
+import { getRoutingSettings } from "../../src/db/repositories/routing-settings";
 import * as schema from "../../src/db/schema";
 import { bindingIdForSession } from "../../src/domain/providers/conversation-request";
 import { bindingStoreFor } from "../../src/domain/routing/binding-store";
@@ -159,6 +160,30 @@ test("model evidence guides new Codex work but never implies a blocked history c
   expect(
     await read(await app.request(`${query}&session=secret-session`))
   ).toMatchObject({ accounts: [{ id: "codex-b", routed: false, bound: 0 }] });
+});
+
+test("concurrent routing edits preserve unrelated switches and stay provider-scoped", async () => {
+  const app = createAdminRoutingRoutes(database);
+  const patch = (body: unknown) =>
+    app.request("/settings/codex", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const before = await getRoutingSettings(database);
+  const edits = await Promise.all([
+    patch({ pooling: false }),
+    patch({ forcePrimary: true }),
+  ]);
+  for (const response of edits) expect(response.status).toBe(200);
+  const invalid = await patch({ pooling: true, provider: "claude" });
+  expect(invalid.status).toBe(400);
+  expect(await read(await app.request("/settings"))).toEqual({
+    settings: {
+      codex: { ...before.codex, pooling: false, forcePrimary: true },
+      claude: before.claude,
+    },
+  });
 });
 
 const setup = async (provider: schema.Provider = "claude") => {

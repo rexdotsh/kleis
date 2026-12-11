@@ -87,6 +87,17 @@ export const oauthStates = sqliteTable("oauth_states", {
   expiresAt: integer("expires_at", { mode: "number" }).notNull(),
 });
 
+export const routingSettings = sqliteTable("routing_settings", {
+  provider: text("provider", { enum: providers }).primaryKey(),
+  pooling: integer("pooling", { mode: "boolean" }).notNull().default(true),
+  forcePrimary: integer("force_primary", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  // NULL follows the rollout default; an explicit opt-out must survive it.
+  failover: integer("failover", { mode: "boolean" }),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const conversationBindings = sqliteTable(
   "conversation_bindings",
   {
