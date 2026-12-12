@@ -1644,7 +1644,7 @@ test("exhausted 429s expose only the blocking window's reset and account", async
   }
 });
 
-test("Claude 429s wait until the last window blocking the requested model resets", async () => {
+test("Claude 429s wait for the last blocking window or back off briefly for ambiguous limits", async () => {
   const key = await createApiKey(db, {}, Date.now());
   const authenticated = new Hono();
   authenticated.use("*", requireProxyApiKey);
@@ -1666,7 +1666,7 @@ test("Claude 429s wait until the last window blocking the requested model resets
     "anthropic-ratelimit-unified-5h-reset": String(now + hour),
   };
   try {
-    for (const { model, headers, wait } of [
+    for (const { model, headers, wait, reset = wait } of [
       {
         model: opus,
         headers: {
@@ -1711,7 +1711,37 @@ test("Claude 429s wait until the last window blocking the requested model resets
           ...fullFable,
           "anthropic-ratelimit-unified-reset": String(now + fiveDays),
         },
-        wait: null,
+        wait: 60,
+        reset: null,
+      },
+      {
+        model: opus,
+        headers: {
+          "anthropic-ratelimit-unified-representative-claim":
+            "seven_day_sonnet",
+          "anthropic-ratelimit-unified-reset": String(now + 17),
+        },
+        wait: 17,
+        reset: null,
+      },
+      {
+        model: opus,
+        headers: {
+          "anthropic-ratelimit-unified-representative-claim":
+            "seven_day_unknown",
+        },
+        wait: 60,
+        reset: null,
+      },
+      {
+        model: opus,
+        headers: {
+          "anthropic-ratelimit-unified-7d-utilization": "0.99999",
+          "anthropic-ratelimit-unified-7d-reset": String(now + 23),
+          "anthropic-ratelimit-unified-reset": String(now + 23),
+        },
+        wait: 23,
+        reset: null,
       },
     ]) {
       globalThis.fetch = (async () =>
@@ -1731,13 +1761,13 @@ test("Claude 429s wait until the last window blocking the requested model resets
         body: JSON.stringify({ model }),
       });
       expect(response.status).toBe(429);
-      expect(response.headers.get("retry-after")).toBe(
-        wait === null ? null : String(wait)
-      );
+      expect(response.headers.get("retry-after")).toBe(String(wait));
       expect(await response.json()).toMatchObject({
         error: {
           resets_at:
-            wait === null ? null : new Date((now + wait) * 1000).toISOString(),
+            reset === null
+              ? null
+              : new Date((now + reset) * 1000).toISOString(),
         },
       });
     }
@@ -2038,7 +2068,12 @@ test("synthesized quota errors discard upstream retry overrides and hints", asyn
       {
         path: "/anthropic/v1/messages",
         type: "rate_limit_error",
-        headers: { "anthropic-ratelimit-unified-status": "rejected" },
+        headers: {
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-representative-claim":
+            "seven_day_unknown",
+          "anthropic-ratelimit-unified-reset": String(Date.now() / 1000 + 30),
+        },
       },
       {
         path: "/openai/v1/responses",

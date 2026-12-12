@@ -45,6 +45,20 @@ const retryReset = (headers: Headers, now: number): number | null => {
   ]);
 };
 
+const claudeLimitHints = (headers: Headers, now: number) => {
+  const header = (name: string) =>
+    headers.get(`anthropic-ratelimit-unified-${name}`);
+  const seconds = nonnegativeNumber(header("reset"));
+  return {
+    rejected: header("status") === "rejected",
+    claim: header("representative-claim")?.trim() ?? "",
+    unifiedReset: futureTimestamp(
+      seconds === null ? null : seconds * 1000,
+      now
+    ),
+  };
+};
+
 const exhaustedResets = (
   limits: LiveLimits | null,
   headers: Headers,
@@ -53,23 +67,20 @@ const exhaustedResets = (
   now: number
 ): number[] => {
   if (provider === "claude") {
-    const header = (name: string) =>
-      headers.get(`anthropic-ratelimit-unified-${name}`);
-    const rejected = header("status") === "rejected";
-    const claim = header("representative-claim")?.trim() ?? "";
+    const hints = claudeLimitHints(headers, now);
+    const { rejected, claim } = hints;
     const applies = (key: string) =>
       limitAppliesToModel(claudeWindowScope(key), model);
     const windows = limits?.provider === "claude" ? limits.windows : {};
-    const reset = nonnegativeNumber(header("reset"));
-    let unifiedReset = futureTimestamp(
-      reset === null ? null : reset * 1000,
-      now
-    );
+    let unifiedReset = hints.unifiedReset;
     const resets: number[] = [];
     let claimFull = false;
     for (const [key, name] of Object.entries(CLAUDE_WINDOW_HEADERS)) {
       // Cached percentages round near-full fractions up to 100%.
-      const full = (nonnegativeNumber(header(`${name}-utilization`)) ?? 0) >= 1;
+      const fraction = headers.get(
+        `anthropic-ratelimit-unified-${name}-utilization`
+      );
+      const full = (nonnegativeNumber(fraction) ?? 0) >= 1;
       if (key === claim) {
         claimFull = full;
         continue;
@@ -206,8 +217,20 @@ export const createUsageLimitResponse = (input: {
     name.includes("retry")
   );
   for (const name of retryHeaders) headers.delete(name);
-  if (!fail && reset !== null) {
-    headers.set("retry-after", String(Math.ceil((reset - input.now) / 1000)));
+  let retryAt = reset;
+  if (!fail && retryAt === null && input.provider === "claude") {
+    // An ambiguous claim or reset can guide a short backoff, not a model reset.
+    const { rejected, claim, unifiedReset } = claudeLimitHints(
+      headers,
+      input.now
+    );
+    if (rejected && (unifiedReset !== null || claim)) {
+      const cap = input.now + 60_000;
+      retryAt = Math.min(unifiedReset ?? cap, cap);
+    }
+  }
+  if (!fail && retryAt !== null) {
+    headers.set("retry-after", String(Math.ceil((retryAt - input.now) / 1000)));
   }
   headers.set("content-type", "application/json");
   return Response.json(body, { status: 429, headers });
