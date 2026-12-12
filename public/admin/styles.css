@@ -884,6 +884,18 @@ button.row {
 #routing-view button {
   font: 500 13px / 24px var(--font-sans);
 }
+#routing-list table {
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+  border-bottom: 1px solid var(--line);
+}
+.t-route th {
+  font-weight: inherit;
+}
+.t-route th:not(.num) {
+  text-align: left;
+}
 .t-route {
   grid-template-columns: minmax(0, 1.5fr) 235px minmax(0, 1fr) 60px 66px 54px;
 }
@@ -2279,8 +2291,16 @@ input[type="checkbox"].toggle:checked::after {
     grid-template-columns: 1fr repeat(2, 48px);
     gap: 8px;
   }
+  .t-route.thead {
+    display: flex;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
   .t-route:not(.thead) {
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto 56px;
     gap: 0 12px;
     height: auto;
     min-height: 56px;
