@@ -3,7 +3,6 @@ import { Hono, type Context } from "hono";
 import { db } from "../../db";
 import {
   buildRequestUsageRow,
-  buildTokenUsageRow,
   MISSING_PROVIDER_ACCOUNT_ID,
 } from "../../db/repositories/request-usage";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
@@ -175,7 +174,6 @@ type ProxyAttempt = {
 };
 
 const createUsageRecorder = (input: UsageRecorderInput) => {
-  let requestOccurredAt = 0;
   let requestPersisted = false;
   let latestTokenUsage: TokenUsage | null = null;
   let promptCache = input.promptCache;
@@ -201,26 +199,10 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
     usageBuffer.add(buildRequestUsageRow(usageInput));
   };
 
-  const recordTokenCounters = (
-    tokenUsage: TokenUsage,
-    occurredAt: number
-  ): void => {
-    usageBuffer.add(
-      buildTokenUsageRow({
-        apiKeyId: input.apiKeyId,
-        providerAccountId: input.getProviderAccountId(),
-        provider: input.route.provider,
-        endpoint: input.route.endpoint,
-        model: input.model,
-        occurredAt,
-        tokenUsage,
-      })
-    );
-  };
-
   return {
     onTokenUsage(tokenUsage: TokenUsage): void {
-      if (!isTokenUsagePopulated(tokenUsage)) {
+      // Both stream relays report usage before the terminal status.
+      if (requestPersisted || !isTokenUsagePopulated(tokenUsage)) {
         return;
       }
 
@@ -236,26 +218,21 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
         }
       }
       latestTokenUsage = usage;
-      if (!requestPersisted) {
-        return;
-      }
-
-      recordTokenCounters(usage, requestOccurredAt || Date.now());
     },
     recordImmediate(statusCode: number): void {
-      requestOccurredAt = Date.now();
+      if (requestPersisted) return;
       requestPersisted = true;
-      recordRequestCounters(statusCode, requestOccurredAt, "proxy");
+      recordRequestCounters(statusCode, Date.now(), "proxy");
     },
     recordFinal(statusCode: number, occurredAt = Date.now()): void {
-      requestOccurredAt = occurredAt;
+      if (requestPersisted) return;
+      requestPersisted = true;
       recordRequestCounters(
         statusCode,
-        requestOccurredAt,
+        occurredAt,
         "upstream",
         latestTokenUsage
       );
-      requestPersisted = true;
     },
   };
 };
