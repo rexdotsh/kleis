@@ -15,7 +15,7 @@ import {
 import { logWarn } from "../../utils/log";
 import type { mainFingerprint } from "../providers/conversation-request";
 
-const CACHE_MS = 5000;
+const WRITE_BACKOFF_MS = 5000;
 const FLUSH_MS = 5000;
 const MAX_BINDINGS = 4096;
 const MAX_IN_FLIGHT = 128;
@@ -173,7 +173,7 @@ export const createBindingStore = (
   const waitMs = options.waitMs ?? 2000;
   const fenceMs = options.fenceMs ?? 10_000;
   const stop = new AbortController();
-  const cache = new Map<string, { binding: Binding; expiresAt: number }>();
+  const cache = new Map<string, Binding>();
   const loading = new Map<string, Promise<BindingState>>();
   const operations = new Map<string, Operation>();
   const touches: BindingTouch[] = [];
@@ -182,17 +182,13 @@ export const createBindingStore = (
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let frozenUntil = 0;
 
-  const remember = (
-    id: string,
-    binding: Binding | null,
-    expiresAt = Date.now() + CACHE_MS
-  ) => {
+  const remember = (id: string, binding: Binding | null) => {
     cache.delete(id);
     if (binding) {
       const oldest = cache.keys().next();
       if (cache.size >= MAX_BINDINGS && !oldest.done)
         cache.delete(oldest.value);
-      cache.set(id, { binding, expiresAt });
+      cache.set(id, binding);
     }
   };
 
@@ -214,17 +210,17 @@ export const createBindingStore = (
     const active = operations.get(id);
     if (active) return { ...active.state };
     const cached = cache.get(id);
-    if (cached && cached.expiresAt > Date.now())
-      return snapshot(cached.binding);
+    if (cached && cached.lastSeenAt >= Date.now() - RETENTION_MS)
+      return snapshot(cached);
     const pending = loading.get(id);
     if (pending) return pending;
-    if (outstandingReads >= MAX_IN_FLIGHT || Date.now() < frozenUntil) {
-      return {
-        status: "frozen",
-        binding: cached?.binding ?? null,
-        targetId: null,
-      };
-    }
+    const unavailable: BindingState = {
+      status: "frozen",
+      binding: cached ?? null,
+      targetId: null,
+    };
+    if (outstandingReads >= MAX_IN_FLIGHT || Date.now() < frozenUntil)
+      return unavailable;
     const load = async () => {
       try {
         outstandingReads++;
@@ -233,17 +229,14 @@ export const createBindingStore = (
           .finally(() => {
             outstandingReads--;
           });
-        const rows = await within(read, waitMs);
-        if (!rows) throw new Error("Binding lookup timed out");
+        const rows = await within(read, waitMs).catch(() => undefined);
         if (operations.has(id) || cached !== cache.get(id)) {
-          return estimate(id, cache.get(id)?.binding ?? null);
+          return estimate(id, cache.get(id) ?? null);
         }
+        if (!rows) return unavailable;
         const state = estimate(id, rows[0] ?? null);
         remember(id, state.binding);
         return state;
-      } catch {
-        frozenUntil = Date.now() + CACHE_MS;
-        return estimate(id, cache.get(id)?.binding ?? null);
       } finally {
         loading.delete(id);
       }
@@ -317,7 +310,7 @@ export const createBindingStore = (
         change = newChange(row, replacement, "hard_override");
         fence = false;
       } catch {
-        frozenUntil = Date.now() + CACHE_MS;
+        frozenUntil = Date.now() + WRITE_BACKOFF_MS;
         if (change.cause) state.status = "unsettled";
         // A move with an unknown outcome gets an immediate fence. Subsequent
         // fences use the same expected version; creates retry the same insert.
@@ -381,12 +374,13 @@ export const createBindingStore = (
         touches.splice(0, batch.length);
         for (const [index, touch] of batch.entries()) {
           const cached = cache.get(touch.id);
-          if (cached?.binding.version !== touch.version) continue;
+          if (cached?.version !== touch.version) continue;
+          // No returned row means another writer moved or deleted the binding.
           const row = results[index]?.[0];
           remember(touch.id, row ? touches.reduce(overlay, row) : null);
         }
       } catch {
-        frozenUntil = Date.now() + CACHE_MS;
+        frozenUntil = Date.now() + WRITE_BACKOFF_MS;
         logWarn("binding_flush_failed", { rows: batch.length });
         return;
       }
@@ -410,13 +404,14 @@ export const createBindingStore = (
       return;
     const cached = cache.get(row.id);
     const active = operations.get(row.id)?.state;
-    const current = active?.binding ?? cached?.binding ?? row;
+    const current = active?.binding ?? cached ?? row;
     const change = toTouch(row, observation);
     const updated = overlay(current, change);
     if (updated === current) return;
     touches.push(change);
     if (active) active.binding = updated;
-    remember(row.id, updated, cached?.expiresAt ?? 0);
+    // A late stream cannot re-warm an evicted or invalidated owner.
+    if (cached) remember(row.id, updated);
     scheduleFlush();
   };
 
@@ -450,7 +445,7 @@ export const createBindingStore = (
       const cutoff = now - RETENTION_MS;
       await pruneBindings(database, cutoff);
       for (const [id, entry] of cache)
-        if (entry.binding.lastSeenAt < cutoff) cache.delete(id);
+        if (entry.lastSeenAt < cutoff) cache.delete(id);
     },
     async shutdown() {
       clearTimeout(flushTimer);
