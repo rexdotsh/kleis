@@ -219,7 +219,7 @@ const transformCodexResponse = async (
   onStreamEnd: ((statusCode: number) => void) | null | undefined
 ): Promise<Response> => {
   if (!response.body) {
-    return response;
+    return passthroughProxyResponse(response);
   }
   const contentType = (
     response.headers.get("content-type") ?? ""
