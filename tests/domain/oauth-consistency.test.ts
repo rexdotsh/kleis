@@ -272,9 +272,9 @@ test("transient HTTP refresh failures with permanent-looking codes can recover o
   }
 });
 
-test("a mismatched callback leaves either provider's OAuth flow usable exactly once", async () => {
+test("invalid callbacks leave either provider's OAuth flow usable exactly once", async () => {
   for (const provider of ["claude", "codex"] as const) {
-    const started = await startProviderOAuth(
+    const { state } = await startProviderOAuth(
       database,
       provider,
       {},
@@ -290,19 +290,24 @@ test("a mismatched callback leaves either provider's OAuth flow usable exactly o
       });
     }) as typeof fetch;
 
-    await expect(
-      completeProviderOAuth(
-        database,
-        provider,
-        {
-          state: started.state,
-          code: "https://example.com/?code=code&state=wrong",
-        },
-        Date.now()
-      )
-    ).rejects.toThrow("callback state mismatch");
+    for (const [code, reason] of [
+      ["https://example.com/?code=code&state=wrong", "callback state mismatch"],
+      [
+        `https://example.com/?error=access_denied&state=${state}`,
+        "requires an authorization code",
+      ],
+      [`#${state}`, "requires an authorization code"],
+    ] as const) {
+      await expect(
+        completeProviderOAuth(database, provider, { state, code }, Date.now())
+      ).rejects.toThrow(reason);
+    }
     expect(calls).toBe(0);
-    const input = { state: started.state, code: `code#${started.state}` };
+    const code =
+      provider === "codex"
+        ? `https://example.com/?code=code&state=${state}`
+        : `code#${state}`;
+    const input = { state, code };
     expect(
       await completeProviderOAuth(database, provider, input, Date.now())
     ).toMatchObject({ accessToken: "new-access" });
