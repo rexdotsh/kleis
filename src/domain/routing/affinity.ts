@@ -11,6 +11,7 @@ import {
   type ConversationRequest,
 } from "../providers/conversation-request";
 import {
+  automaticAccounts,
   eligibleAccounts,
   type RoutingPool,
 } from "../providers/provider-service";
@@ -19,6 +20,8 @@ import { codexModelAccessFor } from "./codex";
 import { claudeRest } from "./failover";
 import { placementBurstFor } from "./placement";
 import { choosePlacement, type Placement } from "./route-plan";
+
+export class RoutingChangedError extends Error {}
 
 type RouteInput = {
   apiKeyId: string;
@@ -98,13 +101,17 @@ export const routeConversation = async (
     const current = await readPool();
     const at = Date.now();
     const allowed = eligibleAccounts(current, at);
+    if (
+      served &&
+      !automaticAccounts(current, allowed).some((seat) => seat.id === served)
+    )
+      return null;
     const winner = allowed.find((candidate) => candidate.id === id);
     if (winner && (!served || id === served || !claudeRest(winner, model, at)))
       return id;
     if (provider === "codex") return null;
     // A failover CAS can lose to a writer that still sees the rested seat.
-    if (served && allowed.some((candidate) => candidate.id === served))
-      return served;
+    if (served) return served;
     return (
       choosePlacement(database, { ...policy, pool: current, now: at }).account
         ?.id ?? null
@@ -129,10 +136,15 @@ export const routeConversation = async (
   const slot =
     plan.fresh &&
     placementBurstFor(database).reserve(request.id, plan.fresh, now, model);
+  const explicit =
+    (provider === "codex" && !portable) ||
+    plan.forcedPrimary ||
+    (!settings.pooling && !pool.pinned && account.isPrimary);
+  const openingOwner = !previous?.bound && account.id === historyOwnerId;
   try {
     const result =
       initial && cause
-        ? await store.move(initial, account.id, cause, resolve)
+        ? await store.move(initial, account.id, cause, resolve, explicit)
         : await store.create(
             {
               id: request.id,
@@ -142,7 +154,8 @@ export const routeConversation = async (
               parentId: request.parentId,
               client: request.client,
             },
-            resolve
+            resolve,
+            explicit || (openingOwner && "insert-only")
           );
     // A CAS loser follows the winner. Pending moves serve the source while
     // permitted; neither an old source nor a stale target grants permission.
@@ -153,10 +166,15 @@ export const routeConversation = async (
       state: result,
       historyOwnerId,
       portable,
+      forkParent: parent,
       main: false,
       now: Date.now(),
     });
     const binding = result.binding;
+    // If an opt-out vetoes the insert, Codex needs a durable owner for
+    // the next turn's sealed history.
+    if (provider === "codex" && !binding && !explicit && actual.account)
+      throw new RoutingChangedError();
     const won =
       result.applied &&
       binding &&
@@ -217,12 +235,13 @@ export const observeTurn = async (
     const historyTurn = request.history && request.turnHint !== "side";
     const mainTurn = main && (turn === "main" || binding.lastMainAt === null);
     if (!failover || (!historyTurn && !mainTurn)) return;
-    if ((await failover(providerAccountId)) !== providerAccountId) return;
+    const resolve = (id: string) => failover(id, providerAccountId);
+    if ((await resolve(providerAccountId)) !== providerAccountId) return;
     const result = await store.move(
       binding,
       providerAccountId,
       "failover",
-      (id) => failover(id, providerAccountId)
+      resolve
     );
     if (
       !result.applied ||

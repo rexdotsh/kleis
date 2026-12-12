@@ -59,6 +59,8 @@ const {
   setProviderAccountsEnabled,
   markProviderAccountNeedsReauthorization,
 } = await import("../../src/db/repositories/provider-accounts");
+const { adminAccountsRoutes } =
+  await import("../../src/http/routes/admin-accounts");
 const { requireProxyApiKey } =
   await import("../../src/http/middleware/api-key-auth");
 const { proxyRoutes, flushProxyUsage } =
@@ -131,6 +133,14 @@ beforeEach(async () => {
 
 const pin = (...accountScopes: string[]) =>
   updateApiKey(db, key.id, { ...key, accountScopes });
+const setPooling = async (id: string, pooled: boolean) => {
+  const response = await adminAccountsRoutes.request(`/${id}/pooling`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pooled }),
+  });
+  expect(await response.json()).toMatchObject({ account: { id, pooled } });
+};
 const routed = async (session: string, model = "claude-sonnet") => {
   const response = await app.request(
     `/api/limits?session=${session}&model=${model}`,
@@ -358,6 +368,35 @@ test("a pin edit during concurrent binding creation wins before either request i
   ]);
   await pin();
   expect(await routed("new")).toBe("a");
+});
+
+test("a Claude opt-out during creation serves the first turn unbound on the remaining seat", async () => {
+  const gate = holdCreate();
+  const first = claude("thread");
+  await gate.started;
+  try {
+    await setPooling("a", false);
+  } finally {
+    gate.release();
+  }
+  expect(await first).toBe(200);
+  expect(calls).toEqual(["b"]);
+  expect(await db.select().from(conversationBindings)).toEqual([]);
+});
+
+test("a Codex opt-out during creation never sends an unbound first turn", async () => {
+  const gate = holdCreate();
+  const first = codex("thread");
+  await gate.started;
+  try {
+    await setPooling("c", false);
+  } finally {
+    gate.release();
+  }
+  expect(await first).toBe(503);
+  expect(await codex("thread")).toBe(200);
+  await codex("thread", { previous_response_id: "old" });
+  expect(calls).toEqual(["d", "d"]);
 });
 
 test("overlapping first turns reserve one seat per conversation; estimates observe without consuming", async () => {
@@ -679,6 +718,7 @@ test("a copied Codex checkpoint follows its known parent and cannot escape a rep
   await pin("d");
   await codex("parent");
   await pin();
+  await setPooling("d", false);
   await patchRoutingSettings(db, "codex", { forcePrimary: true });
   const history = {
     input: [{ type: "compaction", encrypted_content: "opaque" }],
@@ -688,6 +728,14 @@ test("a copied Codex checkpoint follows its known parent and cannot escape a rep
   await pin("c");
   expect(await codex("fork", history, parent)).toBe(409);
   expect(calls).toEqual(["d", "d"]);
+});
+
+test("an excluded legacy Codex owner keeps sealed history while portable work uses the pool", async () => {
+  await setPooling("c", false);
+  await codex("legacy", { previous_response_id: "old" });
+  expect(await routed("legacy", "openai/staged")).toBe("c");
+  await codex("fresh");
+  expect(calls).toEqual(["c", "d"]);
 });
 
 test("a proven staged model beats exploration until exhausted, without claiming access to another model", async () => {
@@ -980,6 +1028,7 @@ test("a sessionless history follows its successful failover even after the origi
 });
 
 test("a forced primary waits for its reset without using a spare", async () => {
+  await setPooling("a", false);
   await patchRoutingSettings(db, "claude", { forcePrimary: true });
   respond = () => refusal(3600);
   expect(await claude()).toBe(429);
@@ -1000,6 +1049,98 @@ const recordedUsage = async () => {
     .from(requestUsageBuckets)
     .orderBy(requestUsageBuckets.providerAccountId);
 };
+
+test("an excluded primary gets neither fresh conversations nor quota retries", async () => {
+  expect(await routed("thread")).toBe("a");
+  await setPooling("a", false);
+  expect(await routed("thread")).toBe("b");
+  respond = () => (calls.at(-1) === "b" ? refusal(3600) : message());
+  expect(await claude()).toBe(429);
+  expect(calls).toEqual(["b"]);
+  expect(await routed("thread")).toBe("b");
+  await pin("a");
+  expect(await claude("pinned")).toBe(200);
+  expect(calls.at(-1)).toBe("a");
+});
+
+test("pins prefer included seats and spread across excluded pins only when no healthy pin is included", async () => {
+  await pin("a", "b", "off", "c");
+  await setPooling("a", false);
+  expect(await routed("first")).toBe("b");
+  await claude("first");
+  await claude("second");
+  await setPooling("b", false);
+  advance(31);
+  await claude("third");
+  expect(await routed("fourth")).toBe("b");
+  await claude("fourth");
+  expect(calls).toEqual(["b", "b", "a", "b"]);
+});
+
+test("an empty pool reports the opt-out without flagging an unused sign-in; pooling off uses the primary", async () => {
+  await setPooling("a", false);
+  await setPooling("b", false);
+  expect(await routed("fresh")).toBeUndefined();
+  expect(await claude("fresh")).toBe(400);
+  await patchRoutingSettings(db, "claude", { pooling: false });
+  await claude("primary");
+  await patchRoutingSettings(db, "claude", { pooling: true });
+  advance(24 * 60);
+  const response = await anonymous();
+  expect(await response.json()).toMatchObject({
+    error: { type: "account_pool_empty" },
+  });
+  expect(
+    (await findProviderAccountById(db, "a"))?.lastRefreshStatus
+  ).toBeNull();
+  expect(calls).toEqual(["a"]);
+});
+
+test("a sessionless continuation can bind to its opening account after it opts out", async () => {
+  await pi([opening]);
+  await setPooling("a", false);
+  expect(await pi([opening, reply, next])).toBe(200);
+  expect(calls).toEqual(["a", "a"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "a" },
+  ]);
+});
+
+test("a warm excluded owner gets the first turn and can fail over to the only included seat", async () => {
+  await claude();
+  await setPooling("a", false);
+  expect(await routed("thread")).toBe("a");
+  respond = () => (calls.at(-1) === "a" ? refusal(60) : message());
+  expect(await claude()).toBe(200);
+  expect(calls).toEqual(["a", "a", "b"]);
+  expect(await routed("thread")).toBe("b");
+});
+
+test.each(["idle", "failover"])(
+  "an opt-out while the %s move is in flight cannot grant ownership",
+  async (cause) => {
+    const idle = cause === "idle";
+    if (idle) respond = limits("5h", "0.99");
+    await claude();
+    await store.flush();
+    if (idle) advance(61);
+    respond = () => (!idle && calls.at(-1) === "a" ? refusal(60) : message());
+    const gate = holdCreate();
+    const pending = claude();
+    await gate.started;
+    try {
+      await setPooling("b", false);
+    } finally {
+      gate.release();
+    }
+    expect(await pending).toBe(200);
+    expect(calls).toEqual(idle ? ["a", "a"] : ["a", "a", "b"]);
+    expect(await db.select().from(bindingMoves)).toEqual([]);
+    expect(await db.select().from(conversationBindings)).toMatchObject([
+      { providerAccountId: "a" },
+    ]);
+  }
+);
 
 test("a refused main turn streams once on the serving account even while the binding write stalls", async () => {
   await claude();
@@ -1049,6 +1190,7 @@ test("a refused main turn streams once on the serving account even while the bin
 
 test("a CAS loser adopts the healthy winner without replaying a successful turn", async () => {
   await addSeat("e");
+  await setPooling("e", false);
   await claude();
   await store.flush();
   const [row] = await db.select().from(conversationBindings);

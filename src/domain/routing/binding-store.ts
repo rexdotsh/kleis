@@ -78,10 +78,19 @@ type Operation = {
   done: Promise<WriteResult>;
   creating?: Promise<WriteResult | undefined>;
 };
-const newChange = (from: Binding, to: string, cause: MoveCause | null) => ({
+// A remembered owner can keep its seat, but cannot authorize a replacement.
+type ExplicitPlacement = boolean | "insert-only";
+const newChange = (
+  from: Binding,
+  to: string,
+  cause: MoveCause | null,
+  explicit?: ExplicitPlacement
+) => ({
   from,
   to,
   cause,
+  explicit: explicit === "insert-only" ? undefined : explicit,
+  explicitInsert: !!explicit,
   token: crypto.randomUUID(),
 });
 type Change = ReturnType<typeof newChange>;
@@ -260,13 +269,15 @@ export const createBindingStore = (
   // A timeout only stops waiting. Limit the underlying requests too, leaving
   // room for a fence while the original batch is still running.
   let outstanding = 0;
-  const persist = async ({ from, to, cause, token }: Change) => {
+  const persist = async (change: Change) => {
+    const { from, to, cause, token, explicit } = change;
     if (outstanding >= MAX_IN_FLIGHT * 2) throw new Error("Binding store busy");
     outstanding++;
     try {
+      const at = Date.now();
       return cause
-        ? await compareAndMove(database, from, to, cause, token, Date.now())
-        : await insertBinding(database, from);
+        ? await compareAndMove(database, from, to, cause, token, at, explicit)
+        : await insertBinding(database, from, change.explicitInsert);
     } finally {
       outstanding--;
     }
@@ -287,7 +298,7 @@ export const createBindingStore = (
         if (fence) {
           const to =
             (await resolve(from.providerAccountId)) ?? from.providerAccountId;
-          change = newChange(from, to, "hard_override");
+          change = newChange(from, to, "hard_override", initial.explicit);
         }
         const row = await within(persist(change), fenceMs);
         if (row === undefined) throw new Error("Binding write timed out");
@@ -318,7 +329,7 @@ export const createBindingStore = (
         state.binding = row;
         state.targetId = replacement;
         state.status = "pending";
-        change = newChange(row, replacement, "hard_override");
+        change = newChange(row, replacement, "hard_override", initial.explicit);
         fence = false;
       } catch {
         frozenUntil = Date.now() + WRITE_BACKOFF_MS;
@@ -342,7 +353,8 @@ export const createBindingStore = (
     row: Binding,
     targetId: string,
     cause: MoveCause | null,
-    resolve: ResolveAccount
+    resolve: ResolveAccount,
+    explicit?: ExplicitPlacement
   ): Promise<WriteResult> => {
     const { id } = row;
     const active = operations.get(id);
@@ -366,7 +378,7 @@ export const createBindingStore = (
       binding: source,
       targetId,
     };
-    const change = newChange(source, targetId, cause);
+    const change = newChange(source, targetId, cause, explicit);
     const done = reconcile(change, state, resolve).finally(() =>
       operations.delete(id)
     );
@@ -443,14 +455,21 @@ export const createBindingStore = (
     estimate,
     touch,
     flush,
-    create: (input: Placement, resolve: ResolveAccount) =>
-      write(provisionalBinding(input), input.providerAccountId, null, resolve),
+    create: (
+      input: Placement,
+      resolve: ResolveAccount,
+      explicit?: ExplicitPlacement
+    ) => {
+      const row = provisionalBinding(input);
+      return write(row, row.providerAccountId, null, resolve, explicit);
+    },
     move: (
       from: Binding,
       to: string,
       cause: MoveCause,
-      resolve: ResolveAccount
-    ) => write(from, to, cause, resolve),
+      resolve: ResolveAccount,
+      explicit?: boolean
+    ) => write(from, to, cause, resolve, explicit),
     async prune(now = Date.now()) {
       await flush();
       if (touches.length) return;

@@ -263,6 +263,19 @@ async function setPrimaryAction(request, id, { isUndo = false } = {}) {
   }
 }
 
+async function togglePoolingAction(request, id) {
+  const account = accountById(id);
+  if (!account) return;
+  const updated = await request(`/admin/accounts/${id}/pooling`, {
+    method: "PATCH",
+    body: JSON.stringify({ pooled: !account.pooled }),
+  });
+  const current = accountById(id);
+  if (!current) return;
+  current.pooled = updated.account.pooled;
+  renderAccounts();
+}
+
 async function toggleProviderAction(request, provider, enabled) {
   if (!enabled) {
     const confirmed = await request.confirm(
@@ -500,6 +513,7 @@ async function importAccountAction(request) {
 }
 
 const setPrimary = mutation("set-primary", setPrimaryAction);
+const togglePooling = mutation("toggle-pooling", togglePoolingAction);
 const toggleProvider = mutation("toggle-provider", toggleProviderAction);
 const deleteAccount = mutation("delete-account", deleteAccountAction);
 const refreshAccount = mutation("refresh-account", refreshAccountAction);
@@ -527,6 +541,7 @@ export {
   startEditAccount,
   cancelEditAccount,
   setPrimary,
+  togglePooling,
   toggleProvider,
   deleteAccount,
   refreshAccount,

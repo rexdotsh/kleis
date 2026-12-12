@@ -45,6 +45,7 @@ import {
   listProviderAccounts,
   listProviderStatuses,
   summarizeProviderStatuses,
+  setProviderAccountPooling,
   setProviderAccountsEnabled,
   setPrimaryProviderAccount,
   type ProviderAccountRecord,
@@ -196,6 +197,7 @@ const toAdminAccountView = (account: ProviderAccountRecord) => ({
   accountId: account.accountId,
   isPrimary: account.isPrimary,
   enabled: account.enabled,
+  pooled: account.pooled,
   metadata: account.metadata,
   expiresAt: account.expiresAt,
   lastRefreshAt: account.lastRefreshAt,
@@ -477,6 +479,24 @@ export const adminAccountsRoutes = new Hono()
       }
 
       return context.json({ deleted: true });
+    }
+  )
+  .patch(
+    "/:id/pooling",
+    zValidator("param", accountIdParamsSchema),
+    zValidator("json", z.strictObject({ pooled: z.boolean() })),
+    async (context) => {
+      const { id } = context.req.valid("param");
+      const { pooled } = context.req.valid("json");
+      const updated = await setProviderAccountPooling(
+        db,
+        id,
+        pooled,
+        Date.now()
+      );
+      return updated
+        ? context.json({ account: toAdminAccountView(updated) })
+        : context.json(accountNotFoundBody, 404);
     }
   )
   .post(

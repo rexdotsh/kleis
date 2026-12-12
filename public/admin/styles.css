@@ -909,7 +909,7 @@ button.row {
 /* Accounts */
 
 .t-acc {
-  grid-template-columns: minmax(0, 1fr) 196px 112px 160px 24px;
+  grid-template-columns: minmax(0, 1fr) 196px 112px 120px 24px 24px;
 }
 .reset small {
   margin-right: 3px;
@@ -2376,7 +2376,11 @@ input[type="checkbox"].toggle:checked::after {
     padding-bottom: 8px;
   }
   .t-acc {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto 24px;
+  }
+  .group .col.pool {
+    display: block;
+    margin-left: auto;
   }
   .t-acc .more {
     display: none;

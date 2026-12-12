@@ -194,7 +194,7 @@ const listSkeletonRows = (columns) =>
       `<div class="row skeleton ${columns}"><span class="bone"></span><span class="l2">&nbsp;</span></div>`
   ).join("");
 const accountColumnsHtml = (requests = "Requests") =>
-  `<span class="col d">Limits</span><span class="col num d">Resets</span><span class="col num">${requests}</span><span></span>`;
+  `<span class="col d">Limits</span><span class="col num d">Resets</span><span class="col num">${requests}</span><span class="col pool">Pool</span>`;
 const ACCOUNT_LOADING_HTML = PROVIDERS.map(
   (provider) =>
     `<div class="group t-acc"><span class="group-name"><span class="cap">${providerName(provider)}</span></span>${accountColumnsHtml()}</div><div class="group-rows">${listSkeletonRows("t-acc")}</div>`

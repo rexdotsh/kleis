@@ -882,6 +882,21 @@ export const eligibleAccounts = (pool: RoutingPool, now: number) =>
     (account) => account.enabled && !needsReauthorization(account, now)
   );
 
+// An owner can stay on its seat. Pins opt into excluded seats only when
+// none of the key's healthy pins for this provider are in the pool.
+export const automaticAccounts = (
+  pool: RoutingPool,
+  eligible: readonly ProviderAccountRecord[],
+  ownerId?: string,
+  includePrimary = false
+) => {
+  if (pool.pinned && !eligible.some((seat) => seat.pooled)) return eligible;
+  return eligible.filter(
+    (seat) =>
+      seat.pooled || seat.id === ownerId || (includePrimary && seat.isPrimary)
+  );
+};
+
 export const selectRoutedAccount = (
   candidates: readonly ProviderAccountRecord[]
 ): ProviderAccountRecord | null =>

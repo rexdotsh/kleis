@@ -9,6 +9,7 @@ import {
   shareReauthLink,
   setPrimary,
   startEditAccount,
+  togglePooling,
 } from "./app-accounts.js";
 import { renderAccounts } from "./app-accounts-render.js";
 import { isAccountVisible } from "./app-account-visibility.js";
@@ -62,6 +63,7 @@ const accountActions = {
   "save-account": saveAccountEdits,
   "cancel-edit-account": cancelEditAccount,
   "set-primary": (id) => setPrimary(id),
+  "toggle-pooling": (id) => togglePooling(id),
   "refresh-account": (id) => refreshAccount(id),
   "reauthorize-account": (id) => reauthorizeAccount(id),
   "share-reauth-link": (id) => shareReauthLink(id),

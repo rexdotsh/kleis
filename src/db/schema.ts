@@ -22,6 +22,7 @@ export const providerAccounts = sqliteTable(
       .notNull()
       .default(false),
     enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    pooled: integer("pooled", { mode: "boolean" }).notNull().default(true),
     accessToken: text("access_token").notNull(),
     refreshToken: text("refresh_token"),
     refreshLockToken: text("refresh_lock_token"),

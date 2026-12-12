@@ -7,6 +7,7 @@ import type {
 } from "../../providers/proxies/usage-limit-response";
 import { getCachedProviderAccountQuota } from "../providers/provider-account-tracking";
 import {
+  automaticAccounts,
   eligibleAccounts,
   type RoutingPool,
 } from "../providers/provider-service";
@@ -131,7 +132,11 @@ export const chooseFailover = (
   if (!attempted.length && !rest) return null;
   if (route.forcedPrimary)
     return rest && { account: source, retryAt: rest.until };
-  const accounts = eligibleAccounts(pool, now);
+  const accounts = automaticAccounts(
+    pool,
+    eligibleAccounts(pool, now),
+    source.id
+  );
   if (!attempted.length && accounts.length < 2) return null;
   const atHopLimit = attempted.filter((id) => id !== source.id).length >= 2;
   const available = [];

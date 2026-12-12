@@ -34,6 +34,7 @@ const claudeAccount = (
     accountId,
     isPrimary: true,
     enabled: true,
+    pooled: true,
     accessToken: "claude-access",
     refreshToken: "claude-refresh",
     refreshLockToken: null,
