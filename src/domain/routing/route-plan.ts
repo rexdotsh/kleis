@@ -5,6 +5,7 @@ import type { RoutingSettings } from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
 import { providerAccountSnapshotsRestored } from "../providers/provider-account-tracking";
 import {
+  automaticAccounts,
   eligibleAccounts,
   selectRoutedAccount,
   type RoutingPool,
@@ -27,7 +28,7 @@ const acceptsHandoff = ({ quota }: PlacementCandidate) =>
 export type Placement = {
   account: ProviderAccountRecord | null;
   cause?: MoveCause;
-  blocked?: "owner" | "model" | "frozen";
+  blocked?: "owner" | "model" | "frozen" | "pool";
   fresh?: PlacementCandidate;
   forcedPrimary?: boolean;
 };
@@ -62,9 +63,9 @@ export const choosePlacement = (
 const pickAccount = (database: Database, input: PlacementInput): Placement => {
   const { provider, pool, state, model, now, settings, forkParent } = input;
   const binding = state?.binding;
-  const accounts = eligibleAccounts(pool, now);
+  const eligible = eligibleAccounts(pool, now);
   const ownerId = binding?.providerAccountId ?? input.historyOwnerId;
-  const current = accounts.find((account) => account.id === ownerId);
+  const current = eligible.find((account) => account.id === ownerId);
   const codex = provider === "codex";
   const portable = input.portable ?? !ownerId;
   const access = (account: ProviderAccountRecord) =>
@@ -91,19 +92,14 @@ const pickAccount = (database: Database, input: PlacementInput): Placement => {
       ? selectRoutedAccount(pool.accounts)
       : pool.accounts.find((account) => account.isPrimary);
     const inheritedId = forkParent?.binding?.providerAccountId ?? legacy?.id;
-    const account = accounts.find((candidate) => candidate.id === inheritedId);
-    if (!account) return accounts.length ? ownerBlocked : { account: null };
+    const account = eligible.find((candidate) => candidate.id === inheritedId);
+    if (!account) return eligible.length ? ownerBlocked : { account: null };
     return access(account) === "denied" ? modelBlocked : { account };
   }
 
-  if (!codex && current && !binding) return { account: current };
-  const boundClaude = !codex && current;
-  const primary = accounts.find((account) => account.isPrimary);
-  if (!settings.pooling && !pool.pinned && !primary)
-    return { account: boundClaude || null };
-  const preferred = primary ?? accounts[0];
-  if (!preferred) return { account: null };
-  if (boundClaude && binding) {
+  const boundClaude = codex ? undefined : current;
+  if (boundClaude) {
+    if (!binding) return { account: boundClaude };
     const idle =
       binding.lastMainAt !== null && now - binding.lastMainAt >= IDLE_MS;
     if (
@@ -115,6 +111,25 @@ const pickAccount = (database: Database, input: PlacementInput): Placement => {
       return { account: boundClaude };
   }
 
+  const requirePrimary = !settings.pooling && !pool.pinned;
+  const accounts = automaticAccounts(
+    pool,
+    eligible,
+    boundClaude?.id,
+    settings.forcePrimary || requirePrimary
+  );
+  const primary = accounts.find((account) => account.isPrimary);
+  if (requirePrimary && !primary) return { account: boundClaude ?? null };
+  const preferred = primary ?? accounts[0];
+  if (!preferred) {
+    if (
+      !pool.pinned &&
+      settings.pooling &&
+      pool.accounts.some((seat) => seat.enabled && !seat.pooled)
+    )
+      return { account: null, blocked: "pool" };
+    return { account: null };
+  }
   const seats = accounts
     .map((account) => ({
       account,

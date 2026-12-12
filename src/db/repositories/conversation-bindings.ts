@@ -34,13 +34,29 @@ export const bindingMovesQuery = (database: Database, limit = 100) =>
     .orderBy(desc(bindingMoves.at))
     .limit(limit);
 
-const eligibleTarget = (row: Binding, to: string) => sql`exists (
-  select 1 from provider_accounts where id = ${to} and provider = ${row.provider}
+const eligibleTarget = (row: Binding, to: string, explicit: boolean) => {
+  const healthy = sql`provider = ${row.provider}
     and enabled = 1 and last_refresh_status is not 'reauthorize'
-    and (provider <> 'claude' or expires_at > ${Date.now()})
-)`;
+    and (provider <> 'claude' or expires_at > ${Date.now()})`;
+  // An opt-out can land while the binding batch is in flight. An excluded
+  // automatic target must itself be pinned, with no healthy included pin.
+  const automatic = sql`pooled = 1 or (
+    select max(id = ${to}) and not max(pooled) from provider_accounts
+    where ${healthy} and id in (
+      select value from api_keys, json_each(account_scope_json) where api_keys.id = ${row.apiKeyId}
+    )
+  )`;
+  return sql`exists (
+    select 1 from provider_accounts where id = ${to} and ${healthy}
+      ${explicit ? sql`` : sql`and (${automatic})`}
+  )`;
+};
 
-export const insertBinding = async (database: Database, row: Binding) => {
+export const insertBinding = async (
+  database: Database,
+  row: Binding,
+  explicit = false
+) => {
   const [, rows] = await database.batch([
     database.run(sql`
       insert into conversation_bindings (id, api_key_id, provider, provider_account_id,
@@ -48,7 +64,7 @@ export const insertBinding = async (database: Database, row: Binding) => {
       select ${row.id}, ${row.apiKeyId}, ${row.provider}, ${row.providerAccountId},
         ${row.parentId}, ${row.client}, ${row.version}, ${row.createdAt}, ${row.boundAt}, ${row.lastSeenAt}
       where exists (select 1 from api_keys where id = ${row.apiKeyId})
-        and ${eligibleTarget(row, row.providerAccountId)}
+        and ${eligibleTarget(row, row.providerAccountId, explicit)}
       on conflict (id) do nothing`),
     bindingQuery(database, row.id),
   ]);
@@ -118,9 +134,11 @@ export const compareAndMove = async (
   to: string,
   cause: MoveCause,
   moveId: string,
-  at: number
+  at: number,
+  explicit = cause === "manual"
 ) => {
   const moving = from.providerAccountId !== to;
+  const target = moving ? eligibleTarget(from, to, explicit) : undefined;
   const [, , rows] = await database.batch([
     database
       .update(bindings)
@@ -134,7 +152,7 @@ export const compareAndMove = async (
         boundAt: moving ? sql`max(${bindings.boundAt}, ${at})` : undefined,
         lastSeenAt: sql`max(${bindings.lastSeenAt}, ${from.lastSeenAt}, ${at})`,
       })
-      .where(and(matches(from), moving ? eligibleTarget(from, to) : undefined)),
+      .where(and(matches(from), target)),
     // The read-back and history must see exactly the CAS winner, even when
     // another writer is waiting. A same-account fence has no move to record.
     database.run(sql`
