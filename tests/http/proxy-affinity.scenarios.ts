@@ -612,8 +612,8 @@ test("a matching history cannot cross an explicit session, model or API key", as
   expect(calls).toEqual(["a", "b", "b", "a", "b"]);
 });
 
-const headerlessCodex = (input: object[]) =>
-  send("/openai/v1/responses", {}, { model: "staged", input });
+const headerlessCodex = (input: object[], headers = {}) =>
+  send("/openai/v1/responses", headers, { model: "staged", input });
 const sealed = [
   opening,
   { type: "reasoning", encrypted_content: "opaque" },
@@ -632,10 +632,28 @@ test("a headerless Codex history cannot claim model access or move sealed items 
   expect(calls).toEqual(["d", "c"]);
 });
 
-test("Codex refuses to guess which of two identical openings owns a seal", async () => {
+test("after identical Codex openings only a self-contained continuation can proceed", async () => {
   await headerlessCodex([opening]);
   await setPrimaryProviderAccount(db, "d", Date.now());
   await headerlessCodex([opening]);
   expect(await headerlessCodex(sealed)).toBe(409);
-  expect(calls).toEqual(["c", "d"]);
+  for (const item of [
+    { type: "item_reference", id: "remote" },
+    { type: "unknown" },
+  ])
+    expect(await headerlessCodex([opening, item, next])).toBe(409);
+  expect(
+    await headerlessCodex([opening, next], { "x-codex-turn-state": "opaque" })
+  ).toBe(409);
+  expect(await headerlessCodex([opening, next])).toBe(200);
+  expect(calls).toEqual(["c", "d", "d"]);
+});
+
+test("a denied ambiguous Codex turn cannot retry on another account", async () => {
+  await headerlessCodex([opening]);
+  await headerlessCodex([opening]);
+  respond = denial;
+  expect(await headerlessCodex([opening, next])).toBe(400);
+  expect(await headerlessCodex([opening, next])).toBe(400);
+  expect(calls).toEqual(["c", "c", "c"]);
 });

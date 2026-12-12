@@ -22,6 +22,7 @@ type RouteInput = {
   provider: Provider;
   model: string;
   request: ConversationRequest | null;
+  allowAmbiguous: boolean;
   portable: boolean;
   readPool(): Promise<RoutingPool>;
 };
@@ -52,7 +53,11 @@ export const routeConversation = async (
       ? await store.get(request.forkParentId)
       : null;
   let pool = await readPool();
-  if (provider === "codex" && request?.history?.ambiguous)
+  if (
+    provider === "codex" &&
+    request?.history?.ambiguous &&
+    !input.allowAmbiguous
+  )
     return { account: null, blocked: "owner", binding: null, pool };
   const initial = state?.binding ?? null;
   const main = request !== null && classifyTurn(request, initial) === "main";
