@@ -1,5 +1,6 @@
 import { createClient } from "@libsql/client";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
@@ -177,6 +178,30 @@ const setup = async (provider: schema.Provider = "claude") => {
   const list = async () => read(await app.request("/"));
   return { key, binding, move, list };
 };
+
+test.each([
+  ["codex", 200],
+  ['"codex"', 200],
+  ['["copilot", "codex"]', 200],
+  ['["copilot"]', 403],
+  ['["codex", null]', 403],
+] as const)(
+  "routing respects stored provider scope %s",
+  async (providerScopeJson, status) => {
+    const { key, list, move } = await setup();
+    await database
+      .update(schema.apiKeys)
+      .set({ providerScopeJson })
+      .where(eq(schema.apiKeys.id, key.id));
+    const app = limits(key);
+    expect((await app.request("/?model=gpt-test")).status).toBe(status);
+    expect((await app.request("/?model=claude-test")).status).toBe(403);
+    expect(await list()).toMatchObject({
+      bindings: [{ targetAccountIds: [] }],
+    });
+    expect((await move("b")).status).toBe(400);
+  }
+);
 
 test("only one manual move wins the listed version, including a repeat click", async () => {
   const { binding, move, list } = await setup();
