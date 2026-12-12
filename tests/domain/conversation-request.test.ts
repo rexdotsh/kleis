@@ -125,29 +125,32 @@ test("only an agent's own turns qualify for its binding, including nested workfl
   }
 });
 
-test("only identified Claude Code turns can signal completed compaction", () => {
-  const main = { ...claudeCode, "x-claude-code-request-class": "main" };
-  for (const hint of ["auto", "manual", "reactive", "unknown"]) {
-    const request = turn(
-      { ...main, "x-claude-code-context-compacted": hint },
-      { tools: [] }
-    );
-    expect(classifyTurn(request, null)).toBe("main");
-    expect(request.contextCompacted).toBe(hint !== "unknown");
+test("Claude sessions without a request class learn and match the main shape", () => {
+  const metadata = { user_id: '{"session_id":"session"}' };
+  const fromMetadata = turn({}, { metadata });
+  const fromHeader = turn(claudeCode);
+  expect(fromMetadata.id).toBe(fromHeader.id);
+  expect(fromMetadata.client).toBe("unknown");
+  for (const initial of [fromHeader, fromMetadata]) {
+    expect(classifyTurn(initial, null)).toBe("seed");
+    const binding = mainFingerprint(initial, 6000);
+    expect(classifyTurn(initial, binding)).toBe("main");
   }
+  const title = turn(claudeCode, { tools: [] });
+  expect(classifyTurn(title, mainFingerprint(fromHeader, 6000))).toBe("side");
+});
+
+test("explicit Claude Code classifications take precedence over the main shape", () => {
+  const main = { ...claudeCode, "x-claude-code-request-class": "main" };
+  expect(classifyTurn(turn(main, { tools: [] }), null)).toBe("main");
   const binding = mainFingerprint(turn(main), 20_000);
   for (const headers of [
     { ...main, "x-claude-code-compaction": "auto" },
     { ...main, "x-claude-code-request-class": "auxiliary" },
     { ...main, "x-claude-code-request-class": "compaction" },
-    claudeCode,
   ]) {
-    const request = turn(
-      { ...headers, "x-claude-code-context-compacted": "manual" },
-      { agent_id: "inner" }
-    );
+    const request = turn(headers, { agent_id: "inner" });
     expect(classifyTurn(request, binding)).toBe("side");
-    expect(request.contextCompacted).toBe(false);
     expect(mainFingerprint(request, 10_000)).toBeNull();
   }
 });
