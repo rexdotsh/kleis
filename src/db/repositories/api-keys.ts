@@ -246,7 +246,7 @@ const apiKeyByValueCache = createLookupCache<ApiKeyRecord | null>(
   API_KEY_CACHE_TTL_MS
 );
 
-const isActiveAt = (record: ApiKeyRecord, now: number): boolean =>
+export const isActiveAt = (record: ApiKeyRecord, now: number): boolean =>
   record.revokedAt === null &&
   (record.expiresAt === null || record.expiresAt > now);
 

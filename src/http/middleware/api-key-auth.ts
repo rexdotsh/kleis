@@ -5,6 +5,7 @@ import { db } from "../../db";
 import { lookupCacheGeneration } from "../../db/lookup-cache";
 import {
   findActiveApiKeyByValue,
+  isActiveAt,
   type ApiKeyRecord,
 } from "../../db/repositories/api-keys";
 import { parseBearerToken } from "../utils/bearer";
@@ -112,7 +113,7 @@ export const requireProxyApiKey = createMiddleware(async (context, next) => {
   }
 
   const apiKey = await reauthenticateIfChanged(auth);
-  if (!apiKey) {
+  if (!apiKey || !isActiveAt(apiKey, Date.now())) {
     return invalidApiKeyResponse(context);
   }
 
