@@ -24,6 +24,7 @@ import {
 import {
   codexModelAccessFor,
   isPortableCodexRequest,
+  isSelfContainedCodexRequest,
 } from "../../domain/routing/codex";
 import {
   readClaudeLiveLimits,
@@ -376,17 +377,22 @@ const proxyRequest = async (
       const pool = await readPool();
       if (pool.pinned && !pool.accounts.length) return missingAccount(true);
     }
+    const original = {
+      route,
+      headers: context.req.raw.headers,
+      body: parsedRequestBody,
+    };
     selection = await routeConversation(db, {
       apiKeyId,
       provider: route.provider,
       model: usageModel,
       request,
       readPool,
+      allowAmbiguous:
+        !!request?.history?.ambiguous && isSelfContainedCodexRequest(original),
       portable: isPortableCodexRequest({
-        route,
+        ...original,
         sessionId: request && !request.history ? request.id : null,
-        headers: context.req.raw.headers,
-        body: parsedRequestBody,
       }),
     });
     if (selection.blocked === "frozen") throw new RoutingChangedError();

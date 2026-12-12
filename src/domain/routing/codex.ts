@@ -100,24 +100,26 @@ const freshBody = z.strictObject({
     .optional(),
 });
 
-// Check the original request. A fresh session id alone cannot rule out a fork
-// carrying another account's history, or prove the caller owns the first turn.
-export const isPortableCodexRequest = (input: {
+type CodexRequest = {
   route: {
     provider: string;
     endpoint: ProxyEndpoint;
     operation?: ProxyOperation;
   };
-  sessionId: string | null;
   headers: Headers;
   body: unknown;
-}): boolean => {
-  const { route, headers, sessionId, body } = input;
+};
+
+// Check the original request, before the proxy strips unsupported fields.
+export const isSelfContainedCodexRequest = ({
+  route,
+  headers,
+  body,
+}: CodexRequest): boolean => {
   if (
     route.provider !== "codex" ||
     route.endpoint !== "responses" ||
-    route.operation !== undefined ||
-    !sessionId?.trim()
+    route.operation !== undefined
   ) {
     return false;
   }
@@ -126,6 +128,10 @@ export const isPortableCodexRequest = (input: {
   }
   return freshBody.safeParse(body).success;
 };
+
+export const isPortableCodexRequest = (
+  input: CodexRequest & { sessionId: string | null }
+): boolean => !!input.sessionId?.trim() && isSelfContainedCodexRequest(input);
 
 type Account = Pick<
   ProviderAccountRecord,
