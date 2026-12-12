@@ -27,6 +27,7 @@ import {
   resetOfferFor,
   resetProviders,
 } from "./app-reset-credits.js";
+import { renderRoutingList } from "./app-routing.js";
 import {
   invalidateUsageDetails,
   pruneUsageDetails,
@@ -100,6 +101,7 @@ async function loadAccounts() {
         : state.accountsById.get(account.id)?.codexResets,
     }));
     state.accountsById = usageMapFromList(state.accounts, "id");
+    renderRoutingList();
     for (const id of state.sharedReauthLinks.keys()) {
       if (!state.accountsById.get(id)?.reauthLink)
         state.sharedReauthLinks.delete(id);

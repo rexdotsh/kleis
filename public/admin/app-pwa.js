@@ -1,6 +1,7 @@
 import { loadAccounts } from "./app-accounts.js";
 import { $, resolveConfirm, runAction, state, toast } from "./app-core.js";
 import { loadKeys } from "./app-keys.js";
+import { loadRouting } from "./app-routing.js";
 import { loadDashboard } from "./app-usage.js";
 
 const root = document.documentElement;
@@ -37,6 +38,7 @@ function refreshAll() {
   runAction(loadDashboard());
   runAction(loadAccounts());
   runAction(loadKeys());
+  if ($("#panel-routing.active")) runAction(loadRouting());
 }
 
 /* Service worker and updates */
