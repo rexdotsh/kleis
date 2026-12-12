@@ -370,6 +370,20 @@ test("a pin edit during concurrent binding creation wins before either request i
   expect(await routed("new")).toBe("a");
 });
 
+test("a Claude opt-out during creation serves the first turn unbound on the remaining seat", async () => {
+  const gate = holdCreate();
+  const first = claude("thread");
+  await gate.started;
+  try {
+    await setPooling("a", false);
+  } finally {
+    gate.release();
+  }
+  expect(await first).toBe(200);
+  expect(calls).toEqual(["b"]);
+  expect(await db.select().from(conversationBindings)).toEqual([]);
+});
+
 test("a Codex opt-out during creation never sends an unbound first turn", async () => {
   const gate = holdCreate();
   const first = codex("thread");

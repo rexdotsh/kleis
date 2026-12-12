@@ -170,9 +170,9 @@ export const routeConversation = async (
       now: Date.now(),
     });
     const binding = result.binding;
-    // An opt-out can veto an automatic insert. A different seat would have
-    // no durable binding for the next turn's sealed history.
-    if (!binding && !explicit && actual.account)
+    // If an opt-out vetoes the insert, Codex needs a durable owner for
+    // the next turn's sealed history.
+    if (provider === "codex" && !binding && !explicit && actual.account)
       throw new RoutingChangedError();
     const won =
       result.applied &&
