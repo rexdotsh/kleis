@@ -73,7 +73,11 @@ export type ResolveAccount = (
 ) => string | null | Promise<string | null>;
 
 type WriteResult = BindingState & { applied: boolean };
-type Operation = { state: BindingState; done: Promise<WriteResult> };
+type Operation = {
+  state: BindingState;
+  done: Promise<WriteResult>;
+  creating?: Promise<WriteResult | undefined>;
+};
 const newChange = (from: Binding, to: string, cause: MoveCause | null) => ({
   from,
   to,
@@ -206,9 +210,16 @@ export const createBindingStore = (
     return snapshot(durable && touches.reduce(overlay, durable));
   };
 
+  // Concurrent first turns share the creator's bounded wait: another process
+  // may already own the conversation on a different account.
+  const join = async (active: Operation) => ({
+    ...((await active.creating) ?? active.state),
+    applied: false,
+  });
+
   const get = async (id: string): Promise<BindingState> => {
     const active = operations.get(id);
-    if (active) return { ...active.state };
+    if (active) return join(active);
     const cached = cache.get(id);
     if (cached && cached.lastSeenAt >= Date.now() - RETENTION_MS)
       return snapshot(cached);
@@ -335,7 +346,7 @@ export const createBindingStore = (
   ): Promise<WriteResult> => {
     const { id } = row;
     const active = operations.get(id);
-    if (active) return { ...active.state, applied: false };
+    if (active) return join(active);
     const source = cause ? touches.reduce(overlay, row) : row;
     if (cause && source.providerAccountId === targetId)
       return { ...snapshot(source), applied: false };
@@ -359,8 +370,9 @@ export const createBindingStore = (
     const done = reconcile(change, state, resolve).finally(() =>
       operations.delete(id)
     );
-    operations.set(id, { state, done });
-    const result = await within(done, waitMs);
+    const waiting = within(done, waitMs);
+    operations.set(id, { state, done, ...(!cause && { creating: waiting }) });
+    const result = await waiting;
     if (result) return result;
     if (state.status === "pending") state.status = "unsettled";
     return { ...state, applied: false };

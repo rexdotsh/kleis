@@ -13,13 +13,7 @@ import {
   findActiveApiKeyByValue,
   revokeApiKey,
 } from "../../src/db/repositories/api-keys";
-import {
-  setPrimaryProviderAccount,
-  setProviderAccountsEnabled,
-  upsertProviderAccount,
-} from "../../src/db/repositories/provider-accounts";
 import * as schema from "../../src/db/schema";
-import { getRoutableProviderAccount } from "../../src/domain/providers/provider-service";
 
 describe("proxy lookup caches", () => {
   let client: ReturnType<typeof createClient> | undefined;
@@ -41,22 +35,6 @@ describe("proxy lookup caches", () => {
     client?.close();
     anchor.close();
   });
-
-  const addAccount = (accountId: string, now: number) =>
-    upsertProviderAccount(database, {
-      provider: "codex",
-      accountId,
-      label: accountId,
-      accessToken: `token-${accountId}`,
-      refreshToken: "refresh",
-      expiresAt: now + 3_600_000,
-      metadata: {
-        provider: "codex",
-        chatgptAccountId: accountId,
-        email: `${accountId}@example.com`,
-      },
-      now,
-    });
 
   test("serves repeat API key lookups from memory until a key write", async () => {
     const now = Date.now();
@@ -84,25 +62,6 @@ describe("proxy lookup caches", () => {
     expect(
       await findActiveApiKeyByValue(database, key.key, now + 2000)
     ).toBeNull();
-  });
-
-  test("routes to the new primary account right after it changes", async () => {
-    const now = Date.now();
-    const first = await addAccount("first", now);
-    const second = await addAccount("second", now);
-    await setPrimaryProviderAccount(database, first.id);
-
-    expect((await getRoutableProviderAccount(database, "codex", now))?.id).toBe(
-      first.id
-    );
-
-    await setPrimaryProviderAccount(database, second.id);
-    expect((await getRoutableProviderAccount(database, "codex", now))?.id).toBe(
-      second.id
-    );
-
-    await setProviderAccountsEnabled(database, "codex", false, now);
-    expect(await getRoutableProviderAccount(database, "codex", now)).toBeNull();
   });
 
   test("does not cache a lookup that finished after a write", async () => {

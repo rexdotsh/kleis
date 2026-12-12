@@ -14,6 +14,18 @@ export const invalidateLookupCaches = (): void => {
 
 export const lookupCacheGeneration = (): number => generation;
 
+// Never authorize from a mixed snapshot, or wait indefinitely for writes to stop.
+export const readStableLookup = async <T>(
+  read: () => Promise<T>
+): Promise<T | undefined> => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = generation;
+    const result = await read();
+    if (before === generation) return result;
+  }
+  return undefined;
+};
+
 export const createLookupCache = <V>(ttlMs: number) => {
   const entriesByDatabase = new WeakMap<object, Map<string, Entry<V>>>();
   const pendingByDatabase = new WeakMap<object, Map<string, Promise<V>>>();

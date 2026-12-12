@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
+import type { Binding } from "../../db/repositories/conversation-bindings";
+import type { ConversationRequest } from "../providers/conversation-request";
 import type {
   ProxyEndpoint,
   ProxyOperation,
@@ -167,18 +169,50 @@ const evidenceKey = (account: Account, model: string): string | null => {
   ]);
 };
 
+const remember = <T>(entries: Map<string, T>, key: string, value: T) => {
+  entries.delete(key);
+  if (entries.size >= MAX_ENTRIES) {
+    const oldest = entries.keys().next().value;
+    if (oldest !== undefined) entries.delete(oldest);
+  }
+  entries.set(key, value);
+};
+
+type FirstTurn = {
+  model: string;
+  firstItemHash: string;
+  rejectedVersion?: number;
+};
 const createAccessCache = () => {
   const evidence = new Map<string, Evidence>();
-  const record = (key: string, entry: Evidence): void => {
-    evidence.delete(key);
-    if (evidence.size >= MAX_ENTRIES) {
-      const oldest = evidence.keys().next().value;
-      if (oldest !== undefined) evidence.delete(oldest);
-    }
-    evidence.set(key, entry);
-  };
+  const firstTurns = new Map<string, FirstTurn>();
 
   return {
+    // A rejected portable first request can be retried by the client. Any
+    // intervening use, even a simultaneous first turn, voids that claim.
+    beginTurn(
+      request: ConversationRequest,
+      model: string,
+      binding: Binding | null,
+      portable: boolean
+    ) {
+      const { id, firstItemHash } = request;
+      const previous = firstTurns.get(id);
+      firstTurns.delete(id);
+      if (!portable || model.length > 200) return null;
+      if (
+        binding &&
+        (binding.version !== previous?.rejectedVersion ||
+          binding.lastMainAt !== null ||
+          binding.lastSeenAt !== binding.boundAt ||
+          previous.model !== model ||
+          previous.firstItemHash !== firstItemHash)
+      )
+        return null;
+      const turn: FirstTurn = { model, firstItemHash };
+      remember(firstTurns, id, turn);
+      return turn;
+    },
     get(account: Account, model: string, now = Date.now()): CodexModelAccess {
       const key = evidenceKey(account, model);
       const entry = key ? evidence.get(key) : undefined;
@@ -187,7 +221,10 @@ const createAccessCache = () => {
     recordSuccess(account: Account, model: string, now = Date.now()): void {
       const key = evidenceKey(account, model);
       if (!key) return;
-      record(key, { access: "supported", expiresAt: now + SUCCESS_TTL_MS });
+      remember(evidence, key, {
+        access: "supported",
+        expiresAt: now + SUCCESS_TTL_MS,
+      });
     },
     recordDenial(
       account: Account,
@@ -207,7 +244,10 @@ const createAccessCache = () => {
       ) {
         return false;
       }
-      record(key, { access: "denied", expiresAt: now + DENIAL_TTL_MS });
+      remember(evidence, key, {
+        access: "denied",
+        expiresAt: now + DENIAL_TTL_MS,
+      });
       return true;
     },
   };

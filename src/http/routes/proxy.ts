@@ -1,6 +1,8 @@
 import { Hono, type Context } from "hono";
 
 import { db } from "../../db";
+import { lookupCacheGeneration, readStableLookup } from "../../db/lookup-cache";
+import { findActiveApiKeyByValue } from "../../db/repositories/api-keys";
 import {
   buildRequestUsageRow,
   MISSING_PROVIDER_ACCOUNT_ID,
@@ -8,11 +10,21 @@ import {
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
 import { recordProviderAccountLiveLimits } from "../../domain/providers/provider-account-tracking";
 import {
-  findPinnedProviderAccounts,
-  getRoutableProviderAccount,
+  eligibleAccounts,
+  findRoutingPool,
+  prepareRoutedAccount,
   ProviderAccountNeedsReauthorizationError,
   refreshProviderAccountAfterAuthFailure,
 } from "../../domain/providers/provider-service";
+import {
+  observeTurn,
+  routeConversation,
+  type ConversationRoute,
+} from "../../domain/routing/affinity";
+import {
+  codexModelAccessFor,
+  isPortableCodexRequest,
+} from "../../domain/routing/codex";
 import {
   readClaudeLiveLimits,
   readCodexLiveLimits,
@@ -45,6 +57,10 @@ import {
 import { isObjectRecord, readBooleanField } from "../../utils/object";
 import { logWarn } from "../../utils/log";
 import { sendWithAuthReplay } from "../auth-replay";
+import {
+  proxyScopeError,
+  routingChangedResponse,
+} from "../middleware/api-key-auth";
 import { createUpstreamProxyHeaders } from "../proxy-headers";
 import { createUpstreamFailureLogger } from "../upstream-failure-log";
 import {
@@ -224,8 +240,11 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
       requestPersisted = true;
       recordRequestCounters(statusCode, Date.now(), "proxy");
     },
-    recordFinal(statusCode: number, occurredAt = Date.now()): void {
-      if (requestPersisted) return;
+    recordFinal(
+      statusCode: number,
+      occurredAt = Date.now()
+    ): TokenUsage | null | undefined {
+      if (requestPersisted) return undefined;
       requestPersisted = true;
       recordRequestCounters(
         statusCode,
@@ -233,7 +252,43 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
         "upstream",
         latestTokenUsage
       );
+      return latestTokenUsage;
     },
+  };
+};
+
+class RoutingChangedError extends Error {}
+
+// A binding write or credential refresh can outlive a key edit. Read through
+// the same generation caches for the initial choice, reconciliation and replay.
+const proxyPoolReader = (
+  context: Context,
+  route: ProxyRoute,
+  model: string | null
+) => {
+  const credential = context.get("apiKey");
+  const scopes = context.get("proxyApiKeyAccountScopeIds");
+  return async () => {
+    const pool = await readStableLookup(async () => {
+      let ids = scopes;
+      if (credential) {
+        const key = await findActiveApiKeyByValue(
+          db,
+          credential.key,
+          Date.now()
+        );
+        if (
+          !key ||
+          key.id !== credential.id ||
+          proxyScopeError(key, route, model)
+        )
+          return { pinned: true, accounts: [] };
+        ids = key.accountScopes;
+      }
+      return findRoutingPool(db, route.provider, ids);
+    });
+    if (!pool) throw new RoutingChangedError();
+    return pool;
   };
 };
 
@@ -247,7 +302,6 @@ const proxyRequest = async (
     endpoint: route.endpoint,
   });
   const apiKeyId = context.get("proxyApiKeyId");
-  const accountScopeIds = context.get("proxyApiKeyAccountScopeIds");
   let providerAccountId = MISSING_PROVIDER_ACCOUNT_ID;
 
   const requestUrl = new URL(context.req.url);
@@ -291,13 +345,79 @@ const proxyRequest = async (
     getProviderAccountId: () => providerAccountId,
   });
 
-  const now = Date.now();
-  let account: Awaited<ReturnType<typeof getRoutableProviderAccount>>;
+  const request = promptCacheRequest?.affinity ?? null;
+  const missingAccount = (pinned: boolean) => {
+    const status = pinned ? 403 : 400;
+    usageRecorder.recordImmediate(status);
+    return context.json(
+      proxyErrorResponse(
+        pinned
+          ? `No scoped ${route.provider} account is available for this API key`
+          : `No primary ${route.provider} account is configured`,
+        pinned ? "account_scope_missing" : "account_missing"
+      ),
+      status
+    );
+  };
+  const readPool = proxyPoolReader(context, route, requestedModel);
+  const stillAllowed = async (candidate: ProviderAccountRecord | null) => {
+    if (!candidate) return null;
+    return (
+      eligibleAccounts(await readPool(), Date.now()).find(
+        (current) => current.id === candidate.id
+      ) ?? null
+    );
+  };
+  let selection: ConversationRoute;
+  let account: ProviderAccountRecord | null;
   try {
-    account = await getRoutableProviderAccount(db, route.provider, now, {
-      allowedAccountIds: accountScopeIds,
+    // Reject orphaned pins before looking up or creating a conversation.
+    if (request && context.get("proxyApiKeyAccountScopeIds")?.length) {
+      const pool = await readPool();
+      if (pool.pinned && !pool.accounts.length) return missingAccount(true);
+    }
+    selection = await routeConversation(db, {
+      apiKeyId,
+      provider: route.provider,
+      model: usageModel,
+      request,
+      readPool,
+      portable: isPortableCodexRequest({
+        route,
+        sessionId: request?.id ?? null,
+        headers: context.req.raw.headers,
+        body: parsedRequestBody,
+      }),
     });
+    if (selection.blocked === "frozen") throw new RoutingChangedError();
+    if (selection.blocked) {
+      const owner = selection.blocked === "owner";
+      const status = owner ? 409 : 400;
+      usageRecorder.recordImmediate(status);
+      return context.json(
+        proxyErrorResponse(
+          owner
+            ? "The account for this Codex history is unavailable. Restore access or start a fresh session."
+            : "This Codex model is unavailable for this session. Choose another model or start a fresh session.",
+          owner ? "conversation_account_unavailable" : "model_unavailable"
+        ),
+        status
+      );
+    }
+    const generation = lookupCacheGeneration();
+    account = await prepareRoutedAccount(
+      db,
+      route.provider,
+      Date.now(),
+      selection
+    );
+    if (generation !== lookupCacheGeneration() || account !== selection.account)
+      account = await stillAllowed(account);
   } catch (error) {
+    if (error instanceof RoutingChangedError) {
+      usageRecorder.recordImmediate(503);
+      return routingChangedResponse(context);
+    }
     usageRecorder.recordImmediate(502);
     return context.json(
       error instanceof ProviderAccountNeedsReauthorizationError
@@ -310,21 +430,7 @@ const proxyRequest = async (
     );
   }
 
-  if (!account) {
-    const isAccountScoped =
-      (await findPinnedProviderAccounts(db, route.provider, accountScopeIds))
-        .length > 0;
-    usageRecorder.recordImmediate(isAccountScoped ? 403 : 400);
-    return context.json(
-      proxyErrorResponse(
-        isAccountScoped
-          ? `No scoped ${route.provider} account is configured for this API key`
-          : `No primary ${route.provider} account is configured`,
-        isAccountScoped ? "account_scope_missing" : "account_missing"
-      ),
-      isAccountScoped ? 403 : 400
-    );
-  }
+  if (!account) return missingAccount(selection.pool.pinned);
 
   providerAccountId = account.id;
   context.set("proxyLogContext", {
@@ -337,21 +443,37 @@ const proxyRequest = async (
   let sendAttempt: (account: ProviderAccountRecord) => Promise<ProxyAttempt>;
   let respondedAt = 0;
   // The first WebSocket frame can complete the stream before send resolves.
-  const onStreamEnd = (statusCode: number): void =>
-    usageRecorder.recordFinal(statusCode, respondedAt || Date.now());
+  const recordFinal = (status: number, at = Date.now()): void => {
+    const usage = usageRecorder.recordFinal(status, at);
+    if (usage === undefined) return;
+    observeTurn(db, {
+      binding: selection.binding,
+      request,
+      providerAccountId,
+      startedAt,
+      status,
+      usage,
+    });
+  };
+  const onStreamEnd = (status: number) =>
+    recordFinal(status, respondedAt || Date.now());
 
   switch (route.provider) {
     case "codex": {
-      const accountKey = `${apiKeyId}:${account.id}`;
       const codexSessionId = readCodexSessionId(requestBodyJson, headers);
-      const codexUpstreamSessionId = codexSessionId
-        ? await namespaceCodexKey(accountKey, codexSessionId)
-        : null;
       const promptCacheKey = readCodexPromptCacheKey(requestBodyJson);
-      const codexPromptCacheKey = promptCacheKey
-        ? await namespaceCodexKey(accountKey, promptCacheKey)
-        : null;
       sendAttempt = async (attemptAccount) => {
+        const accountKey = `${apiKeyId}:${attemptAccount.id}`;
+        const codexUpstreamSessionId = codexSessionId
+          ? await namespaceCodexKey(accountKey, codexSessionId)
+          : null;
+        const codexPromptCacheKey = promptCacheKey
+          ? await namespaceCodexKey(accountKey, promptCacheKey)
+          : null;
+        const onCompleted = () => {
+          if (!route.operation)
+            codexModelAccessFor(db).recordSuccess(attemptAccount, usageModel);
+        };
         const attemptHeaders = new Headers(headers);
         const codexProxy = prepareCodexProxyRequest({
           ...(route.operation ? { operation: route.operation } : {}),
@@ -368,6 +490,7 @@ const proxyRequest = async (
           sessionId: codexUpstreamSessionId,
           promptCacheKey: codexPromptCacheKey,
           onTokenUsage: usageRecorder.onTokenUsage,
+          onCompleted,
           onStreamEnd,
         });
 
@@ -375,11 +498,12 @@ const proxyRequest = async (
           const webSocketResponse = await tryProxyCodexWebSocket({
             headers: attemptHeaders,
             bodyJson: codexProxy.bodyJson,
-            accountKey: `${apiKeyId}:${attemptAccount.id}`,
+            accountKey,
             providerAccountId: attemptAccount.id,
             sessionId: codexSessionId,
             upstreamSessionId: codexUpstreamSessionId,
             onTokenUsage: usageRecorder.onTokenUsage,
+            onCompleted,
             onStreamEnd,
             onLiveLimits: (limits) =>
               recordProviderAccountLiveLimits(attemptAccount, limits),
@@ -485,13 +609,15 @@ const proxyRequest = async (
       account,
       signal: context.req.raw.signal,
       send: sendAttempt,
-      refresh: (accountId, failedAccessToken) =>
-        refreshProviderAccountAfterAuthFailure(
+      refresh: async (accountId, failedAccessToken) => {
+        const refreshed = await refreshProviderAccountAfterAuthFailure(
           db,
           accountId,
           failedAccessToken,
           context.req.raw.signal
-        ),
+        );
+        return stillAllowed(refreshed);
+      },
     });
   } catch (error) {
     if (!context.req.raw.signal.aborted) {
@@ -509,6 +635,19 @@ const proxyRequest = async (
     apiKeyId,
     startedAt
   );
+  if (
+    route.provider === "codex" &&
+    !route.operation &&
+    attempt.transformResponse &&
+    codexModelAccessFor(db).recordDenial(
+      account,
+      usageModel,
+      attempt.response.status,
+      errorPayload
+    )
+  ) {
+    selection.rejectFirstTurn?.();
+  }
   const liveLimits =
     route.provider === "codex"
       ? readCodexLiveLimits(attempt.response.headers)
@@ -535,7 +674,7 @@ const proxyRequest = async (
       })
     : null;
   if (usageLimitResponse) {
-    usageRecorder.recordFinal(attempt.response.status);
+    recordFinal(attempt.response.status);
     return usageLimitResponse;
   }
 
@@ -556,7 +695,7 @@ const proxyRequest = async (
   }
 
   if (!isEventStreamResponse(responseToClient)) {
-    usageRecorder.recordFinal(attempt.response.status);
+    recordFinal(attempt.response.status);
   }
   return responseToClient;
 };
