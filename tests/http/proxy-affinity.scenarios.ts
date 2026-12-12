@@ -333,7 +333,7 @@ test("only a matching tool-bearing main turn can spend the idle opportunity", as
   const turn = (body = {}, headers = {}) =>
     send(
       "/anthropic/v1/messages",
-      { "x-opencode-session-id": "s", ...headers },
+      { "x-claude-code-session-id": "s", ...headers },
       { ...mainTurn, ...body }
     );
   await turn();
