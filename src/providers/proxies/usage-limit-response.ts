@@ -219,12 +219,9 @@ export const createUsageLimitResponse = (input: {
   for (const name of retryHeaders) headers.delete(name);
   let retryAt = reset;
   if (!fail && retryAt === null && input.provider === "claude") {
-    // An ambiguous claim or reset can guide a short backoff, not a model reset.
-    const { rejected, claim, unifiedReset } = claudeLimitHints(
-      headers,
-      input.now
-    );
-    if (rejected && (unifiedReset !== null || claim)) {
+    // Back off even on a bare rejection without inventing a model reset.
+    const { rejected, unifiedReset } = claudeLimitHints(headers, input.now);
+    if (rejected) {
       const cap = input.now + 60_000;
       retryAt = Math.min(unifiedReset ?? cap, cap);
     }
