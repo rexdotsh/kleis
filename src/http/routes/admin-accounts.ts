@@ -470,9 +470,20 @@ export const adminAccountsRoutes = new Hono()
     zValidator("param", accountIdParamsSchema),
     async (context) => {
       const { id } = context.req.valid("param");
-      const deleted = await deleteProviderAccount(db, id);
+      const result = await deleteProviderAccount(db, id);
 
-      if (!deleted) {
+      if (result === "pinned") {
+        return context.json(
+          {
+            error: "conflict",
+            message:
+              "API keys are pinned to this account. Reassign or unpin them first, including expired and revoked keys.",
+          },
+          409
+        );
+      }
+
+      if (result === "not_found") {
         return context.json(accountNotFoundBody, 404);
       }
 
