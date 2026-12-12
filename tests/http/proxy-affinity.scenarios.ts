@@ -57,9 +57,10 @@ const {
   findProviderAccountById,
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
-  updateProviderAccountProfile,
   markProviderAccountNeedsReauthorization,
 } = await import("../../src/db/repositories/provider-accounts");
+const { adminAccountsRoutes } =
+  await import("../../src/http/routes/admin-accounts");
 const { requireProxyApiKey } =
   await import("../../src/http/middleware/api-key-auth");
 const { proxyRoutes, flushProxyUsage } =
@@ -1003,9 +1004,14 @@ const recordedUsage = async () => {
 };
 
 test("an excluded primary gets neither fresh conversations nor quota retries", async () => {
-  await updateProviderAccountProfile(db, "a", {
-    pooled: false,
-    now: Date.now(),
+  expect(await routed("thread")).toBe("a");
+  const response = await adminAccountsRoutes.request("/a/pooling", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pooled: false }),
+  });
+  expect(await response.json()).toMatchObject({
+    account: { id: "a", pooled: false },
   });
   expect(await routed("thread")).toBe("b");
   respond = () => (calls.at(-1) === "b" ? refusal(3600) : message());

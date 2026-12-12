@@ -45,6 +45,7 @@ import {
   listProviderAccounts,
   listProviderStatuses,
   summarizeProviderStatuses,
+  setProviderAccountPooling,
   setProviderAccountsEnabled,
   setPrimaryProviderAccount,
   type ProviderAccountRecord,
@@ -95,7 +96,6 @@ const importAccountBodySchema = z.strictObject({
 });
 
 const updateAccountBodySchema = z.strictObject({
-  pooled: z.boolean().optional(),
   accountId: z.string().trim().max(200).nullable().optional(),
   label: z.string().trim().max(160).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -440,10 +440,9 @@ export const adminAccountsRoutes = new Hono()
       }
 
       const updated = await updateProviderAccountProfile(db, id, {
-        ...(body.label !== undefined && { label }),
-        ...(body.accountId !== undefined && { accountId }),
-        ...(body.metadata !== undefined && { metadata }),
-        ...(body.pooled !== undefined && { pooled: body.pooled }),
+        label,
+        accountId,
+        metadata,
         now: Date.now(),
       });
 
@@ -480,6 +479,24 @@ export const adminAccountsRoutes = new Hono()
       }
 
       return context.json({ deleted: true });
+    }
+  )
+  .patch(
+    "/:id/pooling",
+    zValidator("param", accountIdParamsSchema),
+    zValidator("json", z.strictObject({ pooled: z.boolean() })),
+    async (context) => {
+      const { id } = context.req.valid("param");
+      const { pooled } = context.req.valid("json");
+      const updated = await setProviderAccountPooling(
+        db,
+        id,
+        pooled,
+        Date.now()
+      );
+      return updated
+        ? context.json({ account: toAdminAccountView(updated) })
+        : context.json(accountNotFoundBody, 404);
     }
   )
   .post(
