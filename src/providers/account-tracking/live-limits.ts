@@ -2,6 +2,7 @@ import { requiresClaudeExtraUsage } from "../claude-extra-usage";
 import type { ClaudeSubscriptionUsage } from "./claude";
 import type { CodexRateLimitWindow, CodexUsageStatus } from "./codex";
 import { readBoolean, readNumber, readObject, readString } from "./decode";
+import { claudeWindowScope } from "./limit-scope";
 
 // Proxied responses carry the account's limits as they stand after the
 // request. Claude Code reads Anthropic's unified rate-limit headers; codex-rs
@@ -63,7 +64,8 @@ const readHeaderBoolean = (value: string | null): boolean | null => {
 
 export const readClaudeLiveLimits = (
   headers: Headers,
-  rateLimitError?: unknown
+  rateLimitError?: unknown,
+  claimMode: "ignore" | "scoped" | "infer" = "infer"
 ): ClaudeLiveLimits | null => {
   const header = (name: string) =>
     headers.get(`anthropic-ratelimit-unified-${name}`);
@@ -85,12 +87,12 @@ export const readClaudeLiveLimits = (
   // A paid-feature refusal can carry a rejected claim even with quota left.
   const claim = header("representative-claim")?.trim() ?? "";
   if (
+    claimMode !== "ignore" &&
     header("status") === "rejected" &&
     isClaudeWindowKey(claim) &&
     !requiresClaudeExtraUsage(headers, rateLimitError)
   ) {
     const window = windows[claim] ?? {};
-    window.utilization = Math.max(window.utilization ?? 0, 100);
     // The unified hint can repeat an unrelated window's reset.
     const unified = !window.resetsAt && resetAt("reset");
     if (
@@ -99,7 +101,15 @@ export const readClaudeLiveLimits = (
     ) {
       window.resetsAt = unified;
     }
-    windows[claim] = window;
+    // An unconfirmed 429 can still identify a rejected meter. Only fill a
+    // missing reading when both the scope and its reset are unambiguous.
+    if (claimMode === "infer") {
+      window.utilization = Math.max(window.utilization ?? 0, 100);
+      windows[claim] = window;
+    } else if (window.resetsAt && claudeWindowScope(claim).kind !== "unknown") {
+      window.utilization ??= 100;
+      windows[claim] = window;
+    }
   }
   return Object.keys(windows).length ? { provider: "claude", windows } : null;
 };

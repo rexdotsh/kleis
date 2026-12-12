@@ -94,6 +94,19 @@ globalThis.fetch = (async (_url, init) => {
 const advance = (minutes: number) =>
   setSystemTime(new Date(Date.now() + minutes * 60_000));
 
+const addSeat = (id: string, now = Date.now()) =>
+  db.insert(providerAccounts).values({
+    id,
+    provider: id === "c" || id === "d" ? "codex" : "claude",
+    isPrimary: id === "a" || id === "c",
+    enabled: id !== "off",
+    accessToken: id,
+    accountId: `${id}-${now}`,
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: now + 24 * 3_600_000,
+  });
+
 afterEach(async () => {
   await flushProxyUsage();
   await store.flush();
@@ -110,19 +123,7 @@ beforeEach(async () => {
   // Expire the previous scenario's burst and give each seat a new quota identity.
   advance(31);
   const now = Date.now();
-  for (const id of ["a", "b", "c", "d", "off"]) {
-    await db.insert(providerAccounts).values({
-      id,
-      provider: id === "c" || id === "d" ? "codex" : "claude",
-      isPrimary: id === "a" || id === "c",
-      enabled: id !== "off",
-      accessToken: id,
-      accountId: `${id}-${now}`,
-      createdAt: now,
-      updatedAt: now,
-      expiresAt: now + 24 * 3_600_000,
-    });
-  }
+  for (const id of ["a", "b", "c", "d", "off"]) await addSeat(id, now);
   key = await createApiKey(db, {}, now);
   calls.length = 0;
   respond = message;
@@ -893,4 +894,483 @@ test("a denied ambiguous Codex turn cannot retry on another account", async () =
   expect(await headerlessCodex([opening, next])).toBe(400);
   expect(await headerlessCodex([opening, next])).toBe(400);
   expect(calls).toEqual(["c", "c", "c"]);
+});
+
+const refusal = (seconds: number | null, claim = "five_hour", extra = {}) =>
+  Response.json(
+    { error: { type: "rate_limit_error" } },
+    {
+      status: 429,
+      headers: {
+        "anthropic-ratelimit-unified-status": "rejected",
+        "anthropic-ratelimit-unified-representative-claim": claim,
+        ...(seconds && {
+          "anthropic-ratelimit-unified-reset": String(
+            Date.now() / 1000 + seconds
+          ),
+        }),
+        ...extra,
+      },
+    }
+  );
+
+const anonymous = (headers = {}, model = "claude-sonnet") =>
+  post("/anthropic/v1/messages", headers, { model });
+
+test("a full meter still allows paid usage on the owner and on a failover target", async () => {
+  respond = limits("5h", "1");
+  await claude();
+  await pin("b");
+  respond = limits("5h", "0.99");
+  await anonymous();
+  await pin();
+  advance(1);
+  expect(await routed("fresh")).toBe("b");
+  expect(await routed("thread")).toBe("a");
+  respond = limits("5h", "1");
+  expect(await claude()).toBe(200);
+  await pin("b");
+  await anonymous();
+  await pin();
+  respond = () => (calls.at(-1) === "a" ? refusal(3600) : message());
+  expect(await claude()).toBe(200);
+  expect(calls).toEqual(["a", "b", "a", "b", "a", "b"]);
+});
+
+test("a fresh exploration refused on its first turn keeps the successful alternate after reset", async () => {
+  respond = limits("5h", "0.2");
+  await anonymous();
+  expect(await routed("thread")).toBe("b");
+  respond = () => (calls.at(-1) === "b" ? refusal(60) : message());
+  expect(await claude()).toBe(200);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { fromAccountId: "b", toAccountId: "a", cause: "failover" },
+  ]);
+  advance(2);
+  expect(await routed("thread")).toBe("a");
+  await claude();
+  expect(calls).toEqual(["a", "b", "a", "a"]);
+});
+
+test("a sessionless opening that fails over binds to the successful account on continuation", async () => {
+  respond = () => (calls.at(-1) === "a" ? refusal(60) : message());
+  expect(await pi([opening])).toBe(200);
+  expect(await db.select().from(conversationBindings)).toHaveLength(0);
+  advance(2);
+  respond = message;
+  await pi([opening, reply, next]);
+  expect(calls).toEqual(["a", "b", "b"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "b" },
+  ]);
+});
+
+test("a sessionless history follows its successful failover even after the original account resets", async () => {
+  await pi([opening]);
+  respond = () => (calls.at(-1) === "a" ? refusal(60) : message());
+  expect(await pi([opening, reply, next])).toBe(200);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { fromAccountId: "a", toAccountId: "b", cause: "failover" },
+  ]);
+  advance(2);
+  respond = message;
+  await pi([opening, reply, next, reply, next]);
+  expect(calls).toEqual(["a", "a", "b", "b"]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(1);
+});
+
+test("a forced primary waits for its reset without using a spare", async () => {
+  await patchRoutingSettings(db, "claude", { forcePrimary: true });
+  respond = () => refusal(3600);
+  expect(await claude()).toBe(429);
+  expect(await routed("thread")).toBe("a");
+  expect(await routed("fresh")).toBe("a");
+  advance(1);
+  expect((await anonymous()).headers.get("retry-after")).toBe("3540");
+  const fail = await anonymous({ "x-kleis-on-limit": "fail" });
+  expect(fail.status).toBe(429);
+  expect(fail.headers.has("retry-after")).toBe(false);
+  expect(calls).toEqual(["a"]);
+});
+
+const recordedUsage = async () => {
+  await flushProxyUsage();
+  return db
+    .select()
+    .from(requestUsageBuckets)
+    .orderBy(requestUsageBuckets.providerAccountId);
+};
+
+test("a refused main turn streams once on the serving account even while the binding write stalls", async () => {
+  await claude();
+  await store.flush();
+  await flushProxyUsage();
+  await db.delete(requestUsageBuckets);
+  const gate = holdCreate();
+  respond = () =>
+    calls.at(-1) === "a"
+      ? refusal(3600)
+      : stream(
+          { type: "message_start", message: { usage: { input_tokens: 2000 } } },
+          { type: "message_stop" }
+        );
+  try {
+    advance(1);
+    expect(await claude()).toBe(200);
+    await gate.started;
+    expect(await routed("thread")).toBe("b");
+    expect(await recordedUsage()).toMatchObject([
+      {
+        providerAccountId: "a",
+        requestCount: 1,
+        rateLimitCount: 1,
+        totalTokens: 0,
+      },
+      {
+        providerAccountId: "b",
+        requestCount: 1,
+        successCount: 1,
+        inputTokens: 2000,
+      },
+    ]);
+  } finally {
+    gate.release();
+  }
+  await claude();
+  await store.flush();
+  expect(calls).toEqual(["a", "a", "b", "b"]);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { cause: "failover", toAccountId: "b" },
+  ]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "b", contextTokens: 2000 },
+  ]);
+});
+
+test("a CAS loser adopts the healthy winner without replaying a successful turn", async () => {
+  await addSeat("e");
+  await claude();
+  await store.flush();
+  const [row] = await db.select().from(conversationBindings);
+  if (!row) throw new Error("Missing binding");
+  const other = createBindingStore(db);
+  respond = async () => {
+    if (calls.at(-1) === "a") return refusal(3600);
+    await other.move(row, "e", "manual", (id) => id);
+    return message();
+  };
+  expect(await claude()).toBe(200);
+  await flushProxyUsage();
+  expect(calls).toEqual(["a", "a", "b"]);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { cause: "manual" },
+  ]);
+  expect((await store.get(row.id)).binding?.providerAccountId).toBe("e");
+});
+
+test("a Fable title can fail over without moving the main thread or blocking Sonnet", async () => {
+  await claude();
+  const title = () =>
+    claude(
+      "thread",
+      { "x-claude-code-request-class": "title" },
+      { model: "claude-fable-5" }
+    );
+  respond = () =>
+    calls.at(-1) === "a"
+      ? refusal(3600, "seven_day_overage_included")
+      : message();
+  expect(await title()).toBe(200);
+  respond = limits("7d_oi", "0.7");
+  await claude();
+  expect(await routed("thread", "claude-fable-5")).toBe("b");
+  expect(await routed("thread")).toBe("a");
+  await title();
+  advance(61);
+  await title();
+  expect(calls).toEqual(["a", "a", "b", "a", "b", "a"]);
+  expect(await db.select().from(bindingMoves)).toEqual([]);
+});
+
+test("unbound calls skip shared blocks, wait for the first fully recovered seat and respect fail mode", async () => {
+  respond = () =>
+    calls.at(-1) === "a"
+      ? refusal(3600, "five_hour", {
+          "anthropic-ratelimit-unified-7d-utilization": "1",
+          "anthropic-ratelimit-unified-7d-reset": String(
+            Date.now() / 1000 + 14400
+          ),
+        })
+      : refusal(7200);
+  const response = await anonymous();
+  expect(response.headers.get("retry-after")).toBe("7200");
+  expect(await routed("next", "claude-opus")).toBe("b");
+  const fail = await anonymous({ "x-kleis-on-limit": "fail" });
+  expect(fail.status).toBe(429);
+  expect(fail.headers.has("retry-after")).toBe(false);
+  advance(121);
+  respond = message;
+  expect((await anonymous({}, "claude-opus")).status).toBe(200);
+  expect(calls).toEqual(["a", "b", "b"]);
+  expect(await db.select().from(conversationBindings)).toEqual([]);
+});
+
+test("a missing reset is rechecked even if unrelated headers refresh the snapshot", async () => {
+  respond = () => refusal(null, "seven_day_overage_included");
+  const fable = () => anonymous({}, "claude-fable");
+  expect((await fable()).headers.get("retry-after")).toBe("10");
+  advance(0.1);
+  respond = limits("5h", "0.2");
+  await anonymous();
+  advance(0.1);
+  expect((await fable()).status).toBe(200);
+  expect(calls).toEqual(["a", "b", "a", "a"]);
+});
+
+test("an unknown reset prompts a recheck before the earliest confirmed recovery", async () => {
+  respond = () =>
+    calls.at(-1) === "a"
+      ? refusal(null)
+      : refusal(3600, "", {
+          "anthropic-ratelimit-unified-5h-utilization": "1",
+        });
+  expect((await anonymous()).headers.get("retry-after")).toBe("10");
+  expect(await routed("next")).toBe("b");
+  expect(calls).toEqual(["a", "b"]);
+});
+
+test("a busy alternative caps a five-day wait, releases on completion and respects fail mode", async () => {
+  const busy = Promise.withResolvers<undefined>();
+  const gate = Promise.withResolvers<undefined>();
+  let admissions = 0;
+  respond = async () => {
+    if (calls.at(-1) === "a") return refusal(5 * 86_400, "seven_day");
+    if (calls.at(-1) === "e") return message();
+    if (++admissions === 2) busy.resolve(undefined);
+    await gate.promise;
+    return message();
+  };
+  const requests = Promise.all([anonymous(), anonymous()]);
+  await busy.promise;
+  try {
+    const wait = await anonymous();
+    expect(wait.status).toBe(429);
+    expect(wait.headers.get("retry-after")).toBe("10");
+    const fail = await anonymous({ "x-kleis-on-limit": "fail" });
+    expect(fail.status).toBe(429);
+    expect(fail.headers.has("retry-after")).toBe(false);
+    await addSeat("e");
+    await pin("a", "b", "e");
+    expect((await anonymous()).status).toBe(200);
+    expect(calls.at(-1)).toBe("e");
+  } finally {
+    gate.resolve(undefined);
+  }
+  await requests;
+  await pin("a", "b");
+  expect((await anonymous()).status).toBe(200);
+  expect(admissions).toBe(3);
+});
+
+test("two rejected alternatives prompt a short wait when another seat is untried", async () => {
+  await addSeat("e");
+  await addSeat("f");
+  respond = () => refusal(1800, "");
+  const response = await anonymous();
+  expect(response.headers.get("retry-after")).toBe("10");
+  expect(new Set(calls).size).toBe(3);
+  respond = message;
+  expect((await anonymous()).status).toBe(200);
+  expect(new Set(calls).size).toBe(4);
+  expect(calls).toHaveLength(4);
+});
+
+test("a shorter overlapping refusal and a fresh meter reading cannot clear a longer rest", async () => {
+  const started = Promise.withResolvers<undefined>();
+  const gate = Promise.withResolvers<Response>();
+  respond = () => {
+    started.resolve(undefined);
+    return gate.promise;
+  };
+  const earlier = anonymous();
+  await started.promise;
+  respond = () => (calls.at(-1) === "a" ? refusal(3600) : message());
+  await anonymous();
+  gate.resolve(refusal(60));
+  await earlier;
+  advance(2);
+  respond = message;
+  await anonymous();
+  expect(calls.at(-1)).toBe("b");
+  await pin("a");
+  respond = limits("5h", "0.01");
+  await anonymous();
+  await pin();
+  await anonymous();
+  expect(calls.at(-1)).toBe("b");
+  advance(58);
+  await anonymous();
+  expect(calls.at(-1)).toBe("a");
+});
+
+test("an explicit opt-out or a pin edit during refusal prevents replay", async () => {
+  await patchRoutingSettings(db, "claude", { failover: false });
+  respond = () => refusal(3600);
+  expect(await claude()).toBe(429);
+  advance(61);
+  await patchRoutingSettings(db, "claude", { failover: true });
+  respond = async () => {
+    await pin("a", "off");
+    return refusal(3600);
+  };
+  expect(await claude()).toBe(429);
+  expect(calls).toEqual(["a", "a"]);
+});
+
+test.each([{ forcePrimary: true }, { failover: false }])(
+  "the primary honors a routing edit during a refusal: %j",
+  async (patch) => {
+    respond = async () => {
+      await patchRoutingSettings(db, "claude", patch);
+      return refusal(3600);
+    };
+    const response = await anonymous();
+    expect(response.headers.get("retry-after")).toBe("3600");
+    expect(calls).toEqual(["a"]);
+  }
+);
+
+test("an unreadable rejection reports the named meter without resting or replaying the owner", async () => {
+  const model = "claude-opus-5";
+  const headers = refusal(3600, "seven_day_opus", {
+    "anthropic-ratelimit-unified-5h-utilization": "0.25",
+  }).headers;
+  respond = () => new Response("{", { status: 429, headers });
+  expect(await claude("thread", {}, { model })).toBe(429);
+  const shown = await app.request(`/api/limits?session=thread&model=${model}`, {
+    headers: { authorization: `Bearer ${key.key}` },
+  });
+  expect(await shown.json()).toMatchObject({
+    accounts: [
+      {
+        id: "a",
+        routed: true,
+        windows: [
+          { usedPercent: 25, scope: { kind: "all" } },
+          {
+            usedPercent: 100,
+            scope: { kind: "model", models: ["claude-opus"] },
+          },
+        ],
+      },
+    ],
+  });
+  respond = message;
+  expect(await claude("thread", {}, { model })).toBe(200);
+  expect(calls).toEqual(["a", "a"]);
+});
+
+test("an HTTP success with a stream error, ambiguous 429s and terminal billing never trigger replay", async () => {
+  const rate = { type: "rate_limit_error" };
+  const headers = refusal(3600).headers;
+  for (const response of [
+    stream({ type: "error", error: rate }),
+    new Response("{", { status: 429, headers }),
+    Response.json({ error: rate }, { status: 429 }),
+    refusal(3600, "five_hour", { "x-should-retry": "false" }),
+    Response.json(
+      { error: { ...rate, details: { error_code: "credits_required" } } },
+      { status: 429, headers }
+    ),
+    Response.json(
+      { error: { ...rate, code: "spend_limit_reached" } },
+      { status: 429, headers }
+    ),
+  ]) {
+    respond = () => response;
+    calls.length = 0;
+    await claude();
+    expect(calls).toEqual(["a"]);
+  }
+});
+
+test("a network failure on the alternate never spends on a third seat or moves the owner", async () => {
+  await addSeat("e");
+  respond = () => {
+    if (calls.at(-1) === "a") return refusal(3600);
+    throw new Error("Connection lost");
+  };
+  expect(await claude()).toBe(500);
+  expect(calls).toEqual(["a", "b"]);
+  expect(await db.select().from(bindingMoves)).toEqual([]);
+});
+
+test("even a portable first Codex quota refusal stays on its owner", async () => {
+  respond = () =>
+    Response.json({ error: { type: "usage_limit_reached" } }, { status: 429 });
+  expect(await codex("thread")).toBe(429);
+  respond = message;
+  await codex("thread", {
+    input: [{ type: "compaction", encrypted_content: "opaque" }],
+  });
+  expect(calls).toEqual(["c", "c"]);
+});
+
+test("a pool wait counts each HTTP refusal once, including the last alternate", async () => {
+  await addSeat("e");
+  respond = () => refusal(3600);
+  expect((await anonymous()).status).toBe(429);
+  const rows = await recordedUsage();
+  expect(rows.map((row) => row.providerAccountId)).toEqual(["a", "b", "e"]);
+  for (const row of rows)
+    expect(row).toMatchObject({
+      requestCount: 1,
+      rateLimitCount: 1,
+      totalTokens: 0,
+    });
+});
+
+test("failover holds SSE slots through the first frame and releases them on cancellation or EOF", async () => {
+  const frame = await stream({
+    type: "message_start",
+    message: { usage: { input_tokens: 7 } },
+  }).bytes();
+  respond = () => {
+    if (calls.at(-1) === "a") return refusal(3600);
+    const body = new ReadableStream({
+      start: (controller) => controller.enqueue(frame),
+    });
+    return new Response(body, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+  const first = await anonymous();
+  const second = await anonymous();
+  const drain = async () => {
+    const response = await anonymous();
+    expect(response.status).toBe(200);
+    await response.text();
+  };
+  const reader = first.body?.getReader();
+  try {
+    expect((await reader?.read())?.done).toBe(false);
+    respond = () =>
+      stream({ type: "error", error: { type: "overloaded_error" } });
+    expect((await anonymous()).status).toBe(429);
+    await reader?.cancel();
+    await drain();
+    respond = () => stream({ type: "message_stop" });
+    await drain();
+    const rows = await recordedUsage();
+    expect(rows.find((row) => row.providerAccountId === "b")).toMatchObject({
+      requestCount: 3,
+      clientErrorCount: 1,
+      serverErrorCount: 1,
+      successCount: 1,
+      inputTokens: 7,
+    });
+  } finally {
+    await reader?.cancel();
+    await second.body?.cancel();
+  }
 });

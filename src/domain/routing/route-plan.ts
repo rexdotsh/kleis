@@ -3,10 +3,7 @@ import type { MoveCause } from "../../db/repositories/conversation-bindings";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
 import type { RoutingSettings } from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
-import {
-  getCachedProviderAccountQuota,
-  providerAccountSnapshotsRestored,
-} from "../providers/provider-account-tracking";
+import { providerAccountSnapshotsRestored } from "../providers/provider-account-tracking";
 import {
   eligibleAccounts,
   selectRoutedAccount,
@@ -14,25 +11,15 @@ import {
 } from "../providers/provider-service";
 import type { BindingState } from "./binding-store";
 import { codexModelAccessFor } from "./codex";
+import { quotaFor } from "./failover";
 import {
-  PlacementBurst,
+  placementBurstFor,
   type PlacementCandidate,
-  quotaView,
   smartOrder,
 } from "./placement";
 
 const IDLE_MS = 60 * 60_000;
 const DWELL_MS = 10 * 60_000;
-
-const bursts = new WeakMap<Database, PlacementBurst>();
-export const placementBurstFor = (database: Database) => {
-  let burst = bursts.get(database);
-  if (!burst) {
-    burst = new PlacementBurst();
-    bursts.set(database, burst);
-  }
-  return burst;
-};
 
 const acceptsHandoff = ({ quota }: PlacementCandidate) =>
   quota.tier === "a" || quota.tier === "b";
@@ -132,7 +119,7 @@ const pickAccount = (database: Database, input: PlacementInput): Placement => {
     .map((account) => ({
       account,
       id: account.id,
-      quota: quotaView(getCachedProviderAccountQuota(account), model, now),
+      quota: quotaFor(account, model, now),
       ...(codex && { access: access(account) }),
     }))
     .filter((seat) => seat.access !== "denied");
@@ -179,6 +166,7 @@ const pickAccount = (database: Database, input: PlacementInput): Placement => {
     const source = seats.find((seat) => seat.account === boundClaude);
     if (
       target.account === boundClaude ||
+      (settings.failover && source?.quota.exhausted) ||
       !acceptsHandoff(target) ||
       (smart && source?.quota.tier === target.quota.tier)
     )

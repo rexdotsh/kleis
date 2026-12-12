@@ -8,11 +8,14 @@ import { routingSettings, type Provider } from "../schema";
 
 type Row = typeof routingSettings.$inferSelect;
 
-const settingsFor = (row?: Row) => ({
-  pooling: row?.pooling ?? true,
-  forcePrimary: row?.forcePrimary ?? false,
-  failover: row?.failover ?? false,
-});
+const settingsFor = (provider: Provider, rows: Row[]) => {
+  const row = rows.find((entry) => entry.provider === provider);
+  return {
+    pooling: row?.pooling ?? true,
+    forcePrimary: row?.forcePrimary ?? false,
+    failover: provider === "claude" && (row?.failover ?? true),
+  };
+};
 
 export type RoutingSettings = ReturnType<typeof settingsFor>;
 
@@ -20,8 +23,8 @@ export const routingSettingsQuery = (database: Database) =>
   database.select().from(routingSettings);
 
 export const resolveRoutingSettings = (rows: Row[]) => ({
-  codex: settingsFor(rows.find((row) => row.provider === "codex")),
-  claude: settingsFor(rows.find((row) => row.provider === "claude")),
+  codex: settingsFor("codex", rows),
+  claude: settingsFor("claude", rows),
 });
 
 const cache = createLookupCache<Record<Provider, RoutingSettings>>(30_000);
@@ -74,7 +77,7 @@ export const patchRoutingSettings = async (
   if (!row) throw new Error("Routing settings were not saved");
   const settings =
     fallback.get(database)?.settings ?? resolveRoutingSettings([]);
-  const saved = resolveRoutingSettings([row])[provider];
+  const saved = settingsFor(provider, [row]);
   fallback.set(database, {
     settings: { ...settings, [provider]: saved },
     retryAt: 0,
