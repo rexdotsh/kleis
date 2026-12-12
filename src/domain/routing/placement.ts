@@ -1,9 +1,11 @@
+import type { Database } from "../../db";
 import { limitAppliesToModel } from "../../providers/account-tracking/limit-scope";
 import { quotaWindows, WEEK_SECONDS } from "../providers/account-limits";
 import type { AccountQuota } from "../providers/provider-account-tracking";
 import type { CodexModelAccess } from "./codex";
 
 const HOUR = 3_600_000;
+export const RECHECK_MS = 10_000;
 
 const placementTier = (
   maxUsed: number,
@@ -21,7 +23,7 @@ export const quotaView = (
   now: number,
   restUntil: number | null = null
 ) => {
-  const meters = quotaWindows(snapshot);
+  const meters = quotaWindows(snapshot, now - RECHECK_MS);
   const windows = (meters ?? []).filter(({ scope }) =>
     limitAppliesToModel(scope, model)
   );
@@ -144,6 +146,16 @@ export class PlacementBurst {
     };
   }
 }
+
+const bursts = new WeakMap<Database, PlacementBurst>();
+export const placementBurstFor = (database: Database) => {
+  let burst = bursts.get(database);
+  if (!burst) {
+    burst = new PlacementBurst();
+    bursts.set(database, burst);
+  }
+  return burst;
+};
 
 const compareHours = (a: number[], b: number[], count: number) => {
   for (const [index, hour] of a.entries()) {

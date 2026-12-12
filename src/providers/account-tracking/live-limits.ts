@@ -63,7 +63,8 @@ const readHeaderBoolean = (value: string | null): boolean | null => {
 
 export const readClaudeLiveLimits = (
   headers: Headers,
-  rateLimitError?: unknown
+  rateLimitError?: unknown,
+  inferClaim = true
 ): ClaudeLiveLimits | null => {
   const header = (name: string) =>
     headers.get(`anthropic-ratelimit-unified-${name}`);
@@ -85,6 +86,7 @@ export const readClaudeLiveLimits = (
   // A paid-feature refusal can carry a rejected claim even with quota left.
   const claim = header("representative-claim")?.trim() ?? "";
   if (
+    inferClaim &&
     header("status") === "rejected" &&
     isClaudeWindowKey(claim) &&
     !requiresClaudeExtraUsage(headers, rateLimitError)
@@ -198,21 +200,30 @@ export const readCodexLiveLimitsEvent = (
 const mergeClaudeWindow = (
   previous: ClaudeSubscriptionUsage["fiveHour"] | undefined,
   reading: ClaudeWindowReading | undefined
-): ClaudeSubscriptionUsage["fiveHour"] =>
-  reading
-    ? {
-        utilization: null,
-        resetsAt: null,
-        limitDollars: null,
-        usedDollars: null,
-        remainingDollars: null,
-        ...previous,
-        ...(reading.resetsAt && reading.resetsAt !== previous?.resetsAt
-          ? { utilization: null }
-          : {}),
-        ...reading,
-      }
-    : (previous ?? null);
+): ClaudeSubscriptionUsage["fiveHour"] => {
+  if (!reading) return previous ?? null;
+  // Overlapping refusals can arrive out of order. A shorter full window
+  // cannot establish recovery, but a fresh utilization reading can.
+  if (
+    previous?.resetsAt &&
+    (previous.utilization ?? 0) >= 100 &&
+    (reading.utilization ?? 100) >= 100 &&
+    Date.parse(previous.resetsAt) > Date.parse(reading.resetsAt ?? "")
+  )
+    return previous;
+  return {
+    utilization: null,
+    resetsAt: null,
+    limitDollars: null,
+    usedDollars: null,
+    remainingDollars: null,
+    ...previous,
+    ...(reading.resetsAt && reading.resetsAt !== previous?.resetsAt
+      ? { utilization: null }
+      : {}),
+    ...reading,
+  };
+};
 
 export const mergeClaudeLiveLimits = (
   previous: ClaudeSubscriptionUsage | undefined,
