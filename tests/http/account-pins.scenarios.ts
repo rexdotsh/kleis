@@ -14,8 +14,6 @@ if (
 
 const { db } = await import("../../src/db");
 const { providerAccounts } = await import("../../src/db/schema");
-const { updateProviderAccountTokens } =
-  await import("../../src/db/repositories/provider-accounts");
 const {
   createApiKey,
   findActiveApiKeyByValue,
@@ -23,8 +21,12 @@ const {
   listApiKeys,
   revokeApiKey,
 } = await import("../../src/db/repositories/api-keys");
-const { findProviderAccountsByIds, MissingPinnedAccountError } =
-  await import("../../src/db/repositories/provider-accounts");
+const {
+  findProviderAccountById,
+  findProviderAccountsByIds,
+  MissingPinnedAccountError,
+  updateProviderAccountTokens,
+} = await import("../../src/db/repositories/provider-accounts");
 const { adminAccountsRoutes } =
   await import("../../src/http/routes/admin-accounts");
 const { adminKeysRoutes } = await import("../../src/http/routes/admin-keys");
@@ -163,16 +165,14 @@ test.each([
 
     const response = await write(`/accounts/${id}`, patch, "PATCH");
     expect(response.status).toBe(status);
-    expect(await findRoutingCandidates(db, "codex", [id])).toMatchObject([
-      {
-        id,
-        label,
-        accountId,
-        accountUserId: "fake-user",
-        metadata: { chatgptAccountId: accountId },
-        accessToken: "fake-rotated",
-      },
-    ]);
+    expect(await findProviderAccountById(db, id)).toMatchObject({
+      id,
+      label,
+      accountId,
+      accountUserId: "fake-user",
+      metadata: { chatgptAccountId: accountId },
+      accessToken: "fake-rotated",
+    });
   }
 );
 
