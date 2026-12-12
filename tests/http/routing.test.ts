@@ -1,5 +1,12 @@
 import { createClient } from "@libsql/client";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
@@ -13,6 +20,10 @@ import {
   updateApiKey,
 } from "../../src/db/repositories/api-keys";
 import { findProviderAccountById } from "../../src/db/repositories/provider-accounts";
+import {
+  getRoutingSettings,
+  patchRoutingSettings,
+} from "../../src/db/repositories/routing-settings";
 import * as schema from "../../src/db/schema";
 import { bindingIdForSession } from "../../src/domain/providers/conversation-request";
 import { bindingStoreFor } from "../../src/domain/routing/binding-store";
@@ -55,6 +66,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setSystemTime();
   await bindingStoreFor(database).shutdown();
   client.close();
   const calls = fetchSpy.mock.calls.length;
@@ -159,6 +171,72 @@ test("model evidence guides new Codex work but never implies a blocked history c
   expect(
     await read(await app.request(`${query}&session=secret-session`))
   ).toMatchObject({ accounts: [{ id: "codex-b", routed: false, bound: 0 }] });
+});
+
+test("concurrent routing edits preserve unrelated switches and stay provider-scoped", async () => {
+  const app = createAdminRoutingRoutes(database);
+  const patch = (body: unknown) =>
+    app.request("/settings/codex", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const before = await getRoutingSettings(database);
+  const edits = await Promise.all([
+    patch({ pooling: false }),
+    patch({ forcePrimary: true }),
+  ]);
+  for (const response of edits) expect(response.status).toBe(200);
+  const invalid = await patch({ pooling: true, provider: "claude" });
+  expect(invalid.status).toBe(400);
+  expect(await read(await app.request("/settings"))).toEqual({
+    settings: {
+      codex: { ...before.codex, pooling: false, forcePrimary: true },
+      claude: before.claude,
+    },
+  });
+});
+
+test("routing keeps the last good switches through a failed reload and retries on demand", async () => {
+  await database.insert(schema.routingSettings).values({
+    provider: "claude",
+    pooling: false,
+    updatedAt: Date.now(),
+  });
+  const saved = await getRoutingSettings(database);
+  await database.update(schema.routingSettings).set({ pooling: true });
+  const app = createAdminRoutingRoutes(database).onError((_, c) =>
+    c.body(null, 500)
+  );
+  const execute = spyOn(client, "execute").mockRejectedValue(
+    new Error("offline")
+  );
+  try {
+    setSystemTime(Date.now() + 60_000);
+    expect(await getRoutingSettings(database)).toEqual(saved);
+    expect(await getRoutingSettings(database)).toEqual(saved);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect((await app.request("/settings/claude")).status).toBe(500);
+  } finally {
+    execute.mockRestore();
+  }
+  setSystemTime(Date.now() + 5_000);
+  expect((await getRoutingSettings(database)).claude.pooling).toBe(true);
+});
+
+test("a successful edit survives a failed first read after invalidation", async () => {
+  const before = await getRoutingSettings(database);
+  const codex = await patchRoutingSettings(database, "codex", {
+    forcePrimary: true,
+  });
+  const execute = spyOn(client, "execute").mockRejectedValueOnce(
+    new Error("offline")
+  );
+  try {
+    expect(await getRoutingSettings(database)).toEqual({ ...before, codex });
+  } finally {
+    execute.mockRestore();
+  }
 });
 
 const setup = async (provider: schema.Provider = "claude") => {
