@@ -10,6 +10,7 @@ export const createProxyResponseHeaders = (source: HeadersInit): Headers => {
   const headers = new Headers(source);
   headers.delete("content-encoding");
   headers.delete("content-length");
+  headers.delete("set-cookie");
   return headers;
 };
 

@@ -332,11 +332,8 @@ const transformClaudeResponse = async (
       providerAccountId
     );
   }
-  if (!response.body) {
-    return response;
-  }
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
+  const contentType = response.headers.get("content-type")?.toLowerCase();
+  if (!response.body || !contentType?.includes("application/json")) {
     return passthroughProxyResponse(response);
   }
   return transformJsonResponse({
