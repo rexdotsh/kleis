@@ -11,11 +11,13 @@ import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
 import { invalidateLookupCaches } from "../../src/db/lookup-cache";
+import { patchRoutingSettings } from "../../src/db/repositories/routing-settings";
 import { bindingIdForSession } from "../../src/domain/providers/conversation-request";
 import {
   bindingStoreFor,
   createBindingStore,
 } from "../../src/domain/routing/binding-store";
+import { createLimitsRoutes } from "../../src/http/routes/limits";
 import { namespaceCodexKey } from "../../src/providers/proxies/codex-proxy";
 
 if (
@@ -35,6 +37,7 @@ const {
   conversationBindings,
   bindingMoves,
   requestUsageBuckets,
+  routingSettings,
 } = await import("../../src/db/schema");
 const { createApiKey, findActiveApiKeyByValue, updateApiKey } =
   await import("../../src/db/repositories/api-keys");
@@ -48,12 +51,26 @@ const { requireProxyApiKey } =
 const { proxyRoutes, flushProxyUsage } =
   await import("../../src/http/routes/proxy");
 await migrate(db, { migrationsFolder: "./drizzle/migrations" });
-const app = new Hono().use("*", requireProxyApiKey).route("/", proxyRoutes);
+const app = new Hono()
+  .use("*", requireProxyApiKey)
+  .route("/", proxyRoutes)
+  .route("/api/limits", createLimitsRoutes(db));
 const store = bindingStoreFor(db);
 let key: Awaited<ReturnType<typeof createApiKey>>;
 const calls: string[] = [];
 const message = () =>
   Response.json({ type: "message", usage: { input_tokens: 6000 } });
+const limits =
+  (name: string, utilization = "0.99") =>
+  () =>
+    Response.json(
+      { type: "message" },
+      {
+        headers: {
+          [`anthropic-ratelimit-unified-${name}-utilization`]: utilization,
+        },
+      }
+    );
 let respond: (init: RequestInit) => Response | Promise<Response>;
 globalThis.fetch = (async (_url, init) => {
   calls.push(
@@ -72,7 +89,9 @@ beforeEach(async () => {
   await db.delete(conversationBindings);
   await db.delete(apiKeys);
   await db.delete(providerAccounts);
-  advance(1);
+  await db.delete(routingSettings);
+  // Expire the previous scenario's burst and give each seat a new quota identity.
+  advance(31);
   const now = Date.now();
   for (const id of ["a", "b", "c", "d", "off"]) {
     await db.insert(providerAccounts).values({
@@ -81,6 +100,7 @@ beforeEach(async () => {
       isPrimary: id === "a" || id === "c",
       enabled: id !== "off",
       accessToken: id,
+      accountId: `${id}-${now}`,
       createdAt: now,
       updatedAt: now,
       expiresAt: now + 24 * 3_600_000,
@@ -93,6 +113,18 @@ beforeEach(async () => {
 
 const pin = (...accountScopes: string[]) =>
   updateApiKey(db, key.id, { ...key, accountScopes });
+const routed = async (session: string, model = "claude-sonnet") => {
+  const response = await app.request(
+    `/api/limits?session=${session}&model=${model}`,
+    {
+      headers: { authorization: `Bearer ${key.key}` },
+    }
+  );
+  const { accounts } = (await response.json()) as {
+    accounts: { id: string; routed: boolean }[];
+  };
+  return accounts.find((account) => account.routed)?.id;
+};
 const post = (path: string, headers: Record<string, string>, body: object) =>
   app.request(path, {
     method: "POST",
@@ -282,9 +314,78 @@ test("a pin edit during concurrent binding creation wins before either request i
   expect(await db.select().from(conversationBindings)).toMatchObject([
     { providerAccountId: "b" },
   ]);
+  await pin();
+  expect(await routed("new")).toBe("a");
+});
+
+test("overlapping first turns reserve one seat per conversation; estimates observe without consuming", async () => {
+  const gate = holdCreate();
+  const first = Promise.all([claude(), claude()]);
+  await gate.started;
+  try {
+    expect(await routed("second")).toBe("b");
+    expect(await routed("second")).toBe("b");
+    await claude("second");
+  } finally {
+    gate.release();
+  }
+  await first;
+  await claude("third");
+  expect(calls).toEqual(["b", "a", "a", "a"]);
+});
+
+test("pre-existing and headerless Claude histories use the legacy seat while new sessions spread", async () => {
+  await claude("fresh");
+  const turn = { role: "user", content: "hello" };
+  await claude(
+    "legacy",
+    {},
+    { messages: [turn, { role: "assistant", content: "reply" }, turn] }
+  );
+  await claude("");
+  await claude("next");
+  expect(calls).toEqual(["a", "a", "a", "b"]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(3);
+});
+
+test("Smart keeps healthy idle conversations and moves at a cheap point only after leaving the best tier", async () => {
+  await claude();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  advance(61);
+  expect(await routed("thread")).toBe("a");
+  respond = limits("5h", "0.98");
+  await claude();
+  respond = message;
+  await claude();
+  advance(61);
+  expect(await routed("thread")).toBe("b");
+  await claude();
+  expect(calls).toEqual(["a", "a", "a", "b"]);
+});
+
+test("settings steer only eligible seats and never force an exhausted model window", async () => {
+  respond = limits("7d_oi", "1");
+  await claude();
+  respond = message;
+  expect(await routed("next")).toBe("b");
+  await patchRoutingSettings(db, "claude", { pooling: false });
+  expect(await routed("next")).toBe("a");
+  await patchRoutingSettings(db, "claude", {
+    pooling: true,
+    forcePrimary: true,
+  });
+  expect(await routed("next")).toBe("a");
+  await claude("next");
+  expect(await routed("scoped", "claude-fable")).toBe("b");
+  await claude("scoped", {}, { model: "anthropic/claude-fable" });
+  await pin("b", "off");
+  expect(await routed("pinned")).toBe("b");
+  await claude("pinned");
+  expect(calls).toEqual(["a", "a", "b", "b"]);
 });
 
 test("a primary change during an idle move serves the source until the winner commits", async () => {
+  await patchRoutingSettings(db, "claude", { pooling: false });
   await claude();
   await store.flush();
   await setPrimaryProviderAccount(db, "b", Date.now());
@@ -330,6 +431,7 @@ test("a rejected Claude sign-in forces the next bound turn onto an eligible acco
 });
 
 test("only a matching tool-bearing main turn can spend the idle opportunity", async () => {
+  await patchRoutingSettings(db, "claude", { pooling: false });
   const turn = (body = {}, headers = {}) =>
     send(
       "/anthropic/v1/messages",
@@ -354,6 +456,7 @@ test("only a matching tool-bearing main turn can spend the idle opportunity", as
 test.each(["json", "sse"])(
   "only a matching post-compaction main uses the %s marker",
   async (transport) => {
+    await patchRoutingSettings(db, "claude", { forcePrimary: true });
     const block = { type: "compaction", content: "summary" };
     const usage = {
       iterations: [
@@ -401,15 +504,6 @@ test.each(["json", "sse"])(
 
 test("a compaction header alone cannot move a warm thread; idle handoffs respect scoped capacity", async () => {
   const hint = { "x-claude-code-context-compacted": "manual" };
-  const limits = (name: string) => () =>
-    Response.json(
-      { type: "message" },
-      {
-        headers: {
-          [`anthropic-ratelimit-unified-${name}-utilization`]: "0.99",
-        },
-      }
-    );
   respond = limits("5h");
   await claude();
   await setPrimaryProviderAccount(db, "b", Date.now());
@@ -425,6 +519,7 @@ test("a compaction header alone cannot move a warm thread; idle handoffs respect
 });
 
 test("a successful matching turn during dwell consumes the marker even without a move", async () => {
+  await patchRoutingSettings(db, "claude", { forcePrimary: true });
   const block = { type: "compaction", content: "summary" };
   respond = () =>
     Response.json({
@@ -490,6 +585,9 @@ test("a failed binding flush makes cold Codex history retryable while known owne
   expect(await response.json()).toMatchObject({
     error: { type: "routing_changed" },
   });
+  expect(
+    await headerlessCodex(sealed, { "x-opencode-parent-session-id": "cold" })
+  ).toBe(503);
   expect(await codex("warm", history)).toBe(200);
   expect(calls).toEqual(["c", "c", "c"]);
 });
@@ -502,6 +600,43 @@ test("a plaintext side call cannot reassign a deleted owner's sealed history", a
   expect(await codex("thread", history)).toBe(409);
   expect(await codex("fresh")).toBe(200);
   expect(calls).toEqual(["c", "d"]);
+});
+
+test("a copied Codex checkpoint follows its known parent and cannot escape a repin", async () => {
+  await pin("d");
+  await codex("parent");
+  await pin();
+  const history = {
+    input: [{ type: "compaction", encrypted_content: "opaque" }],
+  };
+  const parent = { "x-opencode-parent-session-id": "parent" };
+  await codex("copy", history, parent);
+  await pin("c");
+  expect(await codex("fork", history, parent)).toBe(409);
+  expect(calls).toEqual(["d", "d"]);
+});
+
+test("a proven staged model beats exploration until exhausted, without claiming access to another model", async () => {
+  await pin("d");
+  const completed = (used: string) => () =>
+    Response.json(
+      { status: "completed" },
+      {
+        headers: {
+          "x-codex-secondary-used-percent": used,
+          "x-codex-secondary-window-minutes": "10080",
+        },
+      }
+    );
+  respond = completed("91");
+  await codex("learn");
+  await pin();
+  expect(await routed("other", "openai/other")).toBe("c");
+  expect(await routed("new", "openai/staged")).toBe("d");
+  respond = completed("100");
+  await codex("new");
+  await codex("fresh");
+  expect(calls).toEqual(["d", "d", "c"]);
 });
 
 const denial = () =>
@@ -531,9 +666,11 @@ test("a failed stream does not establish model access; a completed JSON response
   expect(calls).toEqual(["d", "c", "d", "d"]);
 });
 test("a portable denied first turn can be retried by the client; model evidence never moves legacy history", async () => {
+  respond = () => Response.json({ status: "completed" });
+  await codex("ordinary", { model: "existing" });
   respond = denial;
   expect(await codex("first")).toBe(400);
-  expect(calls).toEqual(["c"]);
+  expect(calls).toEqual(["c", "c"]);
   respond = () =>
     stream({ type: "response.completed", response: { status: "completed" } });
   await codex("first");
@@ -541,7 +678,7 @@ test("a portable denied first turn can be retried by the client; model evidence 
   await codex("new");
   await codex("legacy", { previous_response_id: "old" });
   await codex("different-model", { model: "not-staged" });
-  expect(calls).toEqual(["c", "d", "d", "c", "c"]);
+  expect(calls).toEqual(["c", "c", "d", "d", "c", "c"]);
 });
 
 test("a concurrent first turn prevents a model denial from displacing the owner", async () => {

@@ -1,9 +1,7 @@
 import type { Database } from "../../db";
-import type {
-  Binding,
-  MoveCause,
-} from "../../db/repositories/conversation-bindings";
+import type { MoveCause } from "../../db/repositories/conversation-bindings";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
+import type { RoutingSettings } from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
 import { getCachedProviderAccountQuota } from "../providers/provider-account-tracking";
 import {
@@ -13,40 +11,47 @@ import {
 } from "../providers/provider-service";
 import type { BindingState } from "./binding-store";
 import { codexModelAccessFor } from "./codex";
-import { quotaView } from "./placement";
+import {
+  PlacementBurst,
+  type PlacementCandidate,
+  quotaView,
+  smartOrder,
+} from "./placement";
 
 const IDLE_MS = 60 * 60_000;
 const DWELL_MS = 10 * 60_000;
 
-const acceptsHandoff = (
-  account: ProviderAccountRecord,
-  model: string,
-  now: number
-) => {
-  const { tier } = quotaView(
-    getCachedProviderAccountQuota(account),
-    model,
-    now
-  );
-  return tier === "a" || tier === "b";
+const bursts = new WeakMap<Database, PlacementBurst>();
+export const placementBurstFor = (database: Database) => {
+  let burst = bursts.get(database);
+  if (!burst) {
+    burst = new PlacementBurst();
+    bursts.set(database, burst);
+  }
+  return burst;
 };
+
+const acceptsHandoff = ({ quota }: PlacementCandidate) =>
+  quota.tier === "a" || quota.tier === "b";
 
 export type Placement = {
   account: ProviderAccountRecord | null;
   cause?: MoveCause;
   blocked?: "owner" | "model" | "frozen";
+  fresh?: PlacementCandidate;
 };
 
 type PlacementInput = {
   provider: Provider;
   model: string;
   pool: RoutingPool;
+  settings: RoutingSettings;
   now: number;
   state?: BindingState | null;
   historyOwnerId?: string | null;
   main?: boolean;
   compacted?: boolean;
-  forkParent?: Binding | null;
+  forkParent?: BindingState | null;
   portable?: boolean;
   rejectedFirstTurn?: boolean;
 };
@@ -57,7 +62,7 @@ export const choosePlacement = (
   database: Database,
   input: PlacementInput
 ): Placement => {
-  const { provider, pool, state, model, now } = input;
+  const { provider, pool, state, model, now, settings, forkParent } = input;
   const binding = state?.binding;
   const accounts = eligibleAccounts(pool, now);
   const ownerId = binding?.providerAccountId ?? input.historyOwnerId;
@@ -79,62 +84,99 @@ export const choosePlacement = (
       return current ? modelBlocked : ownerBlocked;
   }
   if (codex && !portable) {
-    if (state?.status === "frozen") return { account: null, blocked: "frozen" };
-    // An unrecognized history may predate bindings. Only the legacy route
-    // can plausibly own its seals; evidence for a different seat is irrelevant.
+    if (state?.status === "frozen" || forkParent?.status === "frozen")
+      return { account: null, blocked: "frozen" };
+    if (forkParent && forkParent.status !== "settled") return ownerBlocked;
+    // A copied history can carry its parent's seals. Without a known parent,
+    // only the legacy route can plausibly own an unrecognized history.
     const legacy = pool.pinned
       ? selectRoutedAccount(pool.accounts)
       : pool.accounts.find((account) => account.isPrimary);
-    const account = accounts.find((candidate) => candidate.id === legacy?.id);
+    const inheritedId = forkParent?.binding?.providerAccountId ?? legacy?.id;
+    const account = accounts.find((candidate) => candidate.id === inheritedId);
     if (!account) return accounts.length ? ownerBlocked : { account: null };
     return access(account) === "denied" ? modelBlocked : { account };
   }
 
+  if (!codex && current && !binding) return { account: current };
   const preferred = accounts[0];
   if (!preferred) return { account: null };
-  if (current && !codex) {
-    if (
-      !binding ||
-      state?.status !== "settled" ||
-      input.main === false ||
-      current === preferred ||
-      now - binding.boundAt < DWELL_MS
-    )
-      return { account: current };
+  const boundClaude = !codex && current;
+  if (boundClaude && binding) {
     const idle =
       binding.lastMainAt !== null && now - binding.lastMainAt >= IDLE_MS;
-    if (!(idle || input.compacted) || !acceptsHandoff(preferred, model, now))
-      return { account: current };
-    return {
-      account: preferred,
-      cause: input.compacted ? "compaction" : "idle",
-    };
+    if (
+      state?.status !== "settled" ||
+      input.main === false ||
+      (!idle && !input.compacted) ||
+      now - binding.boundAt < DWELL_MS
+    )
+      return { account: boundClaude };
   }
 
-  const parent = input.forkParent;
+  const seats = accounts
+    .map((account) => ({
+      account,
+      id: account.id,
+      quota: quotaView(getCachedProviderAccountQuota(account), model, now),
+      ...(codex && { access: access(account) }),
+    }))
+    .filter((seat) => seat.access !== "denied");
+  const first = seats[0];
+  if (!first) return modelBlocked;
+  const parent = forkParent?.status === "settled" ? forkParent.binding : null;
   if (
     !binding &&
     !codex &&
     parent?.lastMainAt != null &&
     now - parent.lastMainAt < IDLE_MS
   ) {
-    const warm = accounts.find(
-      (account) => account.id === parent.providerAccountId
-    );
-    if (warm && acceptsHandoff(warm, model, now)) return { account: warm };
+    const warm = seats.find((seat) => seat.id === parent.providerAccountId);
+    if (warm && acceptsHandoff(warm)) return { account: warm.account };
   }
-  const available = codex
-    ? accounts.filter((account) => access(account) !== "denied")
-    : accounts;
-  const supported = codex
-    ? available.find((account) => access(account) === "supported")
-    : null;
-  const target =
-    available.find((account) => account.id === state?.targetId) ??
-    supported ??
-    available[0];
-  if (!target) return modelBlocked;
-  return binding
-    ? { account: target, cause: "hard_override" }
-    : { account: target };
+  if (!binding && !portable) return { account: preferred };
+
+  const pending = seats.find(({ id }) => id === state?.targetId);
+  if (pending) return { account: pending.account };
+
+  // Background reconciliation and provisional choices ignore local bursts.
+  const burst =
+    settings.pooling && (state === null || state?.status === "settled")
+      ? placementBurstFor(database).snapshot(now, model)
+      : null;
+  const forced =
+    settings.forcePrimary &&
+    first.account === preferred &&
+    (!!boundClaude || !first.quota.exhausted);
+  const smart = settings.pooling && !forced;
+  let target = first;
+  if (smart) {
+    target =
+      smartOrder(seats, {
+        preferredId: preferred.id,
+        fresh: !binding || !!input.rejectedFirstTurn,
+        burst,
+      })[0] ?? first;
+  } else if (codex && !forced) {
+    target = seats.find(({ access }) => access === "supported") ?? first;
+  }
+  if (boundClaude) {
+    const source = seats.find((seat) => seat.account === boundClaude);
+    if (
+      target.account === boundClaude ||
+      !acceptsHandoff(target) ||
+      (smart && source?.quota.tier === target.quota.tier)
+    )
+      return { account: boundClaude };
+    return {
+      account: target.account,
+      cause: input.compacted ? "compaction" : "idle",
+    };
+  }
+
+  if (binding) return { account: target.account, cause: "hard_override" };
+  return {
+    account: target.account,
+    ...(burst && { fresh: target }),
+  };
 };
