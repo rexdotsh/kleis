@@ -159,7 +159,7 @@ const usageLimits = (
         : null;
     if (!rejected && claimedReset === null) return { rejected, blockers: [] };
     if (scope) blockers.push({ scope, resetsAt: claimedReset });
-    if (!claim && !unrelated && !blockers.length) {
+    if (!claim && !unrelated && !blockers.length && unifiedReset !== null) {
       blockers.push({
         scope: { kind: "exact", model },
         resetsAt: unifiedReset,
@@ -288,7 +288,14 @@ export const createUsageLimitResponse = (input: {
           },
         };
   const headers = createProxyResponseHeaders(input.headers ?? {});
+  // Claude's SDK checks the veto before the 429 status, even with Retry-After.
+  const retry = headers.get("x-should-retry")?.toLowerCase();
   clearRetryHeaders(headers);
+  if (
+    input.provider === "claude" &&
+    (retry === "false" || (!fail && retry === "true"))
+  )
+    headers.set("x-should-retry", retry);
   let retryAt = reset;
   if (!fail && retryAt === null && input.provider === "claude") {
     // Back off even on a bare rejection without inventing a model reset.
@@ -307,54 +314,71 @@ export const createUsageLimitResponse = (input: {
 
 // The log-safe error fields drop unknown codes. A conflicting billing or
 // throttle code must still veto replay, even alongside a recognized type.
-const quotaError = (input: UsageLimitInput, rejected: boolean) => {
+const isQuotaError = (input: UsageLimitInput, rejected: boolean): boolean => {
   const { errorPayload: payload, provider, response } = input;
-  if (!isObjectRecord(payload) || !isObjectRecord(payload.error)) return null;
+  if (!isObjectRecord(payload) || !isObjectRecord(payload.error)) return false;
   const { error } = payload;
   const details = getObjectProperty(error, "details");
-  const usage = "usage_limit_reached";
-  const credits = "extra_usage_out_of_credits";
   if (
     (payload.type !== undefined && payload.type !== "error") ||
-    (error.type != null &&
-      error.type !== "rate_limit_error" &&
-      error.type !== usage) ||
     (error.message !== undefined && typeof error.message !== "string") ||
     (error.details != null && !details) ||
     response.bodyUsed ||
     response.body?.locked ||
     response.headers.get("x-should-retry")?.toLowerCase() === "false"
   )
-    return null;
+    return false;
 
-  for (const code of [
-    error.code,
-    payload.code,
-    error.error_code,
-    details?.error_code,
-    details?.code,
-  ]) {
-    if (code == null || code === usage) continue;
-    if (provider !== "claude" || code !== credits) return null;
-  }
-  if (provider === "claude") {
-    const reason = response.headers.get(
-      "anthropic-ratelimit-unified-overage-disabled-reason"
+  const codes = [error.code, payload.code, error.error_code, details?.code];
+  if (provider === "codex") {
+    const usage = "usage_limit_reached";
+    return (
+      (error.type == null ||
+        error.type === "rate_limit_error" ||
+        error.type === usage) &&
+      (error.type === usage || error.code === usage) &&
+      [...codes, details?.error_code].every(
+        (code) => code == null || code === usage
+      )
     );
-    if (reason === "fetch_error" || reason === "org_level_disabled_until")
-      return null;
-    if (details?.error_code === credits || error.code === credits)
-      return "credits";
-    if (rejected && error.type === "rate_limit_error") return "usage";
   }
-  return error.type === usage || error.code === usage ? "usage" : null;
+  if (
+    !rejected ||
+    error.type !== "rate_limit_error" ||
+    codes.some((code) => code != null)
+  )
+    return false;
+
+  const header = (name: string) =>
+    response.headers.get(`anthropic-ratelimit-unified-${name}`);
+  const claim = header("representative-claim")?.trim();
+  const overage = header("overage-status");
+  const reason = header("overage-disabled-reason");
+  // Disabled credits can accompany a plan limit. Spend caps, lookup failures
+  // and a credit balance alone don't establish which plan window refused us.
+  if (
+    (overage && overage !== "rejected") ||
+    header("overage-in-use") === "true" ||
+    header("overage-daily-cap-paused") === "true"
+  )
+    return false;
+  if (!claim) return !reason && !overage && details?.error_code == null;
+  return (
+    limitAppliesToModel(claudeWindowScope(claim), input.model) &&
+    (reason === null ||
+      reason === "org_level_disabled" ||
+      reason === "overage_not_provisioned" ||
+      reason === "out_of_credits") &&
+    (details?.error_code == null ||
+      details.error_code === "extra_usage_out_of_credits")
+  );
 };
 
 // Only call for upstream HTTP responses, before sending anything downstream.
 export const classifyUsageLimit = (
   input: UsageLimitInput
 ): UsageLimitClassification => {
-  const { response, provider, errorPayload, model } = input;
+  const { response, provider, errorPayload } = input;
   if (response.status !== 429) return { kind: "other" };
   if (
     provider === "claude" &&
@@ -370,10 +394,7 @@ export const classifyUsageLimit = (
     latestReset(blockers.map((block) => block.resetsAt)) ?? fallback ?? null;
   const rewrite = rejected || blockers.length ? { ...fields, resetsAt } : null;
   if (errorPayload == null) return { kind: "unreadable", rewrite };
-  const evidence = quotaError(input, rejected);
-  if (evidence === "credits" && !blockers.length)
-    blockers.push({ scope: { kind: "exact", model }, resetsAt: null });
-  if (blockers.length && evidence)
+  if (blockers.length && isQuotaError(input, rejected))
     return { kind: "exhausted", blockers, resetsAt, rewrite };
   return { kind: rewrite ? "wait-only" : "throttle", rewrite };
 };

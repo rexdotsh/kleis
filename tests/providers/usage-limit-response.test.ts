@@ -8,7 +8,18 @@ import {
 const now = Date.parse("2026-10-19T00:00:00Z");
 const later = (seconds: number) => String(now / 1000 + seconds);
 const rejected = { "anthropic-ratelimit-unified-status": "rejected" };
-const veto = { "x-should-retry": "false" };
+// Weekly refusal headers: https://github.com/anthropics/claude-code/issues/103820
+const weekly = {
+  ...rejected,
+  "anthropic-ratelimit-unified-representative-claim": "seven_day",
+  "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled",
+  "anthropic-ratelimit-unified-overage-status": "rejected",
+  "anthropic-ratelimit-unified-7d-utilization": "1.0",
+  "anthropic-ratelimit-unified-7d-reset": later(56482),
+  "anthropic-ratelimit-unified-reset": later(56482),
+  "retry-after": "56482",
+  "x-should-retry": "true",
+};
 const rate = { type: "rate_limit_error" };
 const rateError = { error: rate };
 const usage = { type: "usage_limit_reached" };
@@ -45,8 +56,6 @@ test("a client wait alone cannot justify replaying an unreadable or ambiguous re
     { error: [] },
     { error: { type: "unknown" } },
     { error: { ...rate, message: {} } },
-    { error: { ...rate, details: { error_code: "spend_limit_reached" } } },
-    { error: { ...rate, code: "extra_usage_fetch_error" } },
   ]) {
     const input = refusal("claude", payload, {
       ...rejected,
@@ -69,15 +78,9 @@ test("a throttle, conflicting code or retry veto stays off the replay path even 
   };
   for (const input of [
     refusal("claude", rateError, claim),
-    refusal("claude", rateError, { ...rejected, ...veto }),
     refusal("codex", { error: { ...rate, code: "rate_limit_exceeded" } }, full),
-    refusal(
-      "codex",
-      { error: { ...usage, code: "spend_limit_reached" } },
-      full
-    ),
     refusal("codex", { error: { ...usage, code: "insufficient_quota" } }, full),
-    refusal("codex", { error: usage }, { ...full, ...veto }),
+    refusal("codex", { error: usage }, { ...full, "x-should-retry": "false" }),
     refusal("codex", { response: { error: usage } }, full),
   ])
     expect(classifyUsageLimit(input).kind).toBe("wait-only");
@@ -91,7 +94,52 @@ test("only HTTP 429s can establish exhaustion and long retry hints are not proof
   expect(classifyUsageLimit(input).kind).toBe("throttle");
 });
 
-test("required Claude extra usage wins over rejection; depleted credits can recover without a known reset", () => {
+test("Claude keeps retry vetoes in both modes and positive hints only in wait mode", () => {
+  for (const [mode, retry, expected] of [
+    ["wait", "true", "true"],
+    ["wait", "false", "false"],
+    ["fail", "false", "false"],
+    ["fail", "true", null],
+  ] as const) {
+    const input = refusal("claude", rateError, {
+      ...weekly,
+      "x-should-retry": retry,
+    });
+    const decision = classifyUsageLimit(input);
+    expect(decision.kind).toBe(retry === "true" ? "exhausted" : "wait-only");
+    const response = rewriteUsageLimitResponse({ ...input, mode }, decision);
+    expect(response?.headers.get("x-should-retry")).toBe(expected);
+    expect(response?.headers.get("retry-after")).toBe(
+      mode === "wait" ? "56482" : null
+    );
+  }
+});
+
+test("Claude billing conflicts veto replay even alongside a full plan window", () => {
+  // https://platform.claude.com/docs/en/api/rate-limits#reaching-your-spend-cap
+  const details = { error_code: "enforced_spend_limit_reached" };
+  const cap = refusal("claude", { error: { ...rate, details } }, weekly);
+  expect(classifyUsageLimit(cap).kind).toBe("wait-only");
+  for (const [key, value] of [
+    ["overage-disabled-reason", "org_spend_cap_reached"],
+    ["overage-disabled-reason", "fetch_error"],
+    ["overage-disabled-reason", "unknown"],
+    ["representative-claim", "overage"],
+    ["overage-status", "allowed"],
+    ["overage-in-use", "true"],
+    ["overage-daily-cap-paused", "true"],
+  ] as const) {
+    const headers = {
+      ...weekly,
+      [`anthropic-ratelimit-unified-${key}`]: value,
+    };
+    expect(classifyUsageLimit(refusal("claude", rateError, headers)).kind).toBe(
+      "wait-only"
+    );
+  }
+});
+
+test("required Claude extra usage wins over rejection; depleted credits alone cannot authorize replay", () => {
   const required = { error: { ...rate, message: "Extra usage is required." } };
   const held = {
     ...rejected,
@@ -107,14 +155,19 @@ test("required Claude extra usage wins over rejection; depleted credits can reco
   const credits = {
     error: { ...rate, details: { error_code: "extra_usage_out_of_credits" } },
   };
-  const input = refusal("claude", credits, { "retry-after": "900" });
-  expect(classifyUsageLimit(input)).toMatchObject({
-    kind: "exhausted",
-    resetsAt: null,
-    blockers: [
-      { scope: { kind: "exact", model: "claude-opus-5" }, resetsAt: null },
-    ],
-  });
+  expect(classifyUsageLimit(refusal("claude", credits, {})).kind).toBe(
+    "throttle"
+  );
+  const unscoped = {
+    ...rejected,
+    "anthropic-ratelimit-unified-reset": later(3600),
+  };
+  expect(classifyUsageLimit(refusal("claude", credits, unscoped)).kind).toBe(
+    "wait-only"
+  );
+  expect(classifyUsageLimit(refusal("claude", rateError, rejected)).kind).toBe(
+    "wait-only"
+  );
 });
 
 test("Claude keeps shared and model resets separate and skips unrelated, unknown and rounded windows", () => {
