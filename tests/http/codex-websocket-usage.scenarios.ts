@@ -1,7 +1,7 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
-import { setCodexWebSocketConstructorForTests } from "../../src/providers/proxies/codex-websocket";
+import * as webSocket from "../../src/providers/proxies/codex-websocket";
 
 if (
   process.env.TURSO_CONNECTION_URL !== ":memory:" ||
@@ -36,7 +36,7 @@ await upsertProviderAccount(db, {
 });
 const app = new Hono().use("*", requireProxyApiKey).route("/", proxyRoutes);
 const request = (...frames: (Event | Record<string, unknown>)[]) => {
-  setCodexWebSocketConstructorForTests(
+  webSocket.setCodexWebSocketConstructorForTests(
     class extends EventTarget {
       constructor() {
         super();
@@ -112,6 +112,33 @@ test("a first-frame completion includes tokens in the current usage bucket", asy
     { requestCount: 1, successCount: 1, inputTokens: 7, outputTokens: 2 },
   ]);
   expect(rows[0]?.lastRequestAt).toBeGreaterThanOrEqual(startedAt);
+});
+
+test("a repeated stream termination cannot change the outcome or add tokens", async () => {
+  const relay = spyOn(webSocket, "tryProxyCodexWebSocket").mockImplementation(
+    async ({ onTokenUsage, onStreamEnd }) => {
+      for (const status of [200, 502]) {
+        onTokenUsage?.({
+          inputTokens: 7,
+          outputTokens: 2,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        });
+        onStreamEnd?.(status);
+      }
+      return new Response("data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+  );
+  try {
+    await (await request()).text();
+    expect(await recorded()).toMatchObject([
+      { requestCount: 1, successCount: 1, inputTokens: 7, outputTokens: 2 },
+    ]);
+  } finally {
+    relay.mockRestore();
+  }
 });
 
 test("a pending stream only counts when cancelled", async () => {
