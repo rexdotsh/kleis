@@ -106,23 +106,6 @@ type QuotaEntry = {
 };
 const cache = new Map<string, QuotaEntry>();
 
-// Live merges retain untouched meter objects. Updating the 5h reading must
-// not extend a reset-less weekly refusal on every response.
-const observed = new WeakMap<object, number>();
-export const meterObservedAt = (meter: object) => observed.get(meter);
-const markMeters = (data: TrackingData, at: number) => {
-  if (data.provider !== "claude" || !data.subscription) return;
-  const { fiveHour, sevenDay, modelWindows, limits } = data.subscription;
-  for (const meter of [
-    fiveHour,
-    sevenDay,
-    ...Object.values(modelWindows ?? {}),
-    ...(limits ?? []),
-  ]) {
-    if (meter && !observed.has(meter)) observed.set(meter, at);
-  }
-};
-
 const credentialBinding = (account: ProviderAccountRecord): string =>
   Bun.CryptoHasher.hash("sha256", account.accessToken, "hex");
 
@@ -681,7 +664,6 @@ const fetchProviderAccountQuota = async (
       if (claudeRateLimit.until > now) expiresAt = claudeRateLimit.until;
     }
     let quota = toQuota(result.data, result.errors, now, latest());
-    markMeters(quota.data, now);
     for (const { limits, observedAt } of result.live ?? []) {
       const selected = selectLiveLimitsForPoll(
         quota.data,
@@ -843,7 +825,6 @@ const restoreSnapshot = (
   }
   const baseMs = account.provider === "claude" ? CLAUDE_CACHE_MS : CACHE_MS;
   if (!cache.has(key)) {
-    markMeters(data, row.quotaFetchedAt ?? 0);
     cache.set(key, {
       // Restored limits count as fresh only for what is left of the usual
       // interval since they (or Claude's resets) were fetched, so normal
@@ -985,13 +966,11 @@ const mergeLiveLimits = (
 ): TrackingData => {
   if (limits.provider === "claude") {
     const base = previous?.provider === "claude" ? previous : undefined;
-    const data: ClaudeTrackingData = {
+    return {
       ...base,
       provider: "claude",
       subscription: mergeClaudeLiveLimits(base?.subscription, limits),
     };
-    markMeters(data, now);
-    return data;
   }
   const base = previous?.provider === "codex" ? previous : undefined;
   return {

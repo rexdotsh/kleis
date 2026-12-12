@@ -1,46 +1,91 @@
 import type { Database } from "../../db";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
-import type { UsageLimitClassification } from "../../providers/proxies/usage-limit-response";
+import type { RoutingSettings } from "../../db/repositories/routing-settings";
+import { limitAppliesToModel } from "../../providers/account-tracking/limit-scope";
+import type {
+  UsageLimitBlocker,
+  UsageLimitClassification,
+} from "../../providers/proxies/usage-limit-response";
 import { getCachedProviderAccountQuota } from "../providers/provider-account-tracking";
 import {
   eligibleAccounts,
   type RoutingPool,
 } from "../providers/provider-service";
-import {
-  placementBurstFor,
-  quotaView,
-  RECHECK_MS,
-  smartOrder,
-} from "./placement";
+import { placementBurstFor, quotaView, smartOrder } from "./placement";
 
-// Named Claude windows already live in the scoped quota cache. Refusals
-// without a meter (including exhausted extra credits) cover one model only.
-const rests = new Map<string, { at: number; until: number }>();
-const restKey = (account: ProviderAccountRecord, model: string) =>
-  JSON.stringify([account.id, account.accountId, account.createdAt, model]);
+const RECHECK_MS = 10_000;
+type Rest = UsageLimitBlocker & { until: number };
 
-export const observeClaudeQuota = (
+// A full subscription meter may still allow paid usage. Only a refused
+// request establishes a rest, independent of later polls and live readings.
+const rests = new Map<string, Map<string, Rest>>();
+const restKey = (account: ProviderAccountRecord) =>
+  JSON.stringify([account.id, account.accountId, account.createdAt]);
+
+const remember = <T>(
+  cache: Map<string, T>,
+  key: string,
+  value: T,
+  limit: number
+) => {
+  cache.delete(key);
+  const oldest = cache.keys().next();
+  if (cache.size >= limit && !oldest.done) cache.delete(oldest.value);
+  cache.set(key, value);
+};
+
+export const restClaudeAccount = (
   account: ProviderAccountRecord,
   model: string,
-  decision: UsageLimitClassification | null,
-  startedAt: number,
+  decision: Extract<UsageLimitClassification, { kind: "exhausted" }>,
   now: number
 ) => {
-  if (model.length > 200 || (!decision && !rests.size)) return;
-  const key = restKey(account, model);
-  const previous = rests.get(key);
-  if (!decision && previous && startedAt > previous.at) rests.delete(key);
-  if (decision?.kind !== "exhausted") return;
-  const exact = decision.blockers.find(({ scope }) => scope.kind === "exact");
-  if (!exact) return;
-  const until = Math.max(
-    previous?.until ?? 0,
-    exact.resetsAt ?? now + RECHECK_MS
-  );
-  rests.delete(key);
-  const oldest = rests.keys().next();
-  if (rests.size >= 512 && !oldest.done) rests.delete(oldest.value);
-  rests.set(key, { at: now, until });
+  const key = restKey(account);
+  const scopes = rests.get(key) ?? new Map<string, Rest>();
+  for (const [id, rest] of scopes) if (rest.until <= now) scopes.delete(id);
+  // A unified reset without a named window cannot block other models.
+  const blockers = [...decision.blockers];
+  if (decision.resetsAt && !blockers.some((block) => block.resetsAt !== null)) {
+    blockers.push({
+      scope: { kind: "exact", model },
+      resetsAt: decision.resetsAt,
+    });
+  }
+  for (const { scope, resetsAt } of blockers) {
+    if (scope.kind === "exact" && scope.model.length > 200) continue;
+    const id = JSON.stringify(scope);
+    const previous = scopes.get(id);
+    if (previous?.resetsAt && previous.resetsAt >= (resetsAt ?? 0)) continue;
+    remember(
+      scopes,
+      id,
+      { scope, resetsAt, until: resetsAt ?? now + RECHECK_MS },
+      32
+    );
+  }
+  remember(rests, key, scopes, 512);
+};
+
+export const claudeRest = (
+  account: ProviderAccountRecord,
+  model: string,
+  now: number
+) => {
+  if (!rests.size || account.provider !== "claude") return null;
+  const scopes = rests.get(restKey(account));
+  if (!scopes) return null;
+  let latest: Rest | null = null;
+  for (const rest of scopes.values()) {
+    const { scope, until } = rest;
+    if (until <= now) continue;
+    const applies =
+      scope.kind === "exact"
+        ? scope.model === model
+        : limitAppliesToModel(scope, model);
+    if (applies && (!latest || (rest.resetsAt ?? 0) > (latest.resetsAt ?? 0)))
+      latest = rest;
+  }
+  return latest;
 };
 
 export const quotaFor = (
@@ -52,10 +97,13 @@ export const quotaFor = (
     getCachedProviderAccountQuota(account),
     model,
     now,
-    rests.size && account.provider === "claude" && model.length <= 200
-      ? rests.get(restKey(account, model))?.until
-      : null
+    claudeRest(account, model, now)?.until
   );
+
+export const canFailover = (
+  settings: RoutingSettings,
+  source: ProviderAccountRecord
+) => settings.failover && !(settings.forcePrimary && source.isPrimary);
 
 const admissions = new Map<string, number>();
 
@@ -76,51 +124,62 @@ export const chooseFailover = (
     pool: RoutingPool;
     account: ProviderAccountRecord | null;
     pending: string | null;
-    failover: boolean;
+    settings: RoutingSettings;
   },
   model: string,
   attempted: readonly string[] = [],
   now = Date.now()
 ) => {
-  const { account: source, pool, pending, failover } = route;
-  if (!failover || !source || source.provider !== "claude") return null;
-  const accounts = eligibleAccounts(pool, now);
-  if (
-    !attempted.length &&
-    (accounts.length < 2 || !quotaFor(source, model, now).exhausted)
-  )
+  const { account: source, pool, pending, settings } = route;
+  if (!source || source.provider !== "claude" || !settings.failover)
     return null;
-  const seats = accounts.map((account) => ({
-    account,
-    id: account.id,
-    quota: quotaFor(account, model, now),
-  }));
-  if (attempted.filter((id) => id !== source.id).length < 2) {
-    const available = smartOrder(seats, {
-      preferredId: seats[0]?.id ?? null,
-      fresh: false,
-      burst: placementBurstFor(database).snapshot(now, model),
-    }).filter(
-      ({ id }) =>
-        id !== source.id &&
-        !attempted.includes(id) &&
-        (admissions.get(id) ?? 0) < 2
-    );
-    const next = available.find(({ id }) => id === pending) ?? available[0];
-    if (next) return { account: next.account, retryAt: null };
-  }
-
-  // A busy, untried or reset-less seat warrants a short recheck. Each seat
-  // with known blocks needs all its applicable windows to recover.
-  const recheck = now + RECHECK_MS;
+  const rest = claudeRest(source, model, now);
+  if (!attempted.length && !rest) return null;
+  if (!canFailover(settings, source))
+    return rest && { account: source, retryAt: rest.until };
+  const accounts = eligibleAccounts(pool, now);
+  if (!attempted.length && accounts.length < 2) return null;
+  const available = [];
   let retryAt = Infinity;
   let account = source;
-  for (const seat of seats) {
-    const at = seat.quota.recoveryAt ?? recheck;
-    if (at < retryAt) {
-      account = seat.account;
-      retryAt = at;
+  for (const seat of accounts) {
+    const block = seat === source ? rest : claudeRest(seat, model, now);
+    if (block) {
+      if (block.resetsAt !== null && block.resetsAt < retryAt) {
+        account = seat;
+        retryAt = block.resetsAt;
+      }
+      continue;
     }
+    const { id } = seat;
+    if (
+      id === source.id ||
+      attempted.includes(id) ||
+      (admissions.get(id) ?? 0) >= 2
+    )
+      continue;
+    available.push({
+      account: seat,
+      id,
+      quota: quotaView(getCachedProviderAccountQuota(seat), model, now),
+    });
   }
-  return { account, retryAt: seats.length ? retryAt : recheck };
+  if (
+    available.length &&
+    attempted.filter((id) => id !== source.id).length < 2
+  ) {
+    const next =
+      available.find(({ id }) => id === pending) ??
+      smartOrder(available, {
+        preferredId: accounts[0]?.id ?? null,
+        fresh: false,
+        burst: placementBurstFor(database).snapshot(now, model),
+      })[0] ??
+      available[0];
+    if (next) return { account: next.account, retryAt: null };
+  }
+  return {
+    account,
+    retryAt: Number.isFinite(retryAt) ? retryAt : now + RECHECK_MS,
+  };
 };
