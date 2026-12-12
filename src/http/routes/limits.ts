@@ -54,6 +54,18 @@ const scopeList = z.array(z.string());
 const scopes = (value: string | null) =>
   value === null ? null : scopeList.parse(JSON.parse(value));
 
+const allowsProvider = (value: string | null, provider: Provider) => {
+  if (value === null) return true;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return value === provider;
+  }
+  if (typeof parsed === "string") return parsed === provider;
+  return scopeList.safeParse(parsed).data?.includes(provider) ?? false;
+};
+
 // The admin list and limits read a single snapshot. Calling findRoutingPool
 // per binding would mix cached pins with newer permissions and add N+1 reads.
 export const scopedPool = (
@@ -62,12 +74,11 @@ export const scopedPool = (
   provider: Provider,
   now: number
 ): RoutingPool | null => {
-  const providers = scopes(key.providerScopeJson);
   const models = scopes(key.modelScopeJson);
   if (
     key.revokedAt !== null ||
     (key.expiresAt !== null && key.expiresAt <= now) ||
-    (providers && !providers.includes(provider)) ||
+    !allowsProvider(key.providerScopeJson, provider) ||
     (models && !models.some((model) => providerForModel(model) === provider))
   )
     return null;
