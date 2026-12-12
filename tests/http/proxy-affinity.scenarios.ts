@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeEach,
   expect,
   setSystemTime,
@@ -37,17 +38,23 @@ const anchor = createClient({ url: process.env.TURSO_CONNECTION_URL });
 afterAll(() => anchor.close());
 const { db } = await import("../../src/db");
 const {
-  apiKeys,
   providerAccounts,
   conversationBindings,
   bindingMoves,
   requestUsageBuckets,
   routingSettings,
 } = await import("../../src/db/schema");
-const { createApiKey, findActiveApiKeyByValue, updateApiKey } =
-  await import("../../src/db/repositories/api-keys");
+const {
+  createApiKey,
+  deleteRevokedApiKey,
+  findActiveApiKeyByValue,
+  listApiKeys,
+  revokeApiKey,
+  updateApiKey,
+} = await import("../../src/db/repositories/api-keys");
 const {
   deleteProviderAccount,
+  findProviderAccountById,
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
   markProviderAccountNeedsReauthorization,
@@ -87,13 +94,17 @@ globalThis.fetch = (async (_url, init) => {
 const advance = (minutes: number) =>
   setSystemTime(new Date(Date.now() + minutes * 60_000));
 
-beforeEach(async () => {
+afterEach(async () => {
   await flushProxyUsage();
   await store.flush();
-  await db.delete(requestUsageBuckets);
+  for (const { id } of await listApiKeys(db)) {
+    await revokeApiKey(db, id, Date.now());
+    await deleteRevokedApiKey(db, id);
+  }
+});
+
+beforeEach(async () => {
   await db.delete(bindingMoves);
-  await db.delete(conversationBindings);
-  await db.delete(apiKeys);
   await db.delete(providerAccounts);
   await db.delete(routingSettings);
   // Expire the previous scenario's burst and give each seat a new quota identity.
@@ -656,6 +667,7 @@ test("a plaintext side call cannot reassign a deleted owner's sealed history", a
   const history = { previous_response_id: "old" };
   await codex("thread", history);
   await deleteProviderAccount(db, "c");
+  expect(await findProviderAccountById(db, "c")).toBeNull();
   await codex("thread", { input: "write a title" });
   expect(await codex("thread", history)).toBe(409);
   expect(await codex("fresh")).toBe(200);
