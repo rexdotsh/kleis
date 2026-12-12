@@ -50,10 +50,7 @@ export const routeConversation = async (
   let pool = await readPool();
   const initial = state?.binding ?? null;
   const main = request !== null && classifyTurn(request, initial) === "main";
-  const compacted =
-    main &&
-    (request.contextCompacted ||
-      (initial != null && matchesMarker(request, initial)));
+  const compacted = main && initial !== null && matchesMarker(request, initial);
   const claim =
     request && provider === "codex"
       ? codexModelAccessFor(database).beginTurn(

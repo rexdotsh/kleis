@@ -7,9 +7,15 @@ import {
   test,
 } from "bun:test";
 import { createClient } from "@libsql/client";
+import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
-import { bindingStoreFor } from "../../src/domain/routing/binding-store";
+import { invalidateLookupCaches } from "../../src/db/lookup-cache";
+import { bindingIdForSession } from "../../src/domain/providers/conversation-request";
+import {
+  bindingStoreFor,
+  createBindingStore,
+} from "../../src/domain/routing/binding-store";
 import { namespaceCodexKey } from "../../src/providers/proxies/codex-proxy";
 
 if (
@@ -24,12 +30,13 @@ const anchor = createClient({ url: process.env.TURSO_CONNECTION_URL });
 afterAll(() => anchor.close());
 const { db } = await import("../../src/db");
 const {
+  apiKeys,
   providerAccounts,
   conversationBindings,
   bindingMoves,
   requestUsageBuckets,
 } = await import("../../src/db/schema");
-const { createApiKey, updateApiKey } =
+const { createApiKey, findActiveApiKeyByValue, updateApiKey } =
   await import("../../src/db/repositories/api-keys");
 const {
   deleteProviderAccount,
@@ -63,6 +70,7 @@ beforeEach(async () => {
   await db.delete(requestUsageBuckets);
   await db.delete(bindingMoves);
   await db.delete(conversationBindings);
+  await db.delete(apiKeys);
   await db.delete(providerAccounts);
   advance(1);
   const now = Date.now();
@@ -85,18 +93,22 @@ beforeEach(async () => {
 
 const pin = (...accountScopes: string[]) =>
   updateApiKey(db, key.id, { ...key, accountScopes });
-const send = async (
-  path: string,
-  headers: Record<string, string>,
-  body: object
-) => {
-  const response = await app.request(path, {
+const post = (path: string, headers: Record<string, string>, body: object) =>
+  app.request(path, {
     method: "POST",
     headers: { authorization: `Bearer ${key.key}`, ...headers },
     body: JSON.stringify(body),
   });
+const send = async (...args: Parameters<typeof post>) => {
+  const response = await post(...args);
   await response.text();
   return response.status;
+};
+const mainTurn = {
+  model: "claude-sonnet",
+  system: "instructions",
+  tools: [{ name: "lookup", input_schema: { type: "object" } }],
+  messages: [{ role: "user", content: "hello" }],
 };
 const claude = (session = "thread", headers = {}, body = {}) =>
   send(
@@ -106,11 +118,7 @@ const claude = (session = "thread", headers = {}, body = {}) =>
       "x-claude-code-request-class": "main",
       ...headers,
     },
-    {
-      model: "claude-sonnet",
-      messages: [{ role: "user", content: "hello" }],
-      ...body,
-    }
+    { ...mainTurn, ...body }
   );
 const codex = (session: string, body = {}, headers = {}) =>
   send(
@@ -176,7 +184,81 @@ test("warm turns use the in-memory binding and candidate pool without waiting fo
   ]);
 });
 
-test("a pin edit during concurrent binding creation wins before either request is forwarded", async () => {
+test("a cold process and subsequent warm turns keep the durable owner after a primary change", async () => {
+  const previous = createBindingStore(db);
+  await previous.create(
+    {
+      id: bindingIdForSession(key.id, "claude", "thread"),
+      apiKeyId: key.id,
+      provider: "claude",
+      providerAccountId: "a",
+      client: "claude-code",
+    },
+    (id) => id
+  );
+  await previous.shutdown();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await claude();
+  advance(0.1);
+  await claude();
+  expect(calls).toEqual(["a", "a"]);
+});
+
+test("a missing pin blocks every provider without a lookup per session until repaired", async () => {
+  await pin("b", "c");
+  // Another process deletes an account while this process has the old key.
+  await findActiveApiKeyByValue(db, key.key, Date.now());
+  await db.delete(providerAccounts).where(eq(providerAccounts.id, "b"));
+  const response = await post(
+    "/anthropic/v1/messages",
+    { "x-claude-code-session-id": "missing" },
+    mainTurn
+  );
+  expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({
+    error: { type: "account_scope_missing" },
+  });
+  const execute = spyOn(db.$client, "execute");
+  try {
+    expect(await codex("another")).toBe(403);
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    execute.mockRestore();
+  }
+  await pin("c");
+  expect(await claude()).toBe(200);
+  expect(calls).toEqual(["a"]);
+});
+
+test.each(["api_keys", "provider_accounts"])(
+  "persistent %s churn stops routing before an unstable credential is sent",
+  async (table) => {
+    const client = db.$client;
+    const execute = client.execute.bind(client);
+    let changes = 10;
+    client.execute = (async (
+      statement: Parameters<typeof client.execute>[0]
+    ) => {
+      const result = await execute(statement);
+      const sql = typeof statement === "string" ? statement : statement.sql;
+      if (sql.includes(`from "${table}"`) && changes-- > 0)
+        invalidateLookupCaches();
+      return result;
+    }) as typeof client.execute;
+    try {
+      const response = await post("/anthropic/v1/messages", {}, mainTurn);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({
+        error: { type: "routing_changed" },
+      });
+      expect(calls).toEqual([]);
+    } finally {
+      client.execute = execute;
+    }
+  }
+);
+
+const holdCreate = () => {
   const batch = db.$client.batch.bind(db.$client);
   const start = Promise.withResolvers<undefined>();
   const resume = Promise.withResolvers<undefined>();
@@ -186,14 +268,42 @@ test("a pin edit during concurrent binding creation wins before either request i
     await resume.promise;
     return batch(...args);
   };
+  return { started: start.promise, release: () => resume.resolve(undefined) };
+};
+
+test("a pin edit during concurrent binding creation wins before either request is forwarded", async () => {
+  const gate = holdCreate();
   const pending = Promise.all([claude(), claude()]);
-  await start.promise;
+  await gate.started;
   await pin("b");
-  resume.resolve(undefined);
+  gate.release();
   expect(await pending).toEqual([200, 200]);
   expect(calls).toEqual(["b", "b"]);
   expect(await db.select().from(conversationBindings)).toMatchObject([
     { providerAccountId: "b" },
+  ]);
+});
+
+test("a primary change during an idle move serves the source until the winner commits", async () => {
+  await claude();
+  await store.flush();
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  advance(61);
+  const gate = holdCreate();
+  const moving = claude();
+  await gate.started;
+  try {
+    await setPrimaryProviderAccount(db, "a", Date.now());
+    await claude();
+    expect(calls).toEqual(["a", "a"]);
+  } finally {
+    gate.release();
+  }
+  await moving;
+  await claude();
+  expect(calls).toEqual(["a", "a", "b", "b"]);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { cause: "idle", fromAccountId: "a", toAccountId: "b" },
   ]);
 });
 
@@ -220,27 +330,22 @@ test("a rejected Claude sign-in forces the next bound turn onto an eligible acco
 });
 
 test("only a matching tool-bearing main turn can spend the idle opportunity", async () => {
-  const turn = (body = {}) =>
+  const turn = (body = {}, headers = {}) =>
     send(
       "/anthropic/v1/messages",
-      { "x-opencode-session-id": "s" },
-      {
-        model: "claude-sonnet",
-        system: "instructions",
-        tools: [{ name: "lookup" }],
-        messages: [],
-        ...body,
-      }
+      { "x-opencode-session-id": "s", ...headers },
+      { ...mainTurn, ...body }
     );
   await turn();
   await setPrimaryProviderAccount(db, "b", Date.now());
   advance(61);
+  await turn({}, { "x-claude-code-request-class": "title" });
   await turn({ tools: [] });
   respond = () =>
     Response.json({ type: "message", usage: { input_tokens: 100 } });
   await turn({ system: "title" });
   await turn();
-  expect(calls).toEqual(["a", "a", "a", "b"]);
+  expect(calls).toEqual(["a", "a", "a", "a", "b"]);
   expect(await db.select().from(bindingMoves)).toMatchObject([
     { cause: "idle", contextTokens: 6000 },
   ]);
@@ -281,7 +386,11 @@ test.each(["json", "sse"])(
       { "x-claude-code-request-class": "title" },
       replay()
     );
-    await claude("thread", {}, replay("other"));
+    await claude(
+      "thread",
+      { "x-claude-code-context-compacted": "manual" },
+      replay("other")
+    );
     await claude("thread", {}, replay());
     await setPrimaryProviderAccount(db, "a", Date.now());
     advance(11);
@@ -290,7 +399,7 @@ test.each(["json", "sse"])(
   }
 );
 
-test("gateway handoffs respect dwell and scoped capacity without a paid pressure move", async () => {
+test("a compaction header alone cannot move a warm thread; idle handoffs respect scoped capacity", async () => {
   const hint = { "x-claude-code-context-compacted": "manual" };
   const limits = (name: string) => () =>
     Response.json(
@@ -304,14 +413,15 @@ test("gateway handoffs respect dwell and scoped capacity without a paid pressure
   respond = limits("5h");
   await claude();
   await setPrimaryProviderAccount(db, "b", Date.now());
-  await claude("thread", hint);
   advance(11);
-  await claude();
+  await claude("thread", hint);
   respond = limits("7d_oi");
   await claude("another");
-  await claude("thread", hint, { model: "claude-fable" });
-  await claude("thread", hint);
-  expect(calls).toEqual(["a", "a", "a", "b", "a", "b"]);
+  advance(61);
+  await claude("thread", {}, { model: "claude-fable" });
+  advance(61);
+  await claude();
+  expect(calls).toEqual(["a", "a", "b", "a", "b"]);
 });
 
 test("a successful matching turn during dwell consumes the marker even without a move", async () => {

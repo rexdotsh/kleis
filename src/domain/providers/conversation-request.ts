@@ -19,7 +19,6 @@ export type ConversationRequest = {
   systemHash: string | null;
   toolsHash: string;
   firstItemHash: string;
-  contextCompacted: boolean;
   compactionDigests: string[];
 };
 
@@ -200,11 +199,6 @@ export const readConversationRequest = (
           : items.find((item) => !isCodexInstructionItem(item))
         : items
     ),
-    contextCompacted:
-      turnHint === "main" &&
-      ["auto", "manual", "reactive"].includes(
-        headers.get("x-claude-code-context-compacted") ?? ""
-      ),
     compactionDigests: claude ? incomingCompactions(items) : [],
   };
 };

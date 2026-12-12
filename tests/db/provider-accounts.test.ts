@@ -10,7 +10,6 @@ import {
   listConfiguredProviders,
   listProviderAccounts,
   listProviderStatuses,
-  setPrimaryProviderAccount,
   setProviderAccountsEnabled,
   tryAcquireProviderAccountRefreshLock,
   updateProviderAccountTokens,
@@ -19,7 +18,8 @@ import {
 import { providerAccounts } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 import {
-  getRoutableProviderAccount,
+  findRoutingPool,
+  prepareRoutedAccount,
   refreshProviderAccount,
   refreshProviderAccountAfterAuthFailure,
 } from "../../src/domain/providers/provider-service";
@@ -538,14 +538,6 @@ describe("provider account enablement", () => {
     ).toBe(true);
     expect(await listConfiguredProviders(database)).toEqual(["codex"]);
     expect(await findPrimaryProviderAccount(database, "claude")).toBeNull();
-    expect(
-      await getRoutableProviderAccount(database, "claude", now)
-    ).toBeNull();
-    expect(
-      await getRoutableProviderAccount(database, "claude", now, {
-        allowedAccountIds: ["claude-secondary"],
-      })
-    ).toBeNull();
   });
 
   test("new accounts inherit disabled state and re-enabling restores routing", async () => {
@@ -571,54 +563,19 @@ describe("provider account enablement", () => {
     );
     expect(status.enabledAccountCount).toBe(3);
     expect(await listConfiguredProviders(database)).toContain("claude");
-    expect(
-      (await getRoutableProviderAccount(database, "claude", now + 1))?.id
-    ).toBe("claude-primary");
+    expect((await findPrimaryProviderAccount(database, "claude"))?.id).toBe(
+      "claude-primary"
+    );
     expect(await listProviderStatuses(database)).toContainEqual(status);
   });
 
-  test("applies account pins per provider and uses the primary elsewhere", async () => {
-    const now = Date.now();
-    const codexPinned = { allowedAccountIds: ["codex-primary"] };
-    expect(
-      (await getRoutableProviderAccount(database, "claude", now, codexPinned))
-        ?.id
-    ).toBe("claude-primary");
-    expect(
-      (await getRoutableProviderAccount(database, "codex", now, codexPinned))
-        ?.id
-    ).toBe("codex-primary");
-
-    await setPrimaryProviderAccount(database, "claude-secondary", now);
-    expect(
-      (await getRoutableProviderAccount(database, "claude", now, codexPinned))
-        ?.id
-    ).toBe("claude-secondary");
-
-    const claudePinned = { allowedAccountIds: ["claude-primary"] };
-    expect(
-      (await getRoutableProviderAccount(database, "claude", now, claudePinned))
-        ?.id
-    ).toBe("claude-primary");
-    expect(
-      (await getRoutableProviderAccount(database, "codex", now, claudePinned))
-        ?.id
-    ).toBe("codex-primary");
-  });
-
-  test("does not fall back to the primary when the pinned account is disabled", async () => {
-    const now = Date.now();
-    await database
-      .update(providerAccounts)
-      .set({ enabled: false })
-      .where(eq(providerAccounts.id, "claude-secondary"));
-
-    expect(
-      await getRoutableProviderAccount(database, "claude", now, {
-        allowedAccountIds: ["claude-secondary"],
-      })
-    ).toBeNull();
-  });
+  const preparePrimary = async (provider: "claude" | "codex") => {
+    const pool = await findRoutingPool(database, provider, null);
+    return prepareRoutedAccount(database, provider, Date.now(), {
+      pool,
+      account: pool.accounts.find((row) => row.isPrimary) ?? null,
+    });
+  };
 
   const expireInFourMinutes = (provider: "claude" | "codex") =>
     database
@@ -647,11 +604,7 @@ describe("provider account enablement", () => {
         });
       }) as typeof fetch;
 
-      const account = await getRoutableProviderAccount(
-        database,
-        provider,
-        Date.now()
-      );
+      const account = await preparePrimary(provider);
 
       expect(account?.accessToken).toBe(accessToken);
       expect(requested).toHaveLength(tokenRequests);
@@ -693,11 +646,7 @@ describe("provider account enablement", () => {
 
       try {
         for (let call = 0; call < 5; call++) {
-          const account = await getRoutableProviderAccount(
-            database,
-            "codex",
-            Date.now()
-          );
+          const account = await preparePrimary("codex");
           expect(account?.accessToken).toBe(accessToken);
         }
         expect(tokenRequests).toBe(1);
@@ -726,9 +675,9 @@ describe("provider account enablement", () => {
     globalThis.fetch = (() =>
       Promise.reject(new Error("unexpected refresh"))) as typeof fetch;
 
-    await expect(
-      getRoutableProviderAccount(database, "codex", Date.now())
-    ).rejects.toThrow("Codex account needs reauthorization");
+    await expect(preparePrimary("codex")).rejects.toThrow(
+      "Codex account needs reauthorization"
+    );
   });
 
   test("waits for a slow ordinary Codex refresh instead of returning 502", async () => {

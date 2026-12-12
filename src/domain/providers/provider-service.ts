@@ -3,7 +3,6 @@ import {
   addProviderAccount,
   extendProviderAccountRefreshLock,
   findProviderAccountById,
-  findProviderAccountsByIds,
   findProviderAccountsWithIdentity,
   hasActiveProviderAccountRefreshLock,
   isUniqueConstraintError,
@@ -847,39 +846,6 @@ const accountCache = createLookupCache<ProviderAccountRecord[]>(
   ROUTABLE_ACCOUNT_CACHE_TTL_MS
 );
 
-const normalizeAccountIds = (
-  accountIds: readonly string[] | null | undefined
-): string[] =>
-  Array.from(
-    new Set(
-      accountIds
-        ?.map((accountId) => accountId.trim())
-        .filter((accountId) => accountId.length > 0) ?? []
-    )
-  ).sort();
-
-// A key's account pins are per provider: only pins for this provider count,
-// enabled or not.
-export const findPinnedProviderAccounts = (
-  database: Database,
-  provider: Provider,
-  accountIds: readonly string[] | null | undefined
-): Promise<ProviderAccountRecord[]> => {
-  const ids = normalizeAccountIds(accountIds);
-  if (!ids.length) {
-    return Promise.resolve([]);
-  }
-  return accountCache.get(
-    database,
-    `pinned:${provider}:${JSON.stringify(ids)}`,
-    async () => {
-      const rows = await findProviderAccountsByIds(database, ids);
-      if (rows.length !== ids.length) throw new Error("Missing pinned account");
-      return rows.filter((candidate) => candidate.provider === provider);
-    }
-  );
-};
-
 export type RoutingPool = {
   pinned: boolean;
   accounts: readonly ProviderAccountRecord[];
@@ -890,16 +856,21 @@ export const findRoutingPool = async (
   provider: Provider,
   allowedAccountIds: readonly string[] | null | undefined
 ): Promise<RoutingPool> => {
-  const pinned = await findPinnedProviderAccounts(
-    database,
-    provider,
-    allowedAccountIds
+  const accounts = await accountCache.get(database, "all", () =>
+    listProviderAccounts(database)
   );
-  if (pinned.length) return { pinned: true, accounts: pinned };
-  const accounts = await accountCache.get(database, provider, () =>
-    listProviderAccounts(database, provider)
-  );
-  return { pinned: false, accounts };
+  if (allowedAccountIds?.length) {
+    const ids = new Set(allowedAccountIds);
+    const pins = accounts.filter((account) => ids.has(account.id));
+    // Pins apply per provider, but a deleted pin's provider is unknown.
+    if (pins.length !== ids.size) return { pinned: true, accounts: [] };
+    const scoped = pins.filter((account) => account.provider === provider);
+    if (scoped.length) return { pinned: true, accounts: scoped };
+  }
+  return {
+    pinned: false,
+    accounts: accounts.filter((account) => account.provider === provider),
+  };
 };
 
 const needsReauthorization = (account: ProviderAccountRecord, now: number) =>
@@ -911,39 +882,21 @@ export const eligibleAccounts = (pool: RoutingPool, now: number) =>
     (account) => account.enabled && !needsReauthorization(account, now)
   );
 
-export const findRoutingCandidates = async (
-  database: Database,
-  provider: Provider,
-  allowedAccountIds: readonly string[] | null | undefined
-): Promise<readonly ProviderAccountRecord[]> => {
-  const pool = await findRoutingPool(database, provider, allowedAccountIds);
-  return pool.pinned
-    ? pool.accounts
-    : pool.accounts.filter((account) => account.isPrimary && account.enabled);
-};
-
 export const selectRoutedAccount = (
   candidates: readonly ProviderAccountRecord[]
 ): ProviderAccountRecord | null =>
   candidates.find((candidate) => candidate.enabled) ?? null;
 
-export const getRoutableProviderAccount = async (
+export const prepareRoutedAccount = async (
   database: Database,
   provider: Provider,
   now: number,
-  input?:
-    | { allowedAccountIds?: readonly string[] | null }
-    | { pool: RoutingPool; account: ProviderAccountRecord | null }
+  selection: { pool: RoutingPool; account: ProviderAccountRecord | null }
 ): Promise<ProviderAccountRecord | null> => {
-  const pool =
-    input && "pool" in input
-      ? input.pool
-      : await findRoutingPool(database, provider, input?.allowedAccountIds);
-  const account =
-    input && "account" in input
-      ? pool.accounts.find((row) => row.id === input.account?.id)
-      : eligibleAccounts(pool, now)[0];
-  const candidate = account ?? selectRoutedAccount(pool.accounts);
+  const account = selection.pool.accounts.find(
+    (row) => row.id === selection.account?.id
+  );
+  const candidate = account ?? selectRoutedAccount(selection.pool.accounts);
   if (!candidate?.enabled || candidate.provider !== provider) return null;
   if (candidate.provider === "claude" && needsReauthorization(candidate, now)) {
     await flagClaudeReauthorization(database, candidate);
