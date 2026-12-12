@@ -1,5 +1,6 @@
 import type { Database } from "../../db";
 import type { Binding } from "../../db/repositories/conversation-bindings";
+import { getRoutingSettings } from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
 import type { TokenUsage } from "../../usage/token-usage";
 import { promptTokens } from "../../usage/prompt-cache";
@@ -15,7 +16,11 @@ import {
 } from "../providers/provider-service";
 import { bindingStoreFor } from "./binding-store";
 import { codexModelAccessFor } from "./codex";
-import { choosePlacement, type Placement } from "./route-plan";
+import {
+  choosePlacement,
+  type Placement,
+  placementBurstFor,
+} from "./route-plan";
 
 type RouteInput = {
   apiKeyId: string;
@@ -23,6 +28,7 @@ type RouteInput = {
   model: string;
   request: ConversationRequest | null;
   allowAmbiguous: boolean;
+  signal: AbortSignal;
   portable: boolean;
   readPool(): Promise<RoutingPool>;
 };
@@ -50,10 +56,13 @@ export const routeConversation = async (
     request && (!request.history || previous?.bound)
       ? await store.get(request.id)
       : null;
-  const parent =
-    request?.forkParentId && !state?.binding
-      ? await store.get(request.forkParentId)
-      : null;
+  const parentId =
+    provider === "codex" && !portable
+      ? request?.parentId
+      : request?.forkParentId;
+  const parent = parentId && !state?.binding ? await store.get(parentId) : null;
+  const settings = (await getRoutingSettings(database))[provider];
+  const policy = { provider, model, settings };
   let pool = await readPool();
   if (
     provider === "codex" &&
@@ -73,18 +82,18 @@ export const routeConversation = async (
           portable
         )
       : null;
+  const now = Date.now();
   const plan = choosePlacement(database, {
-    provider,
+    ...policy,
     pool,
-    model,
     state,
     historyOwnerId,
     main,
     compacted,
     portable,
     rejectedFirstTurn: !!initial && !!claim,
-    forkParent: parent?.status === "settled" ? parent.binding : null,
-    now: Date.now(),
+    forkParent: parent,
+    now,
   });
   const { account, cause } = plan;
   if (
@@ -103,56 +112,65 @@ export const routeConversation = async (
     if (provider === "codex") return null;
     return (
       choosePlacement(database, {
-        provider,
+        ...policy,
         pool: current,
-        model,
         now: Date.now(),
       }).account?.id ?? null
     );
   };
 
-  const result =
-    initial && cause
-      ? await store.move(initial, account.id, cause, resolve)
-      : await store.create(
-          {
-            id: request.id,
-            provider,
-            apiKeyId,
-            providerAccountId: account.id,
-            parentId: request.parentId,
-            client: request.client,
-          },
-          resolve
-        );
-  // A CAS loser follows the winner. Pending moves serve the source while
-  // permitted; neither an old source nor a stale target grants permission.
-  pool = await readPool();
-  const actual = choosePlacement(database, {
-    provider,
-    model,
-    pool,
-    state: result,
-    historyOwnerId,
-    portable,
-    main: false,
-    now: Date.now(),
-  });
-  const binding = result.binding;
-  return {
-    ...actual,
-    pool,
-    binding,
-    rejectFirstTurn: () => {
-      if (
-        claim &&
-        result.applied &&
-        binding &&
-        actual.account?.id === binding.providerAccountId
-      )
-        claim.rejectedVersion = binding.version;
-    },
-  };
+  const slot =
+    plan.fresh &&
+    placementBurstFor(database).reserve(request.id, plan.fresh, now, model);
+  try {
+    const result =
+      initial && cause
+        ? await store.move(initial, account.id, cause, resolve)
+        : await store.create(
+            {
+              id: request.id,
+              provider,
+              apiKeyId,
+              providerAccountId: account.id,
+              parentId: request.parentId,
+              client: request.client,
+            },
+            resolve
+          );
+    // A CAS loser follows the winner. Pending moves serve the source while
+    // permitted; neither an old source nor a stale target grants permission.
+    pool = await readPool();
+    const actual = choosePlacement(database, {
+      ...policy,
+      pool,
+      state: result,
+      historyOwnerId,
+      portable,
+      main: false,
+      now: Date.now(),
+    });
+    const binding = result.binding;
+    const won =
+      result.applied &&
+      binding &&
+      actual.account?.id === binding.providerAccountId;
+    if (
+      won &&
+      !input.signal.aborted &&
+      binding.providerAccountId === account.id
+    )
+      slot?.commit();
+    return {
+      ...actual,
+      pool,
+      binding,
+      rejectFirstTurn: () => {
+        if (claim && won) claim.rejectedVersion = binding.version;
+      },
+    };
+  } finally {
+    slot?.release();
+  }
 };
 
 export const observeTurn = (

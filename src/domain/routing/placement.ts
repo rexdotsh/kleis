@@ -86,30 +86,51 @@ const EXPLORE_MS = 30 * 60_000;
 export class PlacementBurst {
   private readonly placements = new Map<
     string,
-    { id: string; at: number; explore: boolean }
+    {
+      id: string;
+      at: number;
+      explore: boolean;
+      model: string;
+      expiresAt: number;
+    }
   >();
 
-  snapshot(now: number) {
+  snapshot(now: number, model = "") {
     const counts = new Map<string, number>();
     const explored = new Set<string>();
-    for (const { id, at, explore } of this.placements.values()) {
+    const tried = new Set<string>();
+    for (const entry of this.placements.values()) {
+      const { id, at, explore } = entry;
+      if (entry.expiresAt <= now) continue;
       if (at + BURST_MS > now) counts.set(id, (counts.get(id) ?? 0) + 1);
-      if (explore && at + EXPLORE_MS > now) explored.add(id);
+      if (explore) explored.add(id);
+      if (entry.model === model) tried.add(id);
     }
-    return { counts, explored };
+    return { counts, explored, tried };
   }
 
-  reserve(bindingId: string, candidate: PlacementCandidate, now: number) {
+  reserve(
+    bindingId: string,
+    candidate: PlacementCandidate,
+    now: number,
+    model = ""
+  ) {
     let explore = candidate.quota.noSnapshot;
     for (const [key, entry] of this.placements) {
-      if (entry.at + (entry.explore ? EXPLORE_MS : BURST_MS) <= now) {
+      if (entry.expiresAt <= now) {
         this.placements.delete(key);
       } else if (entry.id === candidate.id && entry.explore) {
         explore = false;
       }
     }
     if (this.placements.has(bindingId)) return null;
-    const entry = { id: candidate.id, at: now, explore };
+    const entry = {
+      id: candidate.id,
+      at: now,
+      explore,
+      model: model.length <= 200 ? model : "",
+      expiresAt: now + (explore ? EXPLORE_MS : BURST_MS),
+    };
     this.placements.set(bindingId, entry);
     let committed = false;
     return {
@@ -154,20 +175,17 @@ export const smartOrder = <T extends PlacementCandidate>(
     const recent = burst?.counts.get(id) ?? 0;
     const preferred = id === preferredId;
     const explore = learn && quota.noSnapshot && !burst.explored.has(id);
-    // Give a staged model's primary one chance before exploring unknown seats.
+    // Another model's traffic cannot establish access to a staged model.
     const firstTry =
-      cold &&
-      access === "unknown" &&
-      preferred &&
-      !recent &&
-      (!quota.noSnapshot || explore);
+      cold && access === "unknown" && preferred && !burst.tried.has(id);
     const priority = firstTry || (learn && access === "supported");
     return { candidate, recent, preferred, priority, explore, quota, id };
   };
   type Ranked = ReturnType<typeof rank>;
   const compareRank = (a: Ranked, b: Ranked) =>
-    a.quota.tier.localeCompare(b.quota.tier) ||
+    // Spare quota on an unproven seat may not be usable for this model.
     Number(b.priority) - Number(a.priority) ||
+    a.quota.tier.localeCompare(b.quota.tier) ||
     Number(b.explore) - Number(a.explore) ||
     Number(a.quota.unknown) - Number(b.quota.unknown) ||
     (a.quota.tier === "c" ? a.quota.maxUsed - b.quota.maxUsed : 0);
