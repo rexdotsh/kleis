@@ -15,6 +15,7 @@ import {
   CLAUDE_SYSTEM_IDENTITY,
   CODEX_USER_AGENT,
 } from "../../src/providers/constants";
+import { hashLogId } from "../../src/utils/log";
 
 // Run through proxy-usage.test.ts, which starts this file in its own process
 // with an in-memory database.
@@ -1195,7 +1196,7 @@ test("route preserves non-2xx SSE classification in the usage bucket", async () 
     expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
       event: "proxy_upstream_response_failed",
       provider: "claude",
-      providerAccountId: account.id,
+      providerAccountIdHash: hashLogId(account.id),
       status: 403,
     });
     await flushProxyUsage();
@@ -1254,6 +1255,7 @@ for (const [provider, path] of [
   test.each([403, 429, 503])(
     `${provider} non-2xx %s is logged once without provider content`,
     async (status) => {
+      const apiKeyId = "fake-log-key";
       const original = globalThis.fetch;
       const warn = spyOn(console, "warn").mockImplementation(() => undefined);
       const error = spyOn(console, "error").mockImplementation(() => undefined);
@@ -1261,14 +1263,19 @@ for (const [provider, path] of [
         error: {
           type: "permission_error",
           code: "private-code",
-          message: "private prompt",
+          message:
+            "private prompt kleis_fake eyJfake.jwt.sample user@example.com",
         },
       };
       globalThis.fetch = (async () =>
-        Response.json(body, { status })) as typeof fetch;
+        Response.json(body, {
+          status,
+          headers: { "request-id": "private-request" },
+        })) as typeof fetch;
       try {
         const response = await app.request(path, {
           method: "POST",
+          headers: { "x-test-api-key-id": apiKeyId },
           body: "{}",
         });
         expect(response.status).toBe(status);
@@ -1276,17 +1283,24 @@ for (const [provider, path] of [
         const calls = [...warn.mock.calls, ...error.mock.calls];
         expect(calls).toHaveLength(1);
         const line = String(calls[0]?.[0]);
-        expect(JSON.parse(line)).toMatchObject({
+        const accountId = provider === "claude" ? account.id : codexAccount.id;
+        expect(JSON.parse(line)).toEqual({
           event: "proxy_upstream_response_failed",
           level: status >= 500 ? "error" : "warn",
+          timestamp: expect.any(String),
           provider,
-          providerAccountId: expect.any(String),
+          endpoint: provider === "claude" ? "messages" : "responses",
+          providerAccountIdHash: hashLogId(accountId),
+          apiKeyIdHash: hashLogId(apiKeyId),
+          requestIdHash: hashLogId("private-request"),
           status,
           errorType: "permission_error",
           errorCode: null,
           elapsedMs: expect.any(Number),
         });
         expect(line).not.toContain("private");
+        expect(line).not.toContain(accountId);
+        expect(line).not.toContain(apiKeyId);
       } finally {
         warn.mockRestore();
         error.mockRestore();
@@ -1363,7 +1377,7 @@ test("thrown upstream failures reach the global error handler exactly once", asy
   }
 });
 
-test("100 identical Claude 429s do not flood the logs or change client responses", async () => {
+test("Claude 429s share a log budget across keys and flush one summary on shutdown", async () => {
   const originalFetch = globalThis.fetch;
   const log = spyOn(console, "warn").mockImplementation(() => undefined);
   const body = {
@@ -1382,28 +1396,40 @@ test("100 identical Claude 429s do not flood the logs or change client responses
     )) as typeof fetch;
   try {
     for (let index = 0; index < 100; index++) {
-      const response = await request();
+      const response = await app.request("/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "x-test-api-key-id": `private-key-${index}` },
+        body: "{}",
+      });
       expect(response.status).toBe(429);
       expect(await response.json()).toEqual(body);
     }
-    expect(log).toHaveBeenCalledTimes(1);
-    const line = String(log.mock.calls[0]?.[0]);
-    expect(JSON.parse(line)).toMatchObject({
+    const logged = log.mock.calls.length;
+    expect(logged).toBeGreaterThan(1);
+    expect(logged).toBeLessThan(100);
+    for (const [index, [line]] of log.mock.calls.entries()) {
+      expect(JSON.parse(String(line))).toMatchObject({
+        status: 429,
+        errorCode: "rate_limit_exceeded",
+        apiKeyIdHash: hashLogId(`private-key-${index}`),
+        requestIdHash: hashLogId("PRIVATESECRETTOKEN"),
+      });
+    }
+    await flushProxyFailureLogs();
+    await flushProxyFailureLogs();
+    expect(log).toHaveBeenCalledTimes(logged + 1);
+    expect(JSON.parse(String(log.mock.calls[logged]?.[0]))).toEqual({
       event: "proxy_upstream_response_failed",
+      level: "warn",
+      timestamp: expect.any(String),
+      provider: "claude",
       status: 429,
-      errorCode: "rate_limit_exceeded",
-    });
-    expect(line).not.toContain("PRIVATESECRETTOKEN");
-    await flushProxyFailureLogs();
-    expect(log).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(String(log.mock.calls[1]?.[0]))).toMatchObject({
-      suppressedCount: 99,
+      suppressedCount: 100 - logged,
       summaryReason: "shutdown",
+      windowMs: expect.any(Number),
       errorCode: "rate_limit_exceeded",
     });
-    expect(String(log.mock.calls[1]?.[0])).not.toContain("PRIVATESECRETTOKEN");
-    await flushProxyFailureLogs();
-    expect(log).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("PRIVATESECRETTOKEN");
   } finally {
     log.mockRestore();
     globalThis.fetch = originalFetch;
