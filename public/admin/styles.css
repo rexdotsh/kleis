@@ -531,6 +531,7 @@ a.link {
   letter-spacing: -0.01em;
 }
 .tabs {
+  --tab-padding: 12px;
   display: flex;
   align-self: stretch;
 }
@@ -538,7 +539,7 @@ a.link {
   position: relative;
   display: flex;
   align-items: center;
-  padding: 0 12px;
+  padding: 0 var(--tab-padding);
   color: var(--muted);
   background: none;
   border: 0;
@@ -555,9 +556,8 @@ a.link {
 .tab.active::after {
   content: "";
   position: absolute;
-  right: 12px;
+  inset-inline: var(--tab-padding);
   bottom: -1px;
-  left: 12px;
   height: 1px;
   background: var(--accent);
 }
@@ -677,7 +677,8 @@ a.link {
   gap: 8px;
   min-height: 32px;
 }
-.sh h2 {
+.sh h2,
+.t-setting h2 {
   font-size: 13px;
   font-weight: 500;
   line-height: 20px;
@@ -852,6 +853,45 @@ button.row {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* Routing */
+
+#panel-routing {
+  max-width: 860px;
+  margin: auto;
+}
+#routing-settings {
+  margin-bottom: 24px;
+}
+.t-setting {
+  grid-template-columns: 1fr repeat(2, 72px);
+  justify-items: center;
+}
+.t-setting > :first-child {
+  justify-self: start;
+}
+.row.t-setting {
+  height: auto;
+  padding-block: 8px;
+}
+.t-setting p {
+  line-height: 16px;
+}
+#routing-view {
+  margin-left: -11px;
+}
+#routing-view button {
+  font: 500 13px / 24px var(--font-sans);
+}
+.t-route {
+  grid-template-columns: minmax(0, 1.5fr) 235px minmax(0, 1fr) 60px 66px 54px;
+}
+.t-route .name {
+  gap: 6px;
+}
+.moves .t-route {
+  grid-template-columns: minmax(0, 1.8fr) 235px minmax(0, 1fr) 60px 66px;
 }
 
 /* Accounts */
@@ -2118,6 +2158,9 @@ input[type="checkbox"].toggle:checked::after {
 /* Narrower screens */
 
 @media (max-width: 1180px) {
+  .tabs {
+    --tab-padding: 6px;
+  }
   .top-right {
     width: 468px;
     flex-basis: 468px;
@@ -2223,9 +2266,39 @@ input[type="checkbox"].toggle:checked::after {
     padding: 12px 16px;
   }
   .tabs {
+    --tab-padding: 4px;
     width: calc(100% + 32px);
     margin: 0 -16px;
-    padding: 0 4px;
+    padding: 0 8px;
+    justify-content: space-between;
+  }
+  .group.t-setting {
+    display: grid;
+  }
+  .t-setting {
+    grid-template-columns: 1fr repeat(2, 48px);
+    gap: 8px;
+  }
+  .t-route:not(.thead) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 0 12px;
+    height: auto;
+    min-height: 56px;
+  }
+  .moves .t-route {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .route-meta {
+    grid-column: 1 / -2;
+    grid-row: 2;
+  }
+  .route-meta .l2 {
+    display: inline;
+    padding: 0;
+  }
+  .t-route > :last-child {
+    grid-column: -2;
+    grid-row: 1 / 3;
   }
   .top-right {
     width: calc(100% + 32px);
@@ -2771,7 +2844,8 @@ input[type="checkbox"].toggle:checked::after {
     left: 0;
     z-index: 900;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     width: auto;
     height: auto;
     margin: 0;

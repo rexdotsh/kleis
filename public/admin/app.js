@@ -55,6 +55,7 @@ import {
   actionMutationAttributes,
   usageWindowLabel,
 } from "./app-render-shared.js";
+import { loadRouting, renderRoutingList } from "./app-routing.js";
 import {
   hideDailyTokensTip,
   loadDashboard,
@@ -382,6 +383,7 @@ $("#reauthorize-list").addEventListener("click", (event) => {
 for (const [inputId, field, render] of [
   ["#accounts-filter", "accountFilter", renderAccounts],
   ["#keys-filter", "keyFilter", renderKeys],
+  ["#routing-filter", "routingFilter", renderRoutingList],
 ]) {
   const input = $(inputId);
   input.addEventListener("input", () => {
@@ -416,6 +418,9 @@ $("#btn-refresh-accounts").addEventListener("click", () =>
   runAction(loadAccounts())
 );
 $("#btn-refresh-keys").addEventListener("click", () => runAction(loadKeys()));
+$("#btn-refresh-routing").addEventListener("click", () =>
+  runAction(loadRouting())
+);
 $("#btn-refresh-dash").addEventListener("click", () =>
   runAction(loadDashboard())
 );
@@ -535,9 +540,12 @@ window.addEventListener("hashchange", () => {
 initPwa({
   closeMenu: () => closeMenu({ restoreFocus: true }),
   refresh: () =>
-    ({ usage: loadDashboard, accounts: loadAccounts, keys: loadKeys })[
-      activeTab()
-    ]?.(),
+    ({
+      usage: loadDashboard,
+      accounts: loadAccounts,
+      keys: loadKeys,
+      routing: loadRouting,
+    })[activeTab()]?.(),
 });
 
 runAction(restoreSession());
@@ -554,20 +562,21 @@ function handleShortcut(event) {
     toggleShortcuts();
     return true;
   }
-  if (/^[1-4]$/.test(key)) {
+  const nextTab = TABS[Number(key) - 1];
+  if (nextTab) {
     closeMenu();
-    switchToTab(TABS[Number(key) - 1]);
+    switchToTab(nextTab);
     return true;
   }
   if (key === "[" || key === "]") {
     stepWindow(tab, key === "]" ? 1 : -1);
     return true;
   }
-  if (tab !== "accounts" && tab !== "keys") return false;
-  if (key === "/") {
+  if (key === "/" && $(`#${tab}-filter`)) {
     $(`#${tab}-filter`).focus();
     return true;
   }
+  if (tab !== "accounts" && tab !== "keys") return false;
   if (key === "n") {
     if (tab === "keys") startCreateKey();
     else switchToTab("oauth");

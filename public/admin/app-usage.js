@@ -8,6 +8,7 @@ import {
   api,
   escapeHtml,
   prefetchTimers,
+  runAction,
   state,
   syncDashboardWindowButtons,
   toast,
@@ -18,6 +19,7 @@ import {
   formatCount,
   normalizeUsage,
 } from "./app-render-shared.js";
+import { loadRouting } from "./app-routing.js";
 import {
   DASHBOARD_LOADING_HTML,
   renderDashboard,
@@ -127,6 +129,7 @@ function switchToTab(name) {
     control.hidden = control.dataset.for !== name;
   }
   history.replaceState(null, "", `#${name}`);
+  if (name === "routing") runAction(loadRouting());
   // The chart is sized to its container, which has no width while hidden.
   if (name === "usage" && state.dashboardData && !state.dashboardLoading) {
     renderDashboard(state.dashboardData);
