@@ -406,6 +406,12 @@ $("#login-form").addEventListener("submit", (event) => {
   runAction(handleLogin());
 });
 $("#btn-logout").addEventListener("click", logout);
+$("#app").addEventListener("logout", () => {
+  closeMenu();
+  $("#menu").replaceChildren();
+  delete $("#menu").dataset.title;
+  renderOpenCodeSetup();
+});
 $("#btn-refresh-accounts").addEventListener("click", () =>
   runAction(loadAccounts())
 );
