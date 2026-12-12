@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 
 import {
+  CODEX_ACCOUNT_ID_HEADER,
   CODEX_BETA_FEATURES,
   CODEX_BETA_FEATURES_HEADER,
   CODEX_RESPONSE_ENDPOINT,
@@ -95,6 +96,7 @@ type ContinuationState = {
 
 type CachedSocket = {
   socket: WebSocketLike;
+  credentialHash: string;
   connectedAt: number;
   busy: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -348,6 +350,15 @@ const acquireSocket = async (
     return acquired;
   }
 
+  // Codex authenticates at upgrade time, not on each response.create.
+  const credentialHash = Bun.CryptoHasher.hash(
+    "sha256",
+    JSON.stringify([
+      headers.get("authorization"),
+      headers.get(CODEX_ACCOUNT_ID_HEADER),
+    ]),
+    "hex"
+  );
   let cached = socketCache.get(cacheKey);
   if (cached) {
     if (cached.busy) {
@@ -361,7 +372,11 @@ const acquireSocket = async (
       cached.idleTimer = null;
     }
 
-    if (!(isSocketOpen(cached.socket) && isSocketFresh(cached))) {
+    if (
+      cached.credentialHash !== credentialHash ||
+      !isSocketOpen(cached.socket) ||
+      !isSocketFresh(cached)
+    ) {
       closeSocket(cached.socket);
       socketCache.delete(cacheKey);
       cached = undefined;
@@ -385,6 +400,7 @@ const acquireSocket = async (
     }
     cached = {
       socket,
+      credentialHash,
       connectedAt: Date.now(),
       busy: true,
       idleTimer: null,
@@ -832,6 +848,7 @@ export const tryProxyCodexWebSocket = async (
   let settled = false;
   let terminal = false;
   let failure: unknown = null;
+  let canFallback = true;
   let emittedPayload = false;
   let connectionLimitAttempts = 0;
   let retryingConnectionLimit = false;
@@ -935,13 +952,19 @@ export const tryProxyCodexWebSocket = async (
       fail("request_aborted", new Error("Request was aborted"));
       return;
     }
+    if (!isSocketOpen(active.socket)) {
+      fail("send_failed", new Error("WebSocket closed before send"));
+      return;
+    }
     try {
       resetResponseIdleTimer("idle_timeout_sending_websocket_request");
-      const sendingSocket = active.socket;
-      sendingSocket.send(requestPayloadText, (error?: Error) => {
+      const sendEpoch = socketEpoch;
+      // Even a failed write can reach Codex.
+      canFallback = false;
+      active.socket.send(requestPayloadText, (error?: Error) => {
         // Terminated sockets flush pending send callbacks with an error;
         // ignore callbacks from sockets replaced by a connection retry.
-        if (settled || sendingSocket !== active.socket) {
+        if (settled || sendEpoch !== socketEpoch) {
           return;
         }
         if (error) {
@@ -1012,9 +1035,12 @@ export const tryProxyCodexWebSocket = async (
     active.release(false);
     if (!isUserCancelledStage(stage)) {
       const webSocketCloseCode = readWebSocketCloseCode(error);
-      const immediateFallback =
-        stage === "socket_closed_before_terminal" &&
-        webSocketCloseCode !== null;
+      const closed = stage === "socket_closed_before_terminal";
+      // Accept duplicate risk on a silent close. Count events across retries.
+      if (closed && payloadCount === 0) {
+        canFallback = true;
+      }
+      const immediateFallback = closed && webSocketCloseCode !== null;
       if (immediateFallback) {
         markSessionFallback(cacheKey);
       }
@@ -1184,6 +1210,8 @@ export const tryProxyCodexWebSocket = async (
     lastUpstreamEventAt = Date.now();
 
     if (!emittedPayload && isConnectionLimitPayload(payload)) {
+      // This explicit rejection precedes admission of the turn on this socket.
+      canFallback = true;
       retryConnectionLimit().catch((error: unknown) => {
         fail("connection_limit_retry_failed", error);
       });
@@ -1238,8 +1266,13 @@ export const tryProxyCodexWebSocket = async (
     }
     bufferedFrameCount++;
     bufferedFrameBytes += reservedBytes;
+    const eventEpoch = socketEpoch;
     messageChain = messageChain
       .then(async () => {
+        if (eventEpoch !== socketEpoch) {
+          releaseBufferedFrame(reservedBytes);
+          return;
+        }
         const handled = await handleMessage(event, reservedBytes);
         if (!handled.queued) {
           releaseBufferedFrame(handled.bytes);
@@ -1260,7 +1293,19 @@ export const tryProxyCodexWebSocket = async (
   try {
     first = await firstPayload;
   } catch {
-    return null;
+    if (canFallback) {
+      return null;
+    }
+    return Response.json(
+      {
+        error: {
+          type: "upstream_delivery_unknown",
+          message:
+            "Codex may have received the request, but its outcome is unknown.",
+        },
+      },
+      { status: 502, headers: { "x-should-retry": "false" } }
+    );
   }
 
   if (isErrorPayload(first)) {
