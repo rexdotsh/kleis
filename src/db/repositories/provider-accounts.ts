@@ -805,10 +805,9 @@ export const updateProviderAccountProfile = withInvalidation(
     database: Database,
     id: string,
     input: {
-      label?: string | null;
-      accountId?: string | null;
-      metadata?: ProviderAccountMetadata | null;
-      pooled?: boolean;
+      label: string | null;
+      accountId: string | null;
+      metadata: ProviderAccountMetadata | null;
       now: number;
     }
   ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
@@ -818,11 +817,7 @@ export const updateProviderAccountProfile = withInvalidation(
         .set({
           label: input.label,
           accountId: input.accountId,
-          metadataJson:
-            input.metadata === undefined
-              ? undefined
-              : serializeProviderAccountMetadata(input.metadata),
-          pooled: input.pooled,
+          metadataJson: serializeProviderAccountMetadata(input.metadata),
           updatedAt: input.now,
         })
         .where(eq(providerAccounts.id, id));
@@ -876,6 +871,17 @@ export const deleteProviderAccount = withInvalidation(
     }
 
     return true;
+  }
+);
+
+export const setProviderAccountPooling = withInvalidation(
+  async (database: Database, id: string, pooled: boolean, now: number) => {
+    const [updated] = await database
+      .update(providerAccounts)
+      .set({ pooled, updatedAt: now })
+      .where(eq(providerAccounts.id, id))
+      .returning();
+    return updated ? toProviderAccountRecord(updated) : null;
   }
 );
 

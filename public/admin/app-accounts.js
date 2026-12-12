@@ -266,7 +266,7 @@ async function setPrimaryAction(request, id, { isUndo = false } = {}) {
 async function togglePoolingAction(request, id) {
   const account = accountById(id);
   if (!account) return;
-  const updated = await request(`/admin/accounts/${id}`, {
+  const updated = await request(`/admin/accounts/${id}/pooling`, {
     method: "PATCH",
     body: JSON.stringify({ pooled: !account.pooled }),
   });
