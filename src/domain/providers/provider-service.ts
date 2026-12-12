@@ -10,16 +10,17 @@ import {
   isUniqueConstraintError,
   markProviderAccountNeedsReauthorization,
   oauthIdentityKey,
+  ProviderAccountReauthorizationConflict,
   recordProviderAccountRefreshFailure,
   replaceProviderAccountCredentials,
   releaseProviderAccountRefreshLock,
-  signedInUser,
   tryAcquireProviderAccountRefreshLock,
   updateProviderAccountTokens,
   upsertProviderAccount,
   type ProviderAccountRecord,
 } from "../../db/repositories/provider-accounts";
 import type { Provider } from "../../db/schema";
+import { resolveCodexIdentity } from "../../providers/codex";
 import type { ProviderAccountMetadata } from "../../providers/metadata";
 import { classifyOAuthRefreshError, OAuthError } from "../../providers/http";
 import { getProviderAdapter } from "../../providers/registry";
@@ -308,12 +309,10 @@ const refreshProviderAccountWithLock = async (
       if (!accessToken || !refreshToken) {
         throw new Error("Provider refresh response is missing required tokens");
       }
-      const refreshedUser = signedInUser(tokens);
       const updateInput = {
         accessToken,
         refreshToken,
         expiresAt: assertExpiresAt(tokens.expiresAt, refreshNow),
-        accountId: tokens.accountId,
         refreshLockToken: lockToken,
         ...(account.refreshToken
           ? { expectedRefreshToken: account.refreshToken }
@@ -321,42 +320,37 @@ const refreshProviderAccountWithLock = async (
         lastRefreshStatus: "success" as const,
         now: refreshNow,
       };
-      // Each write only lands on the user it was checked against, so a user
-      // attached during the refresh is never replaced or cleared.
-      const writeTokens = async (rowUser: string) => {
-        if (rowUser && refreshedUser && rowUser !== refreshedUser) {
-          throw new ProviderAccountNeedsReauthorizationError(
-            "Provider refresh returned a different user; reauthorize the account"
-          );
-        }
+      // A profile edit can attach a workspace or user while refresh is in flight.
+      const writeTokens = async (row: ProviderAccountRecord) => {
+        const identity = resolveCodexIdentity(row, tokens);
         const metadata =
           tokens.metadata?.provider === "codex"
-            ? {
-                ...tokens.metadata,
-                chatgptUserId: refreshedUser || rowUser || null,
-              }
+            ? { ...tokens.metadata, ...identity }
             : tokens.metadata;
+        const update = {
+          ...updateInput,
+          accountId: identity.chatgptAccountId,
+          expectedIdentity: row,
+        };
         try {
           try {
             return await updateProviderAccountTokens(database, account.id, {
-              ...updateInput,
+              ...update,
               metadata,
-              expectedAccountUserId: rowUser,
             });
           } catch (error) {
             // A refresh naming a user another account already holds leaves
             // this account's user unknown, so the rotated tokens are kept.
             if (
               !isUniqueConstraintError(error) ||
-              rowUser ||
+              row.accountUserId ||
               metadata?.provider !== "codex"
             ) {
               throw error;
             }
             return await updateProviderAccountTokens(database, account.id, {
-              ...updateInput,
+              ...update,
               metadata: { ...metadata, chatgptUserId: null },
-              expectedAccountUserId: rowUser,
             });
           }
         } catch (error) {
@@ -365,9 +359,9 @@ const refreshProviderAccountWithLock = async (
         }
       };
 
-      let rowUser = account.accountUserId;
+      let row = account;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const updated = await writeTokens(rowUser);
+        const updated = await writeTokens(row);
         if (updated) {
           return updated;
         }
@@ -378,22 +372,21 @@ const refreshProviderAccountWithLock = async (
         ) {
           return current;
         }
-        // Only a write that failed on the user alone is checked again against
-        // the row's current user.
         const ownsRefresh =
           current?.refreshLockToken === lockToken &&
           (current.refreshLockExpiresAt ?? 0) > Date.now() &&
           (!account.refreshToken ||
             current.refreshToken === account.refreshToken);
-        if (!ownsRefresh || current.accountUserId === rowUser) {
+        if (!ownsRefresh) {
           break;
         }
-        rowUser = current.accountUserId;
+        row = current;
       }
       throw new Error("Codex refresh lost its credential lock");
     } catch (error) {
       const status =
-        error instanceof ProviderAccountNeedsReauthorizationError
+        error instanceof ProviderAccountNeedsReauthorizationError ||
+        error instanceof ProviderAccountReauthorizationConflict
           ? "reauthorize"
           : classifyOAuthRefreshError(error);
       logWarn("provider_oauth_refresh_failed", {
@@ -415,6 +408,11 @@ const refreshProviderAccountWithLock = async (
           ? null
           : nextRefreshRetryAt(account, error, refreshNow)
       );
+      if (error instanceof ProviderAccountReauthorizationConflict) {
+        throw new ProviderAccountNeedsReauthorizationError(
+          `${error.message}; reauthorize the account`
+        );
+      }
       throw error;
     } finally {
       stopRefreshLockHeartbeat();
@@ -734,15 +732,27 @@ export const importProviderAccount = (
     throw new Error("Provider account import requires an access token");
   }
   const refreshToken = storedRefreshToken(provider, input.refreshToken);
+  let { accountId, metadata } = input;
+  if (provider === "codex") {
+    const identity = resolveCodexIdentity(input);
+    accountId = identity.chatgptAccountId;
+    metadata = {
+      provider: "codex",
+      scope: null,
+      email: null,
+      ...(metadata?.provider === "codex" ? metadata : null),
+      ...identity,
+    };
+  }
 
   return upsertProviderAccount(database, {
     provider,
-    accountId: input.accountId,
-    label: input.label ?? null,
+    accountId,
+    ...(input.label !== undefined ? { label: input.label } : {}),
     accessToken,
     refreshToken,
     expiresAt: assertExpiresAt(input.expiresAt, now),
-    metadata: input.metadata,
+    metadata,
     now,
   });
 };

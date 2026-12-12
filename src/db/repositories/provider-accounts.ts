@@ -87,14 +87,16 @@ export const listConfiguredProviders = async (
   return rows.map((row) => row.provider);
 };
 
+export const findProviderAccountRowById = (database: Database, id: string) =>
+  database.query.providerAccounts.findFirst({
+    where: eq(providerAccounts.id, id),
+  });
+
 export const findProviderAccountById = async (
   database: Database,
   id: string
 ): Promise<ProviderAccountRecord | null> => {
-  const row = await database.query.providerAccounts.findFirst({
-    where: eq(providerAccounts.id, id),
-  });
-
+  const row = await findProviderAccountRowById(database, id);
   return row ? toProviderAccountRecord(row) : null;
 };
 
@@ -214,16 +216,37 @@ export const upsertProviderAccount = withInvalidation(
           "This sign-in names no ChatGPT user and the workspace already has an account without one; reauthorize that account instead"
         );
       }
-      const storedUser = signedInUser(toProviderAccountRecord(row));
+      const stored = toProviderAccountRecord(row);
+      const storedUser = signedInUser(stored);
       const incomingUser = signedInUser(input);
       if (storedUser && incomingUser && storedUser !== incomingUser) {
         throw accountIdConflict();
       }
-      // The write only lands on the metadata the user check read.
+      let metadata = input.metadata;
+      if (
+        stored.metadata?.provider === "codex" &&
+        metadata?.provider === "codex"
+      ) {
+        if (
+          stored.metadata.chatgptAccountId &&
+          stored.metadata.chatgptAccountId !== input.accountId
+        ) {
+          throw new ProviderAccountReauthorizationConflict(
+            "Codex account belongs to a different workspace"
+          );
+        }
+        metadata = {
+          ...stored.metadata,
+          ...metadata,
+          email: metadata.email ?? stored.metadata.email,
+          scope: metadata.scope ?? stored.metadata.scope,
+        };
+      }
+      // The write only lands on the workspace and metadata the identity check read.
       const result = await database
         .update(providerAccounts)
         .set({
-          label: input.label === undefined ? row.label : input.label,
+          label: input.label,
           accessToken: input.accessToken,
           refreshToken: input.refreshToken,
           refreshLockToken: null,
@@ -232,22 +255,21 @@ export const upsertProviderAccount = withInvalidation(
           lastRefreshStatus: "success",
           refreshRetryAt: null,
           expiresAt: input.expiresAt,
-          metadataJson: serializeProviderAccountMetadata(input.metadata),
+          metadataJson: serializeProviderAccountMetadata(metadata),
           updatedAt: input.now,
         })
         .where(
           and(
             eq(providerAccounts.id, row.id),
+            sql`${providerAccounts.accountId} is ${input.accountId}`,
             row.metadataJson === null
               ? isNull(providerAccounts.metadataJson)
               : eq(providerAccounts.metadataJson, row.metadataJson)
           )
         );
       if (result.rowsAffected === 0) {
-        const current = await database.query.providerAccounts.findFirst({
-          where: eq(providerAccounts.id, row.id),
-        });
-        if (!current || retried) {
+        const current = await findProviderAccountWithSameSlot(database, input);
+        if (current?.id !== row.id || retried) {
           throw new ProviderAccountReauthorizationConflict(
             "Provider account changed during the import"
           );
@@ -359,7 +381,7 @@ const accountIdConflict = () =>
     "Another Kleis account already uses this provider account ID and user"
   );
 
-export const signedInUser = ({
+const signedInUser = ({
   metadata,
 }: {
   metadata: ProviderAccountMetadata | null;
@@ -591,7 +613,10 @@ type UpdateProviderAccountTokensInput = {
   metadata?: ProviderAccountMetadata | null;
   refreshLockToken?: string;
   expectedRefreshToken?: string;
-  expectedAccountUserId?: string;
+  expectedIdentity?: Pick<
+    ProviderAccountRecord,
+    "accountId" | "accountUserId" | "metadata"
+  >;
   lastRefreshStatus: "success" | "failed";
   now: number;
 };
@@ -622,6 +647,7 @@ export const updateProviderAccountTokens = withInvalidation(
       );
     }
 
+    const expected = input.expectedIdentity;
     const whereClause = and(
       eq(providerAccounts.id, id),
       ...(input.refreshLockToken
@@ -633,9 +659,12 @@ export const updateProviderAccountTokens = withInvalidation(
       ...(input.expectedRefreshToken
         ? [eq(providerAccounts.refreshToken, input.expectedRefreshToken)]
         : []),
-      ...(input.expectedAccountUserId === undefined
-        ? []
-        : [eq(providerAccounts.accountUserId, input.expectedAccountUserId)])
+      expected && eq(providerAccounts.accountUserId, expected.accountUserId),
+      expected && sql`${providerAccounts.accountId} is ${expected.accountId}`,
+      expected &&
+        sql`case when json_valid(${providerAccounts.metadataJson})
+        then json_extract(${providerAccounts.metadataJson}, '$.chatgptAccountId') end
+        is ${expected.metadata?.provider === "codex" ? expected.metadata.chatgptAccountId : null}`
     );
 
     const result = await database
@@ -811,38 +840,52 @@ export const updateProviderAccountProfile = withInvalidation(
     database: Database,
     id: string,
     input: {
-      label: string | null;
-      accountId: string | null;
-      metadata: ProviderAccountMetadata | null;
+      label?: string | null | undefined;
+      accountId?: string | null;
+      metadata?: ProviderAccountMetadata | null;
       now: number;
+      expected?: typeof providerAccounts.$inferSelect;
     }
-  ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
+  ): Promise<ProviderAccountRecord | null> => {
+    const { expected } = input;
     try {
-      const result = await database
+      const [updated] = await database
         .update(providerAccounts)
         .set({
           label: input.label,
           accountId: input.accountId,
-          metadataJson: serializeProviderAccountMetadata(input.metadata),
+          metadataJson:
+            input.metadata === undefined
+              ? undefined
+              : serializeProviderAccountMetadata(input.metadata),
           updatedAt: input.now,
         })
-        .where(eq(providerAccounts.id, id));
-      if (result.rowsAffected === 0) {
-        return null;
+        // Compare the exact JSON used for the merge, including legacy rows
+        // whose key order and omitted defaults differ from serialization.
+        .where(
+          and(
+            eq(providerAccounts.id, id),
+            expected && eq(providerAccounts.accessToken, expected.accessToken),
+            expected &&
+              sql`${providerAccounts.accountId} is ${expected.accountId}`,
+            expected &&
+              sql`${providerAccounts.metadataJson} is ${expected.metadataJson}`
+          )
+        )
+        .returning();
+      if (updated) return toProviderAccountRecord(updated);
+      if (expected && (await findProviderAccountRowById(database, id))) {
+        throw new ProviderAccountReauthorizationConflict(
+          "Account changed during the edit; reload and try again"
+        );
       }
+      return null;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
-        return "account_id_conflict";
+        throw accountIdConflict();
       }
       throw error;
     }
-
-    const updated = await findProviderAccountById(database, id);
-    if (!updated) {
-      throw new Error("Failed to load updated provider account");
-    }
-
-    return updated;
   }
 );
 

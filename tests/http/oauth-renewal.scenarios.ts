@@ -85,7 +85,8 @@ const existingClaude = {
 
 const existingCodex = (
   accountId: string | null,
-  chatgptUserId: string | null
+  chatgptUserId: string | null,
+  chatgptAccountId = accountId
 ) => ({
   provider: "codex" as const,
   accountId,
@@ -93,7 +94,7 @@ const existingCodex = (
   metadataJson: JSON.stringify({
     provider: "codex",
     scope: null,
-    chatgptAccountId: "fake-team",
+    chatgptAccountId,
     email: null,
     chatgptUserId,
   }),
@@ -112,6 +113,13 @@ afterEach(() => {
 const postJson = (path: string, body: unknown) =>
   app.request(path, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+const patchAccount = (body: unknown) =>
+  app.request(`/admin/accounts/${EXISTING_ID}`, {
+    method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -189,7 +197,7 @@ test.each([
   ],
   [
     "a Codex sign-in for another user of the workspace",
-    existingCodex(null, "fake-user-a"),
+    existingCodex(null, "fake-user-a", "fake-team"),
     codexTokens("fake-team", "fake-user-b"),
     "adds",
   ],
@@ -335,6 +343,98 @@ test.each([
   }
 );
 
+test.each([
+  ["token user", codexIdToken("fake-team", "fake-user-b"), "fake-team"],
+  ["token workspace", codexIdToken("other-team", "fake-user-a"), "fake-team"],
+  ["metadata workspace", "fake-opaque-access", "other-team"],
+] as const)(
+  "a conflicting %s cannot replace a pinned Codex sign-in on import",
+  async (_name, accessToken, chatgptAccountId) => {
+    const existing = existingCodex("fake-team", "fake-user-a");
+    const key = await insertExisting(existing);
+    const response = await postJson("/admin/accounts/codex/import", {
+      accessToken,
+      refreshToken: "fake-imported-refresh",
+      expiresAt: Date.now() + 3_600_000,
+      accountId: "fake-team",
+      metadata: { chatgptAccountId, chatgptUserId: "fake-user-a" },
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toMatch(/fake-|other-team/);
+    expect(await db.select().from(providerAccounts)).toMatchObject([
+      { ...existing, id: EXISTING_ID, accessToken: "fake-old-access" },
+    ]);
+    expect((await findApiKeyById(db, key.id))?.accountScopes).toEqual([
+      EXISTING_ID,
+    ]);
+  }
+);
+
+test.each([
+  { accountId: "other-team" },
+  { accountId: null },
+  { metadata: { chatgptAccountId: "other-team" } },
+  { metadata: { chatgptUserId: "fake-user-b" } },
+  { metadata: null },
+])("profile edits cannot detach a pinned Codex identity: %j", async (patch) => {
+  const existing = existingCodex("fake-team", "fake-user-a");
+  await insertExisting(existing);
+  const response = await patchAccount(patch);
+  expect(response.status).toBe(409);
+  expect(await response.text()).not.toMatch(/fake-|other-team/);
+  expect(await db.select().from(providerAccounts)).toMatchObject([existing]);
+});
+
+test("invalid account metadata identifies the field and expected type without disclosing input", async () => {
+  await insertExisting(existingCodex("fake-team", "fake-user-a"));
+  const metadata = { isFedramp: "fake-secret" };
+  for (const response of [
+    await patchAccount({ metadata }),
+    await postJson("/admin/accounts/codex/import", {
+      accessToken: "fake-access",
+      refreshToken: "fake-refresh",
+      expiresAt: Date.now() + 3_600_000,
+      metadata,
+    }),
+  ]) {
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).toMatch(/isFedramp.*boolean/);
+    expect(text).not.toContain("fake-");
+  }
+});
+
+test("a token-only Codex identity renews the pinned account without losing its label or optional claims", async () => {
+  const existing = existingCodex("fake-team", "fake-user-a");
+  await insertExisting({
+    ...existing,
+    metadataJson: JSON.stringify({
+      ...JSON.parse(existing.metadataJson),
+      email: "fake@example.com",
+      planTypeClaim: "plus",
+    }),
+  });
+  const response = await postJson("/admin/accounts/codex/import", {
+    accessToken: codexIdToken("fake-team", "fake-user-a"),
+    refreshToken: "fake-imported-refresh",
+    expiresAt: Date.now() + 3_600_000,
+  });
+
+  expect(response.status).toBe(200);
+  const accounts = await db.select().from(providerAccounts);
+  expect(accounts).toHaveLength(1);
+  expect(accounts[0]).toMatchObject({
+    id: EXISTING_ID,
+    label: "Fake custom label",
+    refreshToken: "fake-imported-refresh",
+  });
+  expect(JSON.parse(accounts[0]?.metadataJson ?? "{}")).toMatchObject({
+    email: "fake@example.com",
+    planTypeClaim: "plus",
+  });
+});
+
 test("imports of two users into a workspace whose row has no user add an account each", async () => {
   await insertExisting(existingCodex("fake-team", null));
   const importUser = (chatgptUserId: string) =>
@@ -438,11 +538,7 @@ test.each([
     mockTokenResponse(codexTokens("fake-team", "fake-user-b"));
     expect((await (await startSignIn("codex"))()).status).toBe(200);
     globalThis.fetch = (async () => {
-      await app.request(`/admin/accounts/${EXISTING_ID}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ metadata: { chatgptUserId: "fake-user-a" } }),
-      });
+      await patchAccount({ metadata: { chatgptUserId: "fake-user-a" } });
       return Response.json({
         ...codexTokens("fake-team", refreshedUser),
         access_token: "fake-refreshed-access",
@@ -461,6 +557,39 @@ test.each([
     });
   }
 );
+
+test("a refresh cannot overwrite a workspace attached while it was in flight", async () => {
+  await insertExisting(existingCodex(null, "fake-user-a"));
+  await db.update(providerAccounts).set({ lastRefreshStatus: "success" });
+  globalThis.fetch = (async () => {
+    await patchAccount({ accountId: "other-team" });
+    return Response.json(codexTokens("fake-team", "fake-user-a"));
+  }) as unknown as typeof fetch;
+
+  await postJson(`/admin/accounts/${EXISTING_ID}/refresh`, {});
+
+  const [row] = await db.select().from(providerAccounts);
+  expect(row).toMatchObject({
+    accountId: "other-team",
+    accessToken: "fake-old-access",
+    refreshToken: "fake-old-refresh",
+    lastRefreshStatus: "reauthorize",
+  });
+  expect(JSON.parse(row?.metadataJson ?? "{}")).toMatchObject({
+    chatgptAccountId: "other-team",
+    chatgptUserId: "fake-user-a",
+  });
+
+  const renewal = await postJson("/admin/accounts/codex/import", {
+    accessToken: codexIdToken("other-team", "fake-user-a"),
+    refreshToken: "fake-imported-refresh",
+    expiresAt: Date.now() + 3_600_000,
+  });
+  expect(renewal.status).toBe(200);
+  expect(await db.select().from(providerAccounts)).toMatchObject([
+    { id: EXISTING_ID, refreshToken: "fake-imported-refresh" },
+  ]);
+});
 
 test("a refresh that a reauthorization overtakes returns the new sign-in", async () => {
   await insertExisting(existingCodex("fake-team", null));
