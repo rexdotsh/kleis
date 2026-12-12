@@ -560,3 +560,82 @@ test("a concurrent first turn prevents a model denial from displacing the owner"
   expect(await codex("shared")).toBe(400);
   expect(calls).toEqual(["c", "c"]);
 });
+
+const opening = { role: "user", content: "hello" };
+const reply = { role: "assistant", content: "hi" };
+const next = { role: "user", content: "next" };
+const pi = (messages: object[], model = "claude-sonnet") =>
+  send("/anthropic/v1/messages", { "user-agent": "pi/1" }, { model, messages });
+
+test("pi keeps its account as the cache breakpoint moves, but a rewritten history with the same tail starts fresh", async () => {
+  await pi([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "hello", cache_control: { type: "ephemeral" } },
+      ],
+    },
+  ]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await pi([opening, reply, next]);
+  const summary = { role: "user", content: "summary" };
+  await pi([summary, reply, next, reply, next]);
+  await pi([opening, reply, next, reply, next]);
+  expect(calls).toEqual(["a", "a", "b", "a"]);
+});
+
+test("identical openings have no unique owner until their histories diverge", async () => {
+  await pi([opening]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await pi([opening]);
+  const left = [opening, reply, next];
+  const right = [opening, { ...reply, content: "other" }, next];
+  await pi(left);
+  await setPrimaryProviderAccount(db, "a", Date.now());
+  await pi(right);
+  await pi([...left, reply, next]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await pi([...right, reply, next]);
+  expect(calls).toEqual(["a", "b", "b", "a", "b", "a"]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(4);
+});
+
+test("a matching history cannot cross an explicit session, model or API key", async () => {
+  await pi([opening]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  const messages = [opening, reply, next];
+  await claude("explicit", {}, { messages });
+  await pi(messages, "claude-opus");
+  await pi(messages);
+  key = await createApiKey(db, {}, Date.now());
+  await pi([...messages, reply, next]);
+  expect(calls).toEqual(["a", "b", "b", "a", "b"]);
+});
+
+const headerlessCodex = (input: object[]) =>
+  send("/openai/v1/responses", {}, { model: "staged", input });
+const sealed = [
+  opening,
+  { type: "reasoning", encrypted_content: "opaque" },
+  next,
+];
+
+test("a headerless Codex history cannot claim model access or move sealed items after a pin edit", async () => {
+  await pin("d");
+  respond = () => Response.json({ status: "completed" });
+  await codex("supported");
+  await pin();
+  await headerlessCodex([opening]);
+  await pin("d");
+  expect(await headerlessCodex(sealed)).toBe(409);
+  expect(await headerlessCodex(sealed)).toBe(409);
+  expect(calls).toEqual(["d", "c"]);
+});
+
+test("Codex refuses to guess which of two identical openings owns a seal", async () => {
+  await headerlessCodex([opening]);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  await headerlessCodex([opening]);
+  expect(await headerlessCodex(sealed)).toBe(409);
+  expect(calls).toEqual(["c", "d"]);
+});

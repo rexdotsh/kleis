@@ -384,7 +384,7 @@ const proxyRequest = async (
       readPool,
       portable: isPortableCodexRequest({
         route,
-        sessionId: request?.id ?? null,
+        sessionId: request && !request.history ? request.id : null,
         headers: context.req.raw.headers,
         body: parsedRequestBody,
       }),

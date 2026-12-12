@@ -6,6 +6,7 @@ import { promptTokens } from "../../usage/prompt-cache";
 import {
   classifyTurn,
   mainFingerprint,
+  rememberHistory,
   type ConversationRequest,
 } from "../providers/conversation-request";
 import {
@@ -42,17 +43,22 @@ export const routeConversation = async (
 ): Promise<ConversationRoute> => {
   const { apiKeyId, provider, model, request, portable, readPool } = input;
   const store = bindingStoreFor(database);
-  const state = request ? await store.get(request.id) : null;
+  const state =
+    request && (!request.history || request.history.previous)
+      ? await store.get(request.id)
+      : null;
   const parent =
     request?.forkParentId && !state?.binding
       ? await store.get(request.forkParentId)
       : null;
   let pool = await readPool();
+  if (provider === "codex" && request?.history?.ambiguous)
+    return { account: null, blocked: "owner", binding: null, pool };
   const initial = state?.binding ?? null;
   const main = request !== null && classifyTurn(request, initial) === "main";
   const compacted = main && initial !== null && matchesMarker(request, initial);
   const claim =
-    request && provider === "codex"
+    request && !request.history && provider === "codex"
       ? codexModelAccessFor(database).beginTurn(
           request,
           model,
@@ -153,17 +159,15 @@ export const observeTurn = (
   const { binding, request, providerAccountId, startedAt, usage, status } =
     input;
   if (!binding || !request) return;
+  const success = status >= 200 && status < 300;
+  if (success && binding.providerAccountId === providerAccountId)
+    rememberHistory(request);
   const store = bindingStoreFor(database);
   const observation = { providerAccountId, startedAt };
   const turn = classifyTurn(request, binding);
   const { cachedTokens, contextTokens } = usage ? promptTokens(usage) : binding;
   const fingerprint = usage && mainFingerprint(request, contextTokens);
-  if (
-    status < 200 ||
-    status >= 300 ||
-    turn === "side" ||
-    (turn === "seed" && !fingerprint)
-  )
+  if (!success || turn === "side" || (turn === "seed" && !fingerprint))
     return store.touch(binding, observation);
   store.touch(binding, {
     ...observation,
