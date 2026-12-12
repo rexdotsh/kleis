@@ -3,7 +3,10 @@ import type { MoveCause } from "../../db/repositories/conversation-bindings";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
 import type { RoutingSettings } from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
-import { getCachedProviderAccountQuota } from "../providers/provider-account-tracking";
+import {
+  getCachedProviderAccountQuota,
+  providerAccountSnapshotsRestored,
+} from "../providers/provider-account-tracking";
 import {
   eligibleAccounts,
   selectRoutedAccount,
@@ -39,6 +42,7 @@ export type Placement = {
   cause?: MoveCause;
   blocked?: "owner" | "model" | "frozen";
   fresh?: PlacementCandidate;
+  forcedPrimary?: boolean;
 };
 
 type PlacementInput = {
@@ -62,6 +66,13 @@ export const choosePlacement = (
   database: Database,
   input: PlacementInput
 ): Placement => {
+  const plan = pickAccount(database, input);
+  if (input.settings.forcePrimary && plan.account?.isPrimary)
+    plan.forcedPrimary = true;
+  return plan;
+};
+
+const pickAccount = (database: Database, input: PlacementInput): Placement => {
   const { provider, pool, state, model, now, settings, forkParent } = input;
   const binding = state?.binding;
   const accounts = eligibleAccounts(pool, now);
@@ -99,9 +110,12 @@ export const choosePlacement = (
   }
 
   if (!codex && current && !binding) return { account: current };
-  const preferred = accounts[0];
-  if (!preferred) return { account: null };
   const boundClaude = !codex && current;
+  const primary = accounts.find((account) => account.isPrimary);
+  if (!settings.pooling && !pool.pinned && !primary)
+    return { account: boundClaude || null };
+  const preferred = primary ?? accounts[0];
+  if (!preferred) return { account: null };
   if (boundClaude && binding) {
     const idle =
       binding.lastMainAt !== null && now - binding.lastMainAt >= IDLE_MS;
@@ -124,6 +138,9 @@ export const choosePlacement = (
     .filter((seat) => seat.access !== "denied");
   const first = seats[0];
   if (!first) return modelBlocked;
+  const forced =
+    settings.forcePrimary && seats.find(({ account }) => account.isPrimary);
+  if (!binding && forced) return { account: forced.account };
   const parent = forkParent?.status === "settled" ? forkParent.binding : null;
   if (
     !binding &&
@@ -139,17 +156,15 @@ export const choosePlacement = (
   const pending = seats.find(({ id }) => id === state?.targetId);
   if (pending) return { account: pending.account };
 
-  // Background reconciliation and provisional choices ignore local bursts.
+  // Missing snapshots aren't evidence of an unexplored seat during startup.
   const burst =
-    settings.pooling && (state === null || state?.status === "settled")
+    settings.pooling &&
+    (state === null || state?.status === "settled") &&
+    Bun.peek.status(providerAccountSnapshotsRestored()) === "fulfilled"
       ? placementBurstFor(database).snapshot(now, model)
       : null;
-  const forced =
-    settings.forcePrimary &&
-    first.account === preferred &&
-    (!!boundClaude || !first.quota.exhausted);
   const smart = settings.pooling && !forced;
-  let target = first;
+  let target = forced || first;
   if (smart) {
     target =
       smartOrder(seats, {

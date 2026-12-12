@@ -12,7 +12,12 @@ import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
 import { invalidateLookupCaches } from "../../src/db/lookup-cache";
 import { patchRoutingSettings } from "../../src/db/repositories/routing-settings";
+import { createAccountSnapshotStore } from "../../src/domain/providers/account-snapshot-store";
 import { bindingIdForSession } from "../../src/domain/providers/conversation-request";
+import {
+  restoreProviderAccountSnapshots,
+  setAccountSnapshotStore,
+} from "../../src/domain/providers/provider-account-tracking";
 import {
   bindingStoreFor,
   createBindingStore,
@@ -44,6 +49,7 @@ const { createApiKey, findActiveApiKeyByValue, updateApiKey } =
 const {
   deleteProviderAccount,
   setPrimaryProviderAccount,
+  setProviderAccountsEnabled,
   markProviderAccountNeedsReauthorization,
 } = await import("../../src/db/repositories/provider-accounts");
 const { requireProxyApiKey } =
@@ -303,6 +309,30 @@ const holdCreate = () => {
   return { started: start.promise, release: () => resume.resolve(undefined) };
 };
 
+test("requests and estimates skip exploration without waiting for snapshot restoration", async () => {
+  respond = limits("5h", "0.2");
+  await claude("");
+  respond = message;
+  const gate = holdCreate();
+  const restore = restoreProviderAccountSnapshots(
+    db,
+    createAccountSnapshotStore(db)
+  );
+  await gate.started;
+  try {
+    await claude("during");
+    expect(calls).toEqual(["a", "a"]);
+    expect(await routed("next")).toBe("a");
+  } finally {
+    gate.release();
+    await restore;
+    setAccountSnapshotStore(null);
+  }
+  expect(await routed("next")).toBe("b");
+  await claude("next");
+  expect(calls).toEqual(["a", "a", "b"]);
+});
+
 test("a pin edit during concurrent binding creation wins before either request is forwarded", async () => {
   const gate = holdCreate();
   const pending = Promise.all([claude(), claude()]);
@@ -363,7 +393,7 @@ test("Smart keeps healthy idle conversations and moves at a cheap point only aft
   expect(calls).toEqual(["a", "a", "a", "b"]);
 });
 
-test("settings steer only eligible seats and never force an exhausted model window", async () => {
+test("force primary overrides an exhausted model window within the key's scope", async () => {
   respond = limits("7d_oi", "1");
   await claude();
   respond = message;
@@ -376,12 +406,13 @@ test("settings steer only eligible seats and never force an exhausted model wind
   });
   expect(await routed("next")).toBe("a");
   await claude("next");
-  expect(await routed("scoped", "claude-fable")).toBe("b");
+  await pin("a", "b");
+  expect(await routed("scoped", "claude-fable")).toBe("a");
   await claude("scoped", {}, { model: "anthropic/claude-fable" });
   await pin("b", "off");
   expect(await routed("pinned")).toBe("b");
   await claude("pinned");
-  expect(calls).toEqual(["a", "a", "b", "b"]);
+  expect(calls).toEqual(["a", "a", "a", "b"]);
 });
 
 test("a primary change during an idle move serves the source until the winner commits", async () => {
@@ -407,6 +438,35 @@ test("a primary change during an idle move serves the source until the winner co
     { cause: "idle", fromAccountId: "a", toAccountId: "b" },
   ]);
 });
+
+test("force primary still spreads across pins when the primary is out of scope", async () => {
+  await setProviderAccountsEnabled(db, "claude", true, Date.now());
+  await pin("b", "off");
+  await patchRoutingSettings(db, "claude", { forcePrimary: true });
+  await claude("first");
+  expect(await routed("second")).toBe("off");
+  await claude("second");
+  expect(calls).toEqual(["b", "off"]);
+});
+
+test.each(["disabled", "rejected"])(
+  "an unpinned %s primary only spills with pooling on",
+  async (reason) => {
+    const disabled = reason === "disabled";
+    if (disabled) await setPrimaryProviderAccount(db, "off", Date.now());
+    else
+      await markProviderAccountNeedsReauthorization(db, "a", "a", Date.now());
+    await patchRoutingSettings(db, "claude", { forcePrimary: true });
+    const alternate = disabled ? "a" : "b";
+    expect(await routed("bound")).toBe(alternate);
+    await claude("bound");
+    await patchRoutingSettings(db, "claude", { pooling: false });
+    expect(await routed("fresh")).toBeUndefined();
+    expect(await claude("fresh")).toBe(disabled ? 400 : 502);
+    await claude("bound");
+    expect(calls).toEqual([alternate, alternate]);
+  }
+);
 
 test("a hard override applies to a title, but disabled and rejected pins cannot escape to another seat", async () => {
   await claude();
@@ -606,6 +666,7 @@ test("a copied Codex checkpoint follows its known parent and cannot escape a rep
   await pin("d");
   await codex("parent");
   await pin();
+  await patchRoutingSettings(db, "codex", { forcePrimary: true });
   const history = {
     input: [{ type: "compaction", encrypted_content: "opaque" }],
   };

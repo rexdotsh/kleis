@@ -20,7 +20,6 @@ import {
 import { apiKeys, type Provider } from "../../db/schema";
 import { describeAccountLimits } from "../../domain/providers/account-limits";
 import { bindingIdForSession } from "../../domain/providers/conversation-request";
-import { providerAccountSnapshotsRestored } from "../../domain/providers/provider-account-tracking";
 import type { RoutingPool } from "../../domain/providers/provider-service";
 import { bindingStoreFor } from "../../domain/routing/binding-store";
 import { choosePlacement } from "../../domain/routing/route-plan";
@@ -117,7 +116,6 @@ export const createLimitsRoutes = (database: Database) =>
           bindingIdForSession(apiKey.id, provider, session)
         )
       : [];
-    await providerAccountSnapshotsRestored();
     const [[key], seats, counts, rows, ...bindings] = await database.batch([
       database
         .select({ ...routingScopes, key: apiKeys.key })
