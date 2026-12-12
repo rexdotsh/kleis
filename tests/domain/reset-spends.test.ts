@@ -259,6 +259,19 @@ describe.each(Object.keys(providers) as Provider[])(
       }
     );
 
+    test.skipIf(name !== "codex")(
+      "an unknown Codex result blocks spending another credit after a limits check",
+      async () => {
+        const account = await addAccount();
+        answer = () => Response.json({ code: "unrecognized" });
+        await spend(account);
+        await poll(account);
+        const retry = spend(account, provider.items[1], fixture.contender);
+        expect((await failure(retry)).message).toBe(IN_PROGRESS);
+        expect(sent).toHaveLength(1);
+      }
+    );
+
     test("a spend another process settled after this process's last limits check blocks a spend, even if it started before", async () => {
       const account = await addAccount();
       await database.insert(resetSpends).values({

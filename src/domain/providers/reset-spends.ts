@@ -184,6 +184,8 @@ export const redeemCodexResetCredit = async (
     throw conflict("not_current");
   }
   if (codexHasNothingToReset(account)) throw conflict("nothing_to_reset");
+  const redeemed = (code: string) =>
+    code === "reset" || code === "already_redeemed";
   const result = await spendReset(
     database,
     account,
@@ -198,7 +200,8 @@ export const redeemCodexResetCredit = async (
           creditId,
         })
       ),
-    () => true,
+    ({ code }) =>
+      redeemed(code) || code === "no_credit" || code === "nothing_to_reset",
     ({ code }) => code === "nothing_to_reset"
   ).catch(async (error: unknown) => {
     await reloadCodexQuota(database, account);
@@ -206,9 +209,7 @@ export const redeemCodexResetCredit = async (
   });
   if (result.code === "nothing_to_reset") return result;
   await reloadCodexQuota(database, account);
-  if (result.code === "reset" || result.code === "already_redeemed") {
-    scheduleConfirmingRead(database, account);
-  }
+  if (redeemed(result.code)) scheduleConfirmingRead(database, account);
   return result;
 };
 
