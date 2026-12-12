@@ -13,6 +13,10 @@ import {
   selectProviderAccounts,
   toProviderAccountRecord,
 } from "../../db/repositories/provider-accounts";
+import {
+  resolveRoutingSettings,
+  routingSettingsQuery,
+} from "../../db/repositories/routing-settings";
 import { apiKeys, type Provider } from "../../db/schema";
 import { describeAccountLimits } from "../../domain/providers/account-limits";
 import { bindingIdForSession } from "../../domain/providers/conversation-request";
@@ -114,19 +118,21 @@ export const createLimitsRoutes = (database: Database) =>
         )
       : [];
     await providerAccountSnapshotsRestored();
-    const [[key], seats, counts, ...bindings] = await database.batch([
+    const [[key], seats, counts, rows, ...bindings] = await database.batch([
       database
         .select({ ...routingScopes, key: apiKeys.key })
         .from(apiKeys)
         .where(eq(apiKeys.id, apiKey.id)),
       selectProviderAccounts(database),
       boundCountsQuery(database, apiKey.id),
+      routingSettingsQuery(database),
       ...ids.map((id) => bindingQuery(database, id)),
     ]);
     const now = Date.now();
     if (!key || key.key !== apiKey.key)
       return context.json({ error: "unauthorized" }, 401);
     const records = seats.map(toProviderAccountRecord);
+    const settings = resolveRoutingSettings(rows);
     const accounts = [];
     for (const [index, route] of requested.entries()) {
       const { provider } = route;
@@ -152,6 +158,7 @@ export const createLimitsRoutes = (database: Database) =>
         : null;
       const { account: routed } = choosePlacement(database, {
         provider,
+        settings: settings[provider],
         pool,
         state,
         now,
