@@ -252,6 +252,9 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
       requestPersisted = true;
       recordRequestCounters(statusCode, Date.now(), "proxy");
     },
+    recordRefusal(occurredAt: number): void {
+      recordRequestCounters(429, occurredAt, "upstream");
+    },
     recordFinal(
       statusCode: number,
       occurredAt = Date.now()
@@ -465,6 +468,11 @@ const proxyRequest = async (
   let sendAttempt: (account: ProviderAccountRecord) => Promise<ProxyAttempt>;
   let respondedAt = 0;
   let failedOver = false;
+  let release: (() => void) | undefined;
+  const releaseFailover = () => {
+    release?.();
+    release = undefined;
+  };
   // The first WebSocket frame can complete the stream before send resolves.
   const recordFinal = (status: number, at = Date.now()): void => {
     const usage = usageRecorder.recordFinal(status, at);
@@ -481,8 +489,10 @@ const proxyRequest = async (
       logWarn("binding_observation_failed", { provider: route.provider })
     );
   };
-  const onStreamEnd = (status: number) =>
+  const onStreamEnd = (status: number) => {
+    releaseFailover();
     recordFinal(status, respondedAt || Date.now());
+  };
 
   switch (route.provider) {
     case "codex": {
@@ -752,11 +762,20 @@ const proxyRequest = async (
           mode,
         });
       }
+      // A pool wait already counts the last refusal as the final outcome.
+      if (attempted.length) usageRecorder.recordRefusal(respondedAt);
       context.req.raw.signal.throwIfAborted();
       const target = next?.account ?? account;
       failedOver = !!next;
-      const release = next && admitFailover(target.id);
-      const result = await send(target).finally(release);
+      if (next) release = admitFailover(target.id);
+      const result = await send(target);
+      if (
+        release &&
+        (!result ||
+          result.rewritten ||
+          !isEventStreamResponse(result.attempt.response))
+      )
+        releaseFailover();
       if (!result) continue;
       if (result.rewritten) {
         recordFinal(429);
@@ -766,6 +785,7 @@ const proxyRequest = async (
       break;
     }
   } catch (error) {
+    releaseFailover();
     if (!context.req.raw.signal.aborted) usageRecorder.recordImmediate(500);
     throw error;
   }
@@ -776,6 +796,7 @@ const proxyRequest = async (
       responseToClient = await attempt.transformResponse(attempt.response);
       responseToClient.headers.delete("content-encoding");
     } catch (error) {
+      releaseFailover();
       context.set("proxyLogContext", {
         ...context.get("proxyLogContext"),
         stage: "response_transform",
