@@ -9,6 +9,7 @@ import {
   type AccountQuota,
   getCachedProviderAccountQuota,
   isTrackingAccount,
+  meterObservedAt,
   peekCodexResetCredits,
 } from "./provider-account-tracking";
 import { describeClaudeResets } from "./reset-spends";
@@ -70,7 +71,8 @@ const claudeLimitScope = (
 // A missing window doesn't apply. A window without a reading still matters
 // for placement, even though there's no percentage to show in /api/limits.
 export const quotaWindows = (
-  quota: AccountQuota | null
+  quota: AccountQuota | null,
+  observedAfter?: number
 ): QuotaWindow[] | null => {
   if (!quota) return null;
   const { data } = quota;
@@ -135,7 +137,13 @@ export const quotaWindows = (
       if (!window) return;
       const used =
         "utilization" in window ? window.utilization : window.percent;
-      add(label, scope, span, used, Date.parse(window.resetsAt ?? ""));
+      const reset = Date.parse(window.resetsAt ?? "");
+      const stale =
+        observedAfter !== undefined &&
+        !Number.isFinite(reset) &&
+        (used ?? 0) >= 100 &&
+        (meterObservedAt(window) ?? quota.fetchedAt ?? 0) <= observedAfter;
+      add(label, scope, span, stale ? null : used, reset);
     };
     meter("5h", fiveHour, ALL, 5 * 3600);
     meter("7d", sevenDay);
