@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
 
 import type { Database } from "../../src/db";
 import {
@@ -60,11 +68,15 @@ const request = (tokens: number) => {
   if (!turn) throw new Error("Missing session");
   return turn;
 };
-const observation = (startedAt: number, tokens: number) => {
+const observation = (
+  startedAt: number,
+  tokens: number,
+  providerAccountId = "a"
+) => {
   const turn = request(tokens);
   return {
     startedAt,
-    providerAccountId: "a",
+    providerAccountId,
     main: {
       contextTokens: tokens,
       cachedTokens: tokens - 100,
@@ -125,6 +137,7 @@ describe("conversation bindings", () => {
   });
 
   afterEach(async () => {
+    setSystemTime();
     await store.shutdown();
     await contender.shutdown();
     await database.batch([
@@ -215,6 +228,81 @@ describe("conversation bindings", () => {
       });
     }
   });
+
+  test("a cold store recovers mid-conversation and serves later turns from memory", async () => {
+    const moved = await store.move(row, "b", "manual", allow);
+    if (!moved.binding) throw new Error("Missing winner");
+    store.touch(moved.binding, observation(row.createdAt + 100, 8000, "b"));
+    await store.flush();
+    const restored = await contender.get(row.id);
+    expect(restored.binding).toMatchObject({
+      providerAccountId: "b",
+      version: moved.binding.version,
+      contextTokens: 8000,
+      compactionPending: moved.binding.version,
+    });
+    const reads = spyOn(fixture.contender.$client, "execute");
+    try {
+      setSystemTime(row.createdAt + 60_000);
+      expect(await contender.get(row.id)).toEqual(restored);
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  test("a stalled lookup neither delays cached turns nor freezes other conversations", async () => {
+    store = createBindingStore(database, { waitMs: 10 });
+    await store.get(row.id);
+    const other = await contender.create(session("key2"), allow);
+    const stalled = Promise.withResolvers<never>();
+    const spy = spyOn(database.$client, "execute").mockImplementationOnce(
+      () => stalled.promise
+    );
+    try {
+      const slow = store.get(session("key1", "child").id);
+      expect(await Promise.race([slow, store.get(row.id)])).toMatchObject({
+        status: "settled",
+        binding: row,
+      });
+      expect((await slow).status).toBe("frozen");
+      expect((await store.get(row.id)).status).toBe("settled");
+      expect((await store.get(session("key2").id)).binding).toEqual(
+        other.binding
+      );
+    } finally {
+      stalled.reject(new Error("unavailable"));
+      spy.mockRestore();
+    }
+  });
+
+  test.each([true, false])(
+    "a new primary supersedes a pending move only if the target becomes forbidden (allowed: %s)",
+    async (stillAllowed) => {
+      let primary = "b";
+      let allowed = true;
+      const release = delayBatch(database);
+      const move = store.move(row, primary, "idle", (id) =>
+        id === "b" && !allowed ? primary : id
+      );
+      try {
+        primary = "c";
+        allowed = stillAllowed;
+        expect(await store.move(row, primary, "idle", allow)).toMatchObject({
+          applied: false,
+          status: "pending",
+          binding: row,
+          targetId: "b",
+        });
+      } finally {
+        await release();
+      }
+      const result = await move;
+      expect(result.binding?.providerAccountId).toBe(allowed ? "b" : "c");
+      expect((await store.get(row.id)).binding).toEqual(result.binding);
+      expect(await bindingQuery(database, row.id)).toEqual([result.binding]);
+    }
+  );
 
   test("lost CAS immediately moves off a newly forbidden winner", async () => {
     await contender.move(row, "c", "manual", allow);
@@ -381,6 +469,7 @@ describe("conversation bindings", () => {
   });
 
   test("a move carries buffered context but clears the marker and rejects the old stream", async () => {
+    await contender.get(row.id);
     store.touch(row, observation(row.createdAt + 5, 8000));
     const move = await store.move(row, "b", "compaction", allow);
     expect(move.binding).toMatchObject({
@@ -391,13 +480,20 @@ describe("conversation bindings", () => {
     expect(await bindingMovesQuery(database)).toMatchObject([
       { contextTokens: 8000 },
     ]);
-    contender.touch(row, observation(row.createdAt + 10, 9000));
     if (!move.binding) throw new Error("Missing winner");
-    store.touch(move.binding, observation(row.createdAt + 30, 5000));
+    store.touch(move.binding, observation(row.createdAt + 30, 5000, "b"));
     await store.flush();
+    const updated = (await store.get(row.id)).binding;
+    expect(updated).toMatchObject({
+      contextTokens: 5000,
+      compactionPending: move.binding.version,
+      lastMainAt: row.createdAt + 30,
+    });
+    contender.touch(row, observation(row.createdAt + 40, 9000));
     await contender.flush();
-    expect((await contender.get(row.id)).binding).toEqual(move.binding);
-    expect(await bindingQuery(database, row.id)).toEqual([move.binding]);
+    contender.touch(row, observation(row.createdAt + 50, 10000));
+    expect((await contender.get(row.id)).binding).toEqual(updated);
+    expect(await bindingQuery(database, row.id)).toEqual([updated]);
   });
 
   test("expiry and re-creation cannot revive a stale writer", async () => {
