@@ -136,6 +136,25 @@ test("Claude reauthorization rejects a different or unverified known user/organi
   });
 });
 
+test("Codex sign-in preserves a UTF-8 email from JWT claims", async () => {
+  const email = "þóra@example.test";
+  const payload = Buffer.from(JSON.stringify({ email })).toString("base64url");
+  globalThis.fetch = (async () =>
+    Response.json({
+      access_token: `header.${payload}.signature`,
+      refresh_token: "fake-refresh",
+    })) as typeof fetch;
+
+  const { state } = await startProviderOAuth(database, "codex", {}, Date.now());
+  const account = await completeProviderOAuth(
+    database,
+    "codex",
+    { state, code: "fake-code" },
+    Date.now()
+  );
+  expect(account.metadata?.email).toBe(email);
+});
+
 test("Codex persists rotated credentials with a short usable expiry when expires_in is unusable", async () => {
   const id = crypto.randomUUID();
   const now = Date.now();

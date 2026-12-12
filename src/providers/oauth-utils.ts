@@ -7,11 +7,8 @@ const encodeBase64Url = (bytes: Uint8Array): string =>
     .replace(/=+$/, "");
 
 export const decodeBase64Url = (value: string): string => {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-  const padding = normalized.length % 4;
-  const padded =
-    padding === 0 ? normalized : normalized + "=".repeat(4 - padding);
-  return atob(padded);
+  const bytes = Uint8Array.fromBase64(value, { alphabet: "base64url" });
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 };
 
 export const readOAuthCallbackCode = (
