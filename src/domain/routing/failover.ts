@@ -1,6 +1,5 @@
 import type { Database } from "../../db";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
-import type { RoutingSettings } from "../../db/repositories/routing-settings";
 import { limitAppliesToModel } from "../../providers/account-tracking/limit-scope";
 import type {
   UsageLimitBlocker,
@@ -100,11 +99,6 @@ export const quotaFor = (
     claudeRest(account, model, now)?.until
   );
 
-export const canFailover = (
-  settings: RoutingSettings,
-  source: ProviderAccountRecord
-) => settings.failover && !(settings.forcePrimary && source.isPrimary);
-
 const admissions = new Map<string, number>();
 
 export const admitFailover = (id: string) => {
@@ -124,18 +118,18 @@ export const chooseFailover = (
     pool: RoutingPool;
     account: ProviderAccountRecord | null;
     pending: string | null;
-    settings: RoutingSettings;
+    failover: boolean;
+    forcedPrimary?: boolean;
   },
   model: string,
   attempted: readonly string[] = [],
   now = Date.now()
 ) => {
-  const { account: source, pool, pending, settings } = route;
-  if (!source || source.provider !== "claude" || !settings.failover)
-    return null;
+  const { account: source, pool, pending } = route;
+  if (!source || source.provider !== "claude" || !route.failover) return null;
   const rest = claudeRest(source, model, now);
   if (!attempted.length && !rest) return null;
-  if (!canFailover(settings, source))
+  if (route.forcedPrimary)
     return rest && { account: source, retryAt: rest.until };
   const accounts = eligibleAccounts(pool, now);
   if (!attempted.length && accounts.length < 2) return null;
