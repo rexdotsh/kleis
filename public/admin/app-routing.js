@@ -114,14 +114,14 @@ function routingRow(row, moves, filter) {
   const action = canMove
     ? `<button type="button" class="btn btn-sm" aria-label="Move ${short}" data-binding="${escapeHtml(id)}" ${mutationAttributes("move-binding", id)}>Move</button>`
     : "";
-  return `<div class="row t-route">
-    <span class="name">${path.map((label) => `<span class="ellipsis" title="${escapeHtml(label)}">${escapeHtml(label)}</span>`).join(" → ")}</span>
-    <span class="route-meta ellipsis muted small">${escapeHtml(provider)} · <span class="mono">${short}</span> · ${escapeHtml(detail)}<span class="l2"> · ${escapeHtml(key)}</span></span>
-    <span class="ellipsis d">${escapeHtml(key)}</span>
-    <span class="num d">${formatCompact(row.contextTokens)}</span>
-    <span class="num muted small">${escapeHtml(relativeTime(moves ? row.at : row.lastSeenAt))}</span>
-    ${moves ? "" : `<span class="num">${action}</span>`}
-  </div>`;
+  return `<tr class="row t-route">
+    <td class="name">${path.map((label) => `<span class="ellipsis" title="${escapeHtml(label)}">${escapeHtml(label)}</span>`).join(" → ")}</td>
+    <td class="route-meta ellipsis muted small">${escapeHtml(provider)} · <span class="mono">${short}</span> · ${escapeHtml(detail)}<span class="l2"> · ${escapeHtml(key)}</span></td>
+    <td class="ellipsis d">${escapeHtml(key)}</td>
+    <td class="num d">${formatCompact(row.contextTokens)}</td>
+    <td class="num muted small">${escapeHtml(relativeTime(moves ? row.at : row.lastSeenAt))}</td>
+    ${moves ? "" : `<td class="num">${action}</td>`}
+  </tr>`;
 }
 
 export function renderRoutingList() {
@@ -138,10 +138,17 @@ export function renderRoutingList() {
   const list = $("#routing-list");
   list.classList.toggle("moves", moves);
   list.innerHTML = rows.length
-    ? `<div class="row thead t-route">
-    <span>${moves ? "From → To" : "Account"}</span><span>${moves ? "Conversation · Reason" : "Conversation · Client"}</span>
-    <span>Key</span><span class="num">Context</span><span class="num">${moves ? "Moved" : "Last seen"}</span>
-  </div>${rows.join("")}`
+    ? `<table aria-label="${moves ? "Moves" : "Bindings"}">
+    <thead><tr class="row thead t-route">
+      <th scope="col">${moves ? "From → To" : "Account"}</th>
+      <th scope="col">${moves ? "Conversation · Reason" : "Conversation · Client"}</th>
+      <th scope="col" class="d">Key</th>
+      <th scope="col" class="num d">Context</th>
+      <th scope="col" class="num">${moves ? "Moved" : "Last seen"}</th>
+      ${moves ? "" : '<th scope="col" class="num">Action</th>'}
+    </tr></thead>
+    <tbody>${rows.join("")}</tbody>
+  </table>`
     : `<p class="empty-state">${filter ? "No matches" : `No ${view} yet`}</p>`;
 }
 
