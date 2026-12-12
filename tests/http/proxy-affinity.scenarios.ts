@@ -560,3 +560,127 @@ test("a concurrent first turn prevents a model denial from displacing the owner"
   expect(await codex("shared")).toBe(400);
   expect(calls).toEqual(["c", "c"]);
 });
+
+const opening = { role: "user", content: "hello" };
+const reply = { role: "assistant", content: "hi" };
+const next = { role: "user", content: "next" };
+const pi = (messages: object[], model = "claude-sonnet") =>
+  send("/anthropic/v1/messages", { "user-agent": "pi/1" }, { model, messages });
+
+test("pi keeps its account as the cache breakpoint moves, but a rewritten history with the same tail starts fresh", async () => {
+  await pi([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "hello", cache_control: { type: "ephemeral" } },
+      ],
+    },
+  ]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(0);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await pi([opening, reply, next]);
+  const summary = { role: "user", content: "summary" };
+  await pi([summary, reply, next, reply, next]);
+  await pi([opening, reply, next, reply, next]);
+  expect(calls).toEqual(["a", "a", "b", "a"]);
+});
+
+test("identical openings have no unique owner until their histories diverge", async () => {
+  await pi([opening]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await pi([opening]);
+  const left = [opening, reply, next];
+  const right = [opening, { ...reply, content: "other" }, next];
+  await pi(left);
+  await setPrimaryProviderAccount(db, "a", Date.now());
+  await pi(right);
+  await pi([...left, reply, next]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  await pi([...right, reply, next]);
+  expect(calls).toEqual(["a", "b", "b", "a", "b", "a"]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(2);
+});
+
+test("a matching history cannot cross an explicit session, model or API key", async () => {
+  await pi([opening]);
+  await setPrimaryProviderAccount(db, "b", Date.now());
+  const messages = [opening, reply, next];
+  await claude("explicit", {}, { messages });
+  await pi(messages, "claude-opus");
+  await pi(messages);
+  key = await createApiKey(db, {}, Date.now());
+  await pi([...messages, reply, next]);
+  expect(calls).toEqual(["a", "b", "b", "a", "b"]);
+});
+
+const headerlessCodex = (input: object[], headers = {}) =>
+  send("/openai/v1/responses", headers, { model: "staged", input });
+const sealed = [
+  opening,
+  { type: "reasoning", encrypted_content: "opaque" },
+  next,
+];
+
+test("a sessionless Codex opening binds only when its history continues, on the account that served it", async () => {
+  await headerlessCodex([opening]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(0);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  expect(await headerlessCodex(sealed)).toBe(200);
+  expect(calls).toEqual(["c", "c"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "c" },
+  ]);
+});
+
+test("losing the opening account during a deferred insert cannot send seals to the new primary", async () => {
+  await headerlessCodex([opening]);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  const gate = holdCreate();
+  const pending = headerlessCodex(sealed);
+  await gate.started;
+  try {
+    await deleteProviderAccount(db, "c");
+  } finally {
+    gate.release();
+  }
+  expect(await pending).toBe(409);
+  expect(calls).toEqual(["c"]);
+});
+
+test("a headerless Codex history cannot claim model access or move sealed items after a pin edit", async () => {
+  await pin("d");
+  respond = () => Response.json({ status: "completed" });
+  await codex("supported");
+  await pin();
+  await headerlessCodex([opening]);
+  await pin("d");
+  expect(await headerlessCodex(sealed)).toBe(409);
+  expect(await headerlessCodex(sealed)).toBe(409);
+  expect(calls).toEqual(["d", "c"]);
+});
+
+test("after identical Codex openings only a self-contained continuation can proceed", async () => {
+  await headerlessCodex([opening]);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  await headerlessCodex([opening]);
+  expect(await headerlessCodex(sealed)).toBe(409);
+  for (const item of [
+    { type: "item_reference", id: "remote" },
+    { type: "unknown" },
+  ])
+    expect(await headerlessCodex([opening, item, next])).toBe(409);
+  expect(
+    await headerlessCodex([opening, next], { "x-codex-turn-state": "opaque" })
+  ).toBe(409);
+  expect(await headerlessCodex([opening, next])).toBe(200);
+  expect(calls).toEqual(["c", "d", "d"]);
+});
+
+test("a denied ambiguous Codex turn cannot retry on another account", async () => {
+  await headerlessCodex([opening]);
+  await headerlessCodex([opening]);
+  respond = denial;
+  expect(await headerlessCodex([opening, next])).toBe(400);
+  expect(await headerlessCodex([opening, next])).toBe(400);
+  expect(calls).toEqual(["c", "c", "c"]);
+});
