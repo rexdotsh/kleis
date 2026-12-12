@@ -1,8 +1,9 @@
 import type { Provider } from "../../db/schema";
-import { isObjectRecord } from "../../utils/object";
+import { getObjectProperty, isObjectRecord } from "../../utils/object";
 import {
   claudeWindowScope,
   limitAppliesToModel,
+  type LimitScope,
 } from "../account-tracking/limit-scope";
 import type { LiveLimits } from "../account-tracking/live-limits";
 import { requiresClaudeExtraUsage } from "../claude-extra-usage";
@@ -13,6 +14,40 @@ import {
 import { readUpstreamErrorFields } from "./upstream-error";
 
 export type LimitResponseMode = "wait" | "fail";
+
+type UsageLimitInput = {
+  response: Response;
+  provider: Provider;
+  model: string;
+  liveLimits: LiveLimits | null;
+  errorPayload: unknown;
+  now: number;
+};
+
+export type UsageLimitBlocker = {
+  scope:
+    | Exclude<LimitScope, { kind: "unknown" }>
+    | { kind: "exact"; model: string; activeLimit?: string };
+  resetsAt: number | null;
+};
+
+type LimitRewrite = ReturnType<typeof readUpstreamErrorFields> & {
+  resetsAt: number | null;
+};
+
+export type UsageLimitClassification =
+  | { kind: "other" }
+  | { kind: "terminal" }
+  | {
+      kind: "throttle" | "unreadable" | "wait-only";
+      rewrite: LimitRewrite | null;
+    }
+  | {
+      kind: "exhausted";
+      blockers: UsageLimitBlocker[];
+      resetsAt: number | null;
+      rewrite: LimitRewrite | null;
+    };
 
 const nonnegativeNumber = (value: unknown): number | null => {
   if (typeof value !== "number" && typeof value !== "string") return null;
@@ -60,45 +95,78 @@ const claudeLimitHints = (headers: Headers, now: number) => {
   };
 };
 
-const exhaustedResets = (
-  limits: LiveLimits | null,
-  headers: Headers,
-  provider: Provider,
-  model: string,
-  now: number
-): number[] => {
-  if (provider === "claude") {
+const codexBodyReset = (payload: unknown, now: number) => {
+  const error = getObjectProperty(payload, "error");
+  const seconds = nonnegativeNumber(error?.resets_in_seconds);
+  const absolute = nonnegativeNumber(error?.resets_at);
+  return (
+    futureTimestamp(seconds === null ? null : now + seconds * 1000, now) ??
+    futureTimestamp(absolute === null ? null : absolute * 1000, now) ??
+    futureTimestamp(
+      typeof error?.resets_at === "string" ? Date.parse(error.resets_at) : null,
+      now
+    )
+  );
+};
+
+const usageLimits = (
+  input: UsageLimitInput,
+  bodyLimited: boolean
+): {
+  rejected: boolean;
+  blockers: UsageLimitBlocker[];
+  fallback?: number | null;
+} => {
+  const { liveLimits, model, now } = input;
+  const { headers } = input.response;
+  const blockers: UsageLimitBlocker[] = [];
+  if (input.provider === "claude") {
     const hints = claudeLimitHints(headers, now);
     const { rejected, claim } = hints;
-    const applies = (key: string) =>
-      limitAppliesToModel(claudeWindowScope(key), model);
-    const windows = limits?.provider === "claude" ? limits.windows : {};
-    let unifiedReset = hints.unifiedReset;
-    const resets: number[] = [];
+    const applicable = (key: string) => {
+      const scope = claudeWindowScope(key);
+      return scope.kind !== "unknown" && limitAppliesToModel(scope, model)
+        ? scope
+        : null;
+    };
+    const windows = liveLimits?.provider === "claude" ? liveLimits.windows : {};
+    // Live limits already assign unambiguous unified resets to rejected claims.
+    let unifiedReset = rejected && claim ? null : hints.unifiedReset;
+    let unrelated = false;
     for (const [key, window] of Object.entries(windows)) {
       if (key === claim) continue;
       const at = futureTimestamp(Date.parse(window.resetsAt ?? ""), now);
-      if (at === null) continue;
-      if ((window.utilization ?? 0) >= 100 && applies(key)) resets.push(at);
-      else if (at === unifiedReset) {
+      const full = (window.utilization ?? 0) >= 100;
+      const scope = applicable(key);
+      if (full && scope) {
+        if (at !== null || !window.resetsAt)
+          blockers.push({ scope, resetsAt: at });
+        continue;
+      }
+      if (full) unrelated = true;
+      if (at !== null && at === unifiedReset) {
         // A unified hint can repeat a window that doesn't block this model.
         unifiedReset = null;
+        unrelated = true;
       }
     }
     // A rejected claim is itself evidence of exhaustion, even without a reading.
     const { utilization, resetsAt } = windows[claim] ?? {};
-    const claimBlocks =
-      (rejected || (utilization ?? 0) >= 100) && applies(claim);
-    const claimedReset = claimBlocks
-      ? futureTimestamp(resetsAt ? Date.parse(resetsAt) : unifiedReset, now)
-      : null;
-    if (!rejected && claimedReset === null) return [];
-    if (claimedReset !== null) resets.push(claimedReset);
-    if (!claim && !resets.length && unifiedReset !== null)
-      resets.push(unifiedReset);
-    return resets;
+    const scope = applicable(claim);
+    const claimedReset =
+      scope && (rejected || (utilization ?? 0) >= 100)
+        ? futureTimestamp(resetsAt ? Date.parse(resetsAt) : unifiedReset, now)
+        : null;
+    if (!rejected && claimedReset === null) return { rejected, blockers: [] };
+    if (scope) blockers.push({ scope, resetsAt: claimedReset });
+    if (!claim && !unrelated && !blockers.length && unifiedReset !== null) {
+      blockers.push({
+        scope: { kind: "exact", model },
+        resetsAt: unifiedReset,
+      });
+    }
+    return { rejected, blockers, fallback: claim ? null : unifiedReset };
   }
-  if (provider !== "codex") return [];
   const activeLimit =
     headers
       .get("x-codex-active-limit")
@@ -118,7 +186,10 @@ const exhaustedResets = (
   )
     ? named
     : "codex";
-  const resets: number[] = [];
+  const scope: UsageLimitBlocker["scope"] =
+    named === "codex"
+      ? { kind: "all" }
+      : { kind: "exact", model, activeLimit: named };
   for (const [name, value] of headers) {
     if (windowFamily(name) !== family) continue;
     const prefix = name.slice(0, -"-used-percent".length);
@@ -133,9 +204,20 @@ const exhaustedResets = (
         timestamp(relative === null ? null : now + relative * 1000),
       now
     );
-    if (reset !== null) resets.push(reset);
+    if (
+      reset !== null ||
+      (bodyLimited && absolute === null && relative === null)
+    )
+      blockers.push({ scope, resetsAt: reset });
   }
-  return resets;
+  const fallback = bodyLimited ? codexBodyReset(input.errorPayload, now) : null;
+  if (bodyLimited && !blockers.length) {
+    blockers.push({
+      scope: scope.kind === "all" ? { kind: "exact", model } : scope,
+      resetsAt: fallback,
+    });
+  }
+  return { rejected: bodyLimited, blockers, fallback };
 };
 
 const clearRetryHeaders = (headers: Headers): void => {
@@ -206,7 +288,14 @@ export const createUsageLimitResponse = (input: {
           },
         };
   const headers = createProxyResponseHeaders(input.headers ?? {});
+  // Claude's SDK checks the veto before the 429 status, even with Retry-After.
+  const retry = headers.get("x-should-retry")?.toLowerCase();
   clearRetryHeaders(headers);
+  if (
+    input.provider === "claude" &&
+    (retry === "false" || (!fail && retry === "true"))
+  )
+    headers.set("x-should-retry", retry);
   let retryAt = reset;
   if (!fail && retryAt === null && input.provider === "claude") {
     // Back off even on a bare rejection without inventing a model reset.
@@ -223,58 +312,108 @@ export const createUsageLimitResponse = (input: {
   return Response.json(body, { status: 429, headers });
 };
 
-export const rewriteUsageLimitResponse = (input: {
-  response: Response;
-  provider: Provider;
-  model: string;
-  accountLabel: string | null;
-  liveLimits: LiveLimits | null;
-  errorPayload: unknown;
-  now: number;
-  mode?: LimitResponseMode;
-}): Response | null => {
-  if (input.response.status !== 429) return null;
+// The log-safe error fields drop unknown codes. A conflicting billing or
+// throttle code must still veto replay, even alongside a recognized type.
+const isQuotaError = (input: UsageLimitInput, rejected: boolean): boolean => {
+  const { errorPayload: payload, provider, response } = input;
+  if (!isObjectRecord(payload) || !isObjectRecord(payload.error)) return false;
+  const { error } = payload;
+  const details = getObjectProperty(error, "details");
   if (
-    input.provider === "claude" &&
-    requiresClaudeExtraUsage(input.response.headers, input.errorPayload)
-  ) {
+    (payload.type !== undefined && payload.type !== "error") ||
+    (error.message !== undefined && typeof error.message !== "string") ||
+    (error.details != null && !details) ||
+    response.bodyUsed ||
+    response.body?.locked ||
+    response.headers.get("x-should-retry")?.toLowerCase() === "false"
+  )
+    return false;
+
+  const codes = [error.code, payload.code, error.error_code, details?.code];
+  if (provider === "codex") {
+    const usage = "usage_limit_reached";
+    return (
+      (error.type == null ||
+        error.type === "rate_limit_error" ||
+        error.type === usage) &&
+      (error.type === usage || error.code === usage) &&
+      [...codes, details?.error_code].every(
+        (code) => code == null || code === usage
+      )
+    );
+  }
+  if (
+    !rejected ||
+    error.type !== "rate_limit_error" ||
+    codes.some((code) => code != null)
+  )
+    return false;
+
+  const header = (name: string) =>
+    response.headers.get(`anthropic-ratelimit-unified-${name}`);
+  const claim = header("representative-claim")?.trim();
+  const overage = header("overage-status");
+  const reason = header("overage-disabled-reason");
+  // Disabled credits can accompany a plan limit. Spend caps, lookup failures
+  // and a credit balance alone don't establish which plan window refused us.
+  if (
+    (overage && overage !== "rejected") ||
+    header("overage-in-use") === "true" ||
+    header("overage-daily-cap-paused") === "true"
+  )
+    return false;
+  if (!claim) return !reason && !overage && details?.error_code == null;
+  return (
+    limitAppliesToModel(claudeWindowScope(claim), input.model) &&
+    (reason === null ||
+      reason === "org_level_disabled" ||
+      reason === "overage_not_provisioned" ||
+      reason === "out_of_credits") &&
+    (details?.error_code == null ||
+      details.error_code === "extra_usage_out_of_credits")
+  );
+};
+
+// Only call for upstream HTTP responses, before sending anything downstream.
+export const classifyUsageLimit = (
+  input: UsageLimitInput
+): UsageLimitClassification => {
+  const { response, provider, errorPayload } = input;
+  if (response.status !== 429) return { kind: "other" };
+  if (
+    provider === "claude" &&
+    requiresClaudeExtraUsage(response.headers, errorPayload)
+  )
+    return { kind: "terminal" };
+  const fields = readUpstreamErrorFields(errorPayload);
+  const bodyLimited =
+    provider === "codex" &&
+    [fields.errorType, fields.errorCode].includes("usage_limit_reached");
+  const { rejected, blockers, fallback } = usageLimits(input, bodyLimited);
+  const resetsAt =
+    latestReset(blockers.map((block) => block.resetsAt)) ?? fallback ?? null;
+  const rewrite = rejected || blockers.length ? { ...fields, resetsAt } : null;
+  if (errorPayload == null) return { kind: "unreadable", rewrite };
+  if (blockers.length && isQuotaError(input, rejected))
+    return { kind: "exhausted", blockers, resetsAt, rewrite };
+  return { kind: rewrite ? "wait-only" : "throttle", rewrite };
+};
+
+export const rewriteUsageLimitResponse = (
+  input: UsageLimitInput & {
+    accountLabel: string | null;
+    mode?: LimitResponseMode;
+  },
+  classification = classifyUsageLimit(input)
+): Response | null => {
+  if (classification.kind === "other") return null;
+  if (classification.kind === "terminal") {
     const response = passthroughProxyResponse(input.response);
     clearRetryHeaders(response.headers);
     response.headers.set("x-should-retry", "false");
     return response;
   }
-  const payload = isObjectRecord(input.errorPayload)
-    ? input.errorPayload
-    : null;
-  const error = isObjectRecord(payload?.error) ? payload.error : null;
-  const { errorType, errorCode } = readUpstreamErrorFields(payload);
-  const seconds = nonnegativeNumber(error?.resets_in_seconds);
-  const absolute = nonnegativeNumber(error?.resets_at);
-  const bodyReset =
-    futureTimestamp(
-      seconds === null ? null : input.now + seconds * 1000,
-      input.now
-    ) ??
-    futureTimestamp(absolute === null ? null : absolute * 1000, input.now) ??
-    futureTimestamp(
-      typeof error?.resets_at === "string" ? Date.parse(error.resets_at) : null,
-      input.now
-    );
-  const resets = exhaustedResets(
-    input.liveLimits,
-    input.response.headers,
-    input.provider,
-    input.model,
-    input.now
-  );
-  const bodyLimited =
-    input.provider === "codex" &&
-    [errorType, errorCode].includes("usage_limit_reached");
-  const rejected =
-    input.provider === "claude" &&
-    input.response.headers.get("anthropic-ratelimit-unified-status") ===
-      "rejected";
-  if (!resets.length && !bodyLimited && !rejected) {
+  if (!classification.rewrite) {
     if (input.mode !== "fail") return null;
     const retryAt = retryReset(input.response.headers, input.now);
     if (retryAt === null || retryAt - input.now <= 60_000) return null;
@@ -283,16 +422,12 @@ export const rewriteUsageLimitResponse = (input: {
     response.headers.delete("retry-after-ms");
     return response;
   }
-  // Retry hints can describe throttling rather than the exhausted usage window.
-  const resetsAt = latestReset(resets) ?? (bodyLimited ? bodyReset : null);
   const response = createUsageLimitResponse({
     provider: input.provider,
     accountLabel: input.accountLabel,
-    resetsAt,
+    ...classification.rewrite,
     now: input.now,
     headers: input.response.headers,
-    errorType,
-    errorCode,
     mode: input.mode ?? "wait",
   });
   input.response.body?.cancel().catch(() => undefined);
