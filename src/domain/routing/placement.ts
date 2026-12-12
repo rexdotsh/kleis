@@ -29,7 +29,8 @@ export const quotaView = (
   let unknown = !windows.length;
   let maxUsed = 0;
   let shortUsed = 0;
-  const resets = [];
+  const weeks = [];
+  const shortHours = [];
   for (const window of windows) {
     const { spanSeconds } = window;
     if (window.resetsAt !== null && window.resetsAt <= now) {
@@ -52,14 +53,11 @@ export const quotaView = (
       unknown = true;
       continue;
     }
-    resets.push({ weekly, usedPercent, hour: Math.floor(reset / HOUR) });
+    const hour = Math.floor(reset / HOUR);
+    if (weekly) weeks.push({ usedPercent, hour });
+    else shortHours.push(hour);
   }
-  resets.sort(
-    (a, b) =>
-      Number(b.weekly) - Number(a.weekly) ||
-      (a.weekly ? b.usedPercent - a.usedPercent : 0) ||
-      a.hour - b.hour
-  );
+  weeks.sort((a, b) => b.usedPercent - a.usedPercent || a.hour - b.hour);
   const exhausted = recoveryAt !== null || maxUsed === 100;
   return {
     windows,
@@ -69,7 +67,8 @@ export const quotaView = (
     unknown,
     noSnapshot: meters === null,
     maxUsed,
-    resetHours: resets.map(({ hour }) => hour),
+    weeklyHours: weeks.map(({ hour }) => hour),
+    shortHours: shortHours.sort((a, b) => a - b),
   } as const;
 };
 
@@ -125,13 +124,13 @@ export class PlacementBurst {
   }
 }
 
-const compareHours = (a: number[], b: number[]) => {
+const compareHours = (a: number[], b: number[], count: number) => {
   for (const [index, hour] of a.entries()) {
     const other = b[index];
-    if (other === undefined) break;
+    if (index >= count || other === undefined) break;
     if (hour !== other) return hour - other;
   }
-  return a.length - b.length;
+  return 0;
 };
 
 // Pass the same burst snapshot for estimates and real placements; pass null
@@ -165,19 +164,38 @@ export const smartOrder = <T extends PlacementCandidate>(
     const priority = firstTry || (learn && access === "supported");
     return { candidate, recent, preferred, priority, explore, quota, id };
   };
-  return available
-    .map(rank)
-    .sort(
-      (a, b) =>
-        a.quota.tier.localeCompare(b.quota.tier) ||
-        Number(b.priority) - Number(a.priority) ||
-        Number(b.explore) - Number(a.explore) ||
-        Number(a.quota.unknown) - Number(b.quota.unknown) ||
-        (a.quota.tier === "c" ? a.quota.maxUsed - b.quota.maxUsed : 0) ||
-        compareHours(a.quota.resetHours, b.quota.resetHours) ||
-        a.recent - b.recent ||
-        Number(b.preferred) - Number(a.preferred) ||
-        a.id.localeCompare(b.id)
-    )
+  type Ranked = ReturnType<typeof rank>;
+  const compareRank = (a: Ranked, b: Ranked) =>
+    a.quota.tier.localeCompare(b.quota.tier) ||
+    Number(b.priority) - Number(a.priority) ||
+    Number(b.explore) - Number(a.explore) ||
+    Number(a.quota.unknown) - Number(b.quota.unknown) ||
+    (a.quota.tier === "c" ? a.quota.maxUsed - b.quota.maxUsed : 0);
+  const groups: Ranked[][] = [];
+  for (const seat of available.map(rank).sort(compareRank)) {
+    const group = groups.at(-1);
+    if (group?.[0] && compareRank(group[0], seat) === 0) group.push(seat);
+    else groups.push([seat]);
+  }
+  return groups
+    .flatMap((group) => {
+      if (group.length === 1) return group;
+      // Skipping missing windows pairwise can create cycles. Every tied seat
+      // must compare the same weekly and short positions.
+      const weeks = Math.min(
+        ...group.map(({ quota }) => quota.weeklyHours.length)
+      );
+      const shorts = Math.min(
+        ...group.map(({ quota }) => quota.shortHours.length)
+      );
+      return group.sort(
+        (a, b) =>
+          compareHours(a.quota.weeklyHours, b.quota.weeklyHours, weeks) ||
+          compareHours(a.quota.shortHours, b.quota.shortHours, shorts) ||
+          a.recent - b.recent ||
+          Number(b.preferred) - Number(a.preferred) ||
+          a.id.localeCompare(b.id)
+      );
+    })
     .map(({ candidate }) => candidate);
 };

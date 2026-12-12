@@ -154,6 +154,22 @@ test("the busiest applicable week decides first; later weeks and then short hour
   ).toEqual(["c", "a", "b", "primary"]);
 });
 
+test("uneven weekly coverage leaves shared short resets to break the tie", () => {
+  const seven_day = meter(70, 12);
+  const early = seat("early", {
+    seven_day,
+    seven_day_opus: meter(20, 40),
+    five_hour: meter(20, 1),
+  });
+  const middle = seat("middle", { seven_day, five_hour: meter(20, 2) });
+  const late = seat("primary", {
+    seven_day,
+    seven_day_opus: meter(20, 8),
+    five_hour: meter(20, 3),
+  });
+  expect(order([late, early, middle])).toEqual(["early", "middle", "primary"]);
+});
+
 test("an absent week is skipped; a missing reading waits behind complete snapshots", () => {
   const seats = [
     seat("primary", { five_hour: meter(30, 1), seven_day: meter(null, 2) }),
