@@ -48,6 +48,7 @@ const { createApiKey, findActiveApiKeyByValue, updateApiKey } =
   await import("../../src/db/repositories/api-keys");
 const {
   deleteProviderAccount,
+  findProviderAccountById,
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
   markProviderAccountNeedsReauthorization,
@@ -656,6 +657,7 @@ test("a plaintext side call cannot reassign a deleted owner's sealed history", a
   const history = { previous_response_id: "old" };
   await codex("thread", history);
   await deleteProviderAccount(db, "c");
+  expect(await findProviderAccountById(db, "c")).toBeNull();
   await codex("thread", { input: "write a title" });
   expect(await codex("thread", history)).toBe(409);
   expect(await codex("fresh")).toBe(200);
