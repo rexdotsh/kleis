@@ -95,6 +95,7 @@ const importAccountBodySchema = z.strictObject({
 });
 
 const updateAccountBodySchema = z.strictObject({
+  pooled: z.boolean().optional(),
   accountId: z.string().trim().max(200).nullable().optional(),
   label: z.string().trim().max(160).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -196,6 +197,7 @@ const toAdminAccountView = (account: ProviderAccountRecord) => ({
   accountId: account.accountId,
   isPrimary: account.isPrimary,
   enabled: account.enabled,
+  pooled: account.pooled,
   metadata: account.metadata,
   expiresAt: account.expiresAt,
   lastRefreshAt: account.lastRefreshAt,
@@ -438,9 +440,10 @@ export const adminAccountsRoutes = new Hono()
       }
 
       const updated = await updateProviderAccountProfile(db, id, {
-        label,
-        accountId,
-        metadata,
+        ...(body.label !== undefined && { label }),
+        ...(body.accountId !== undefined && { accountId }),
+        ...(body.metadata !== undefined && { metadata }),
+        ...(body.pooled !== undefined && { pooled: body.pooled }),
         now: Date.now(),
       });
 
