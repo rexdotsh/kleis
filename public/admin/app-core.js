@@ -388,6 +388,7 @@ function clearReauthorization() {
   if (state.activeOAuth) return;
   state.reauthorizeAccountId = null;
   $("#oauth-reauthorize-target").style.display = "none";
+  $("#oauth-reauthorize-label").textContent = "";
   $("#oauth-provider").disabled = false;
   $("#oauth-codex-mode").disabled = false;
   $("#btn-oauth-clear-target").disabled = false;
@@ -423,6 +424,12 @@ function cancelOAuthFlow() {
   clearReauthorization();
 }
 
+function clearImportFields() {
+  for (const field of $$('input[id^="import-"], textarea[id^="import-"]')) {
+    field.value = "";
+  }
+}
+
 function invalidateSessionRequests() {
   state.sessionRequestSeq++;
   state.dashboardAbort?.abort();
@@ -449,9 +456,16 @@ function logout() {
   state.token = "";
   Object.assign(state, sessionState());
   state.revealedKeyIds.clear();
-  $("#dash-content").innerHTML = "";
+  confirmAnchor = null;
+  clearImportFields();
+  for (const el of $$(`
+    #dash-content, #attention, #accounts-list, #accounts-count,
+    #keys-list, #keys-count, #reauthorize-list,
+    #confirm-message, #confirm-extras, #toast-container
+  `)) {
+    el.replaceChildren();
+  }
   $("#overview-loading").hidden = true;
-  $("#attention").innerHTML = "";
   $("#accounts-filter").value = "";
   $("#keys-filter").value = "";
   syncDashboardWindowButtons();
@@ -460,6 +474,7 @@ function logout() {
   $("#app").classList.remove("visible");
   $("#login-token").value = "";
   $("#login-error").textContent = "";
+  $("#app").dispatchEvent(new Event("logout"));
 }
 
 function escapeHtml(str) {
@@ -584,6 +599,7 @@ export {
   resolveConfirm,
   copyToClipboard,
   syncConnectControls,
+  clearImportFields,
   clearReauthorization,
   updateOAuthProviderUI,
   restartOAuthFlow,

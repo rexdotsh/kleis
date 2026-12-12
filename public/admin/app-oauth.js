@@ -77,6 +77,7 @@ async function handleLogin() {
 
 function enterApp() {
   state.sessionActive = true;
+  $("#login-token").value = "";
   $("#login-gate").classList.add("hidden");
   $("#app").classList.add("visible");
   const hash = location.hash.slice(1);

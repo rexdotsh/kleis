@@ -3,6 +3,7 @@ import {
   $,
   accountById,
   api,
+  clearImportFields,
   escapeHtml,
   mutation,
   parseOptionalJsonObject,
@@ -491,16 +492,7 @@ async function importAccountAction(request) {
     body: JSON.stringify(body),
   });
   toast("Account imported");
-  for (const id of [
-    "import-access-token",
-    "import-refresh-token",
-    "import-expires-at",
-    "import-account-id",
-    "import-label",
-    "import-metadata",
-  ]) {
-    $(`#${id}`).value = "";
-  }
+  clearImportFields();
   switchToTab("accounts");
   await loadAccounts();
 }
