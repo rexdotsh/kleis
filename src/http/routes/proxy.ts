@@ -3,7 +3,6 @@ import { Hono, type Context } from "hono";
 import { db } from "../../db";
 import {
   buildRequestUsageRow,
-  buildTokenUsageRow,
   MISSING_PROVIDER_ACCOUNT_ID,
 } from "../../db/repositories/request-usage";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
@@ -175,7 +174,6 @@ type ProxyAttempt = {
 };
 
 const createUsageRecorder = (input: UsageRecorderInput) => {
-  let requestOccurredAt = 0;
   let requestPersisted = false;
   let latestTokenUsage: TokenUsage | null = null;
   let promptCache = input.promptCache;
@@ -201,26 +199,10 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
     usageBuffer.add(buildRequestUsageRow(usageInput));
   };
 
-  const recordTokenCounters = (
-    tokenUsage: TokenUsage,
-    occurredAt: number
-  ): void => {
-    usageBuffer.add(
-      buildTokenUsageRow({
-        apiKeyId: input.apiKeyId,
-        providerAccountId: input.getProviderAccountId(),
-        provider: input.route.provider,
-        endpoint: input.route.endpoint,
-        model: input.model,
-        occurredAt,
-        tokenUsage,
-      })
-    );
-  };
-
   return {
     onTokenUsage(tokenUsage: TokenUsage): void {
-      if (!isTokenUsagePopulated(tokenUsage)) {
+      // Both stream relays report usage before the terminal status.
+      if (requestPersisted || !isTokenUsagePopulated(tokenUsage)) {
         return;
       }
 
@@ -236,26 +218,21 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
         }
       }
       latestTokenUsage = usage;
-      if (!requestPersisted) {
-        return;
-      }
-
-      recordTokenCounters(usage, requestOccurredAt || Date.now());
     },
     recordImmediate(statusCode: number): void {
-      requestOccurredAt = Date.now();
+      if (requestPersisted) return;
       requestPersisted = true;
-      recordRequestCounters(statusCode, requestOccurredAt, "proxy");
+      recordRequestCounters(statusCode, Date.now(), "proxy");
     },
     recordFinal(statusCode: number, occurredAt = Date.now()): void {
-      requestOccurredAt = occurredAt;
+      if (requestPersisted) return;
+      requestPersisted = true;
       recordRequestCounters(
         statusCode,
-        requestOccurredAt,
+        occurredAt,
         "upstream",
         latestTokenUsage
       );
-      requestPersisted = true;
     },
   };
 };
@@ -359,8 +336,9 @@ const proxyRequest = async (
   const headers = createUpstreamProxyHeaders(context.req.raw.headers);
   let sendAttempt: (account: ProviderAccountRecord) => Promise<ProxyAttempt>;
   let respondedAt = 0;
+  // The first WebSocket frame can complete the stream before send resolves.
   const onStreamEnd = (statusCode: number): void =>
-    usageRecorder.recordFinal(statusCode, respondedAt);
+    usageRecorder.recordFinal(statusCode, respondedAt || Date.now());
 
   switch (route.provider) {
     case "codex": {
@@ -402,6 +380,7 @@ const proxyRequest = async (
             sessionId: codexSessionId,
             upstreamSessionId: codexUpstreamSessionId,
             onTokenUsage: usageRecorder.onTokenUsage,
+            onStreamEnd,
             onLiveLimits: (limits) =>
               recordProviderAccountLiveLimits(attemptAccount, limits),
             signal: context.req.raw.signal,
@@ -576,7 +555,7 @@ const proxyRequest = async (
     }
   }
 
-  if (!attempt.transformResponse || !isEventStreamResponse(responseToClient)) {
+  if (!isEventStreamResponse(responseToClient)) {
     usageRecorder.recordFinal(attempt.response.status);
   }
   return responseToClient;
