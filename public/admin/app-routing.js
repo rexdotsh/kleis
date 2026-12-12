@@ -27,12 +27,12 @@ const settingsRows = [
   [
     "forcePrimary",
     "Force primary",
-    "Override pooling with the first pin or primary.",
+    "Use the primary for new chats if the key allows it. Wait at the quota limit.",
   ],
   [
     "failover",
     "Failover",
-    "Retry confirmed quota 429s on another account, even with pooling off or force primary on.",
+    "Retry only confirmed quota 429s on another account, except for forced-primary requests.",
   ],
 ];
 
