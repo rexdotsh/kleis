@@ -965,6 +965,14 @@ test("a forced primary waits for its reset without using a spare", async () => {
   expect(calls).toEqual(["a"]);
 });
 
+const recordedUsage = async () => {
+  await flushProxyUsage();
+  return db
+    .select()
+    .from(requestUsageBuckets)
+    .orderBy(requestUsageBuckets.providerAccountId);
+};
+
 test("a refused main turn streams once on the serving account even while the binding write stalls", async () => {
   await claude();
   await store.flush();
@@ -983,9 +991,19 @@ test("a refused main turn streams once on the serving account even while the bin
     expect(await claude()).toBe(200);
     await gate.started;
     expect(await routed("thread")).toBe("b");
-    await flushProxyUsage();
-    expect(await db.select().from(requestUsageBuckets)).toMatchObject([
-      { providerAccountId: "b", requestCount: 1, inputTokens: 2000 },
+    expect(await recordedUsage()).toMatchObject([
+      {
+        providerAccountId: "a",
+        requestCount: 1,
+        rateLimitCount: 1,
+        totalTokens: 0,
+      },
+      {
+        providerAccountId: "b",
+        requestCount: 1,
+        successCount: 1,
+        inputTokens: 2000,
+      },
     ]);
   } finally {
     gate.release();
@@ -1253,4 +1271,58 @@ test("even a portable first Codex quota refusal stays on its owner", async () =>
     input: [{ type: "compaction", encrypted_content: "opaque" }],
   });
   expect(calls).toEqual(["c", "c"]);
+});
+
+test("a pool wait counts each HTTP refusal once, including the last alternate", async () => {
+  await addSeat("e");
+  respond = () => refusal(3600);
+  expect((await anonymous()).status).toBe(429);
+  const rows = await recordedUsage();
+  expect(rows.map((row) => row.providerAccountId)).toEqual(["a", "b", "e"]);
+  for (const row of rows)
+    expect(row).toMatchObject({
+      requestCount: 1,
+      rateLimitCount: 1,
+      totalTokens: 0,
+    });
+});
+
+test("failover holds SSE slots through the first frame and releases them on cancellation or EOF", async () => {
+  const frame = await stream({
+    type: "message_start",
+    message: { usage: { input_tokens: 7 } },
+  }).bytes();
+  respond = () => {
+    if (calls.at(-1) === "a") return refusal(3600);
+    const body = new ReadableStream({
+      start: (controller) => controller.enqueue(frame),
+    });
+    return new Response(body, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+  const first = await anonymous();
+  const second = await anonymous();
+  const reader = first.body?.getReader();
+  try {
+    expect((await reader?.read())?.done).toBe(false);
+    respond = () =>
+      stream({ type: "error", error: { type: "overloaded_error" } });
+    expect((await anonymous()).status).toBe(429);
+    await reader?.cancel();
+    expect(await claude("")).toBe(200);
+    respond = () => stream({ type: "message_stop" });
+    expect(await claude("")).toBe(200);
+    const rows = await recordedUsage();
+    expect(rows.find((row) => row.providerAccountId === "b")).toMatchObject({
+      requestCount: 3,
+      clientErrorCount: 1,
+      serverErrorCount: 1,
+      successCount: 1,
+      inputTokens: 7,
+    });
+  } finally {
+    await reader?.cancel();
+    await second.body?.cancel();
+  }
 });
