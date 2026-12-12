@@ -78,10 +78,16 @@ type Operation = {
   done: Promise<WriteResult>;
   creating?: Promise<WriteResult | undefined>;
 };
-const newChange = (from: Binding, to: string, cause: MoveCause | null) => ({
+const newChange = (
+  from: Binding,
+  to: string,
+  cause: MoveCause | null,
+  explicit?: boolean
+) => ({
   from,
   to,
   cause,
+  explicit,
   token: crypto.randomUUID(),
 });
 type Change = ReturnType<typeof newChange>;
@@ -260,13 +266,14 @@ export const createBindingStore = (
   // A timeout only stops waiting. Limit the underlying requests too, leaving
   // room for a fence while the original batch is still running.
   let outstanding = 0;
-  const persist = async ({ from, to, cause, token }: Change) => {
+  const persist = async ({ from, to, cause, token, explicit }: Change) => {
     if (outstanding >= MAX_IN_FLIGHT * 2) throw new Error("Binding store busy");
     outstanding++;
     try {
+      const at = Date.now();
       return cause
-        ? await compareAndMove(database, from, to, cause, token, Date.now())
-        : await insertBinding(database, from);
+        ? await compareAndMove(database, from, to, cause, token, at, explicit)
+        : await insertBinding(database, from, explicit);
     } finally {
       outstanding--;
     }
@@ -342,7 +349,8 @@ export const createBindingStore = (
     row: Binding,
     targetId: string,
     cause: MoveCause | null,
-    resolve: ResolveAccount
+    resolve: ResolveAccount,
+    explicit?: boolean
   ): Promise<WriteResult> => {
     const { id } = row;
     const active = operations.get(id);
@@ -366,7 +374,7 @@ export const createBindingStore = (
       binding: source,
       targetId,
     };
-    const change = newChange(source, targetId, cause);
+    const change = newChange(source, targetId, cause, explicit);
     const done = reconcile(change, state, resolve).finally(() =>
       operations.delete(id)
     );
@@ -443,14 +451,17 @@ export const createBindingStore = (
     estimate,
     touch,
     flush,
-    create: (input: Placement, resolve: ResolveAccount) =>
-      write(provisionalBinding(input), input.providerAccountId, null, resolve),
+    create: (input: Placement, resolve: ResolveAccount, explicit?: boolean) => {
+      const row = provisionalBinding(input);
+      return write(row, row.providerAccountId, null, resolve, explicit);
+    },
     move: (
       from: Binding,
       to: string,
       cause: MoveCause,
-      resolve: ResolveAccount
-    ) => write(from, to, cause, resolve),
+      resolve: ResolveAccount,
+      explicit?: boolean
+    ) => write(from, to, cause, resolve, explicit),
     async prune(now = Date.now()) {
       await flush();
       if (touches.length) return;

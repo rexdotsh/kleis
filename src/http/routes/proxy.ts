@@ -11,6 +11,7 @@ import type { ProviderAccountRecord } from "../../db/repositories/provider-accou
 import { getRoutingSettings } from "../../db/repositories/routing-settings";
 import { recordProviderAccountLiveLimits } from "../../domain/providers/provider-account-tracking";
 import {
+  automaticAccounts,
   eligibleAccounts,
   findRoutingPool,
   prepareRoutedAccount,
@@ -20,6 +21,7 @@ import {
 import {
   observeTurn,
   routeConversation,
+  RoutingChangedError,
   type ConversationRoute,
 } from "../../domain/routing/affinity";
 import {
@@ -271,8 +273,6 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
   };
 };
 
-class RoutingChangedError extends Error {}
-
 // A binding write or credential refresh can outlive a key edit. Read through
 // the same generation caches for the initial choice, reconciliation and replay.
 const proxyPoolReader = (
@@ -420,6 +420,16 @@ const proxyRequest = async (
             }),
     });
     if (selection.blocked === "frozen") throw new RoutingChangedError();
+    if (selection.blocked === "pool") {
+      usageRecorder.recordImmediate(400);
+      return context.json(
+        proxyErrorResponse(
+          `No ${route.provider} account is available for automatic routing. Include a healthy account in the pool or pin this key to an account.`,
+          "account_pool_empty"
+        ),
+        400
+      );
+    }
     if (selection.blocked) {
       const owner = selection.blocked === "owner";
       const status = owner ? 409 : 400;
@@ -726,7 +736,11 @@ const proxyRequest = async (
         const generation = lookupCacheGeneration();
         const settings = (await getRoutingSettings(db)).claude;
         selection.pool = await readPool();
-        const eligible = eligibleAccounts(selection.pool, Date.now());
+        const eligible = automaticAccounts(
+          selection.pool,
+          eligibleAccounts(selection.pool, Date.now()),
+          served.id
+        );
         const current = eligible.find((seat) => seat.id === served.id);
         if (
           generation === lookupCacheGeneration() &&
