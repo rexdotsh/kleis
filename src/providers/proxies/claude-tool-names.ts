@@ -43,13 +43,7 @@ export const mapClaudeRequestToolNames = (
     return { payload, toolNames };
   }
 
-  const tools: unknown[] = Array.isArray(payload.tools) ? payload.tools : [];
-  const fixedNames = new Set<unknown>();
-  for (const tool of tools) {
-    if (isObjectRecord(tool) && isFixedNameTool(tool)) {
-      fixedNames.add(tool.name);
-    }
-  }
+  const fixedNames = new Set<string>();
 
   const rename = (record: JsonObject, key: string): JsonObject => {
     const name = record[key];
@@ -67,10 +61,37 @@ export const mapClaudeRequestToolNames = (
     return withField(record, key, upstream);
   };
 
-  const mapTool = (tool: unknown): unknown =>
-    isObjectRecord(tool) && !isFixedNameTool(tool)
-      ? rename(tool, "name")
-      : tool;
+  // Process definitions in transcript order so a later redefinition can't
+  // change the names in an already cached prefix.
+  const mapTool = (tool: unknown): unknown => {
+    if (!isObjectRecord(tool) || typeof tool.name !== "string") {
+      return tool;
+    }
+    if (isFixedNameTool(tool)) {
+      fixedNames.add(tool.name);
+      return tool;
+    }
+    fixedNames.delete(tool.name);
+    return rename(tool, "name");
+  };
+
+  const mapToolChange = (block: JsonObject): JsonObject => {
+    const { tool } = block;
+    if (!isObjectRecord(tool)) {
+      return block;
+    }
+    if (tool.type === "tool_reference") {
+      return withField(block, "tool", rename(tool, "name"));
+    }
+    if (block.type === "tool_addition" && tool.type === "tool_definition") {
+      return withField(
+        block,
+        "tool",
+        withField(tool, "definition", mapTool(tool.definition))
+      );
+    }
+    return block;
+  };
 
   const mapToolResultItem = (item: unknown): unknown =>
     isObjectRecord(item) && item.type === "tool_reference"
@@ -80,6 +101,9 @@ export const mapClaudeRequestToolNames = (
   const mapBlock = (block: unknown): unknown => {
     if (!isObjectRecord(block)) {
       return block;
+    }
+    if (block.type === "tool_addition" || block.type === "tool_removal") {
+      return mapToolChange(block);
     }
     // Toolset members (browser, computer) keep their fixed names.
     if (block.type === "tool_use" && typeof block.toolset_name !== "string") {
@@ -100,13 +124,15 @@ export const mapClaudeRequestToolNames = (
       ? withField(message, "content", mapList(message.content, mapBlock))
       : message;
 
+  const tools = mapList(payload.tools, mapTool);
+  const messages = mapList(payload.messages, mapMessage);
   const toolChoice =
     isObjectRecord(payload.tool_choice) && payload.tool_choice.type === "tool"
       ? rename(payload.tool_choice, "name")
       : payload.tool_choice;
 
-  let mapped = withField(payload, "tools", mapList(payload.tools, mapTool));
+  let mapped = withField(payload, "tools", tools);
   mapped = withField(mapped, "tool_choice", toolChoice);
-  mapped = withField(mapped, "messages", mapList(payload.messages, mapMessage));
+  mapped = withField(mapped, "messages", messages);
   return { payload: mapped, toolNames };
 };
