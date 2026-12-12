@@ -213,17 +213,19 @@ export const completeReauthLink = async (
       providerAccountId: account.id,
       ...errorLogFields(error),
     });
-    const revoked = await recordReauthLinkFailure(
+    const status = await recordReauthLinkFailure(
       database,
       link.id,
       REAUTH_LINK_MAX_FAILED_ATTEMPTS,
       Date.now()
     );
-    throw new ReauthLinkError(
-      revoked
-        ? "Too many failed attempts, so this link no longer works. Ask for a new one."
-        : failureMessage(error),
-      !revoked
-    );
+    if (status === "unavailable") throw unavailable();
+    if (status === "attempt_limit") {
+      throw new ReauthLinkError(
+        "Too many failed attempts, so this link no longer works. Ask for a new one.",
+        false
+      );
+    }
+    throw new ReauthLinkError(failureMessage(error), true);
   }
 };

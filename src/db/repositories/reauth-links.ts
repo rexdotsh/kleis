@@ -123,13 +123,12 @@ export const findOpenReauthLinkOAuthState = async (
     .where(and(eq(reauthLinks.id, linkId), isOpen(now)))
     .get()) ?? null;
 
-// Returns whether the link is now revoked; it is once it reaches the cap.
 export const recordReauthLinkFailure = async (
   database: Database,
   linkId: string,
   maxFailedAttempts: number,
   now: number
-): Promise<boolean> => {
+): Promise<"open" | "attempt_limit" | "unavailable"> => {
   const [row] = await database
     .update(reauthLinks)
     .set({
@@ -138,7 +137,8 @@ export const recordReauthLinkFailure = async (
     })
     .where(and(eq(reauthLinks.id, linkId), isOpen(now)))
     .returning({ revokedAt: reauthLinks.revokedAt });
-  return typeof row?.revokedAt === "number";
+  if (!row) return "unavailable";
+  return row.revokedAt === null ? "open" : "attempt_limit";
 };
 
 export const listProviderAccountsWithReauthLinks = async (

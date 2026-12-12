@@ -438,7 +438,7 @@ test("a saved sign-in uses up its link even when reading the account back fails"
   expect((await app.request(`/reauth/${token}`)).status).toBe(404);
 });
 
-test("a link superseded during a failed completion stays revoked", async () => {
+test("a failed completion reports a superseded link as gone", async () => {
   await insertAccount();
   const token = await shareLink();
   const state = await startLink(token);
@@ -450,8 +450,7 @@ test("a link superseded during a failed completion stays revoked", async () => {
     });
   });
 
-  await completeLink(token, state);
-
+  expect((await completeLink(token, state)).status).toBe(410);
   expect((await app.request(`/reauth/${token}`)).status).toBe(404);
 });
 
