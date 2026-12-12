@@ -78,16 +78,19 @@ type Operation = {
   done: Promise<WriteResult>;
   creating?: Promise<WriteResult | undefined>;
 };
+// A remembered owner can keep its seat, but cannot authorize a replacement.
+type ExplicitPlacement = boolean | "insert-only";
 const newChange = (
   from: Binding,
   to: string,
   cause: MoveCause | null,
-  explicit?: boolean
+  explicit?: ExplicitPlacement
 ) => ({
   from,
   to,
   cause,
-  explicit,
+  explicit: explicit === "insert-only" ? undefined : explicit,
+  explicitInsert: !!explicit,
   token: crypto.randomUUID(),
 });
 type Change = ReturnType<typeof newChange>;
@@ -266,14 +269,15 @@ export const createBindingStore = (
   // A timeout only stops waiting. Limit the underlying requests too, leaving
   // room for a fence while the original batch is still running.
   let outstanding = 0;
-  const persist = async ({ from, to, cause, token, explicit }: Change) => {
+  const persist = async (change: Change) => {
+    const { from, to, cause, token, explicit } = change;
     if (outstanding >= MAX_IN_FLIGHT * 2) throw new Error("Binding store busy");
     outstanding++;
     try {
       const at = Date.now();
       return cause
         ? await compareAndMove(database, from, to, cause, token, at, explicit)
-        : await insertBinding(database, from, explicit);
+        : await insertBinding(database, from, change.explicitInsert);
     } finally {
       outstanding--;
     }
@@ -350,7 +354,7 @@ export const createBindingStore = (
     targetId: string,
     cause: MoveCause | null,
     resolve: ResolveAccount,
-    explicit?: boolean
+    explicit?: ExplicitPlacement
   ): Promise<WriteResult> => {
     const { id } = row;
     const active = operations.get(id);
@@ -451,7 +455,11 @@ export const createBindingStore = (
     estimate,
     touch,
     flush,
-    create: (input: Placement, resolve: ResolveAccount, explicit?: boolean) => {
+    create: (
+      input: Placement,
+      resolve: ResolveAccount,
+      explicit?: ExplicitPlacement
+    ) => {
       const row = provisionalBinding(input);
       return write(row, row.providerAccountId, null, resolve, explicit);
     },

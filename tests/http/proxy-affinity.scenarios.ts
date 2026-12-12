@@ -1096,6 +1096,16 @@ test("an empty pool reports the opt-out without flagging an unused sign-in; pool
   expect(calls).toEqual(["a"]);
 });
 
+test("a sessionless continuation can bind to its opening account after it opts out", async () => {
+  await pi([opening]);
+  await setPooling("a", false);
+  expect(await pi([opening, reply, next])).toBe(200);
+  expect(calls).toEqual(["a", "a"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "a" },
+  ]);
+});
+
 test("a warm excluded owner gets the first turn and can fail over to the only included seat", async () => {
   await claude();
   await setPooling("a", false);

@@ -211,6 +211,20 @@ describe("conversation bindings", () => {
     expect(await bindingMovesQuery(database)).toEqual([]);
   });
 
+  test("retaining an opening owner cannot authorize an excluded replacement during reconciliation", async () => {
+    await database.insert(providerAccounts).values({
+      ...account("excluded"),
+      pooled: false,
+    });
+    const result = await store.create(
+      session("key2"),
+      () => "excluded",
+      "insert-only"
+    );
+    expect(result.binding?.providerAccountId).toBe("a");
+    expect(await bindingMovesQuery(database)).toEqual([]);
+  });
+
   test("two stores racing a move adopt the same winner with one history entry", async () => {
     const results = await Promise.all([
       store.move(row, "b", "manual", allow),
