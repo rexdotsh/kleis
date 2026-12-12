@@ -1517,10 +1517,7 @@ describe("proxy contract: codex", () => {
             "invalid_previous_response_id"
           );
         } else {
-          const failed = await pending;
-          expect(failed?.status).toBe(502);
-          expect(failed?.headers.get("x-should-retry")).toBe("false");
-          expect(await failed?.text()).not.toContain("PRIVATE_RESPONSE_ID");
+          expect(await pending).toBeNull();
         }
         const calls = afterOutput ? error.mock.calls : warn.mock.calls;
         expect(calls).toHaveLength(1);
@@ -1638,6 +1635,7 @@ describe("proxy contract: codex", () => {
         accountKey: "fake-account",
       });
       expect(response?.status).toBe(502);
+      expect(response?.headers.get("x-should-retry")).toBe("false");
       expect(sent).toHaveLength(1);
       expect(sockets[0]?.terminated).toBe(true);
     } finally {
@@ -2712,6 +2710,33 @@ describe("proxy contract: codex", () => {
     expect(sentBodies).toHaveLength(2);
   });
 
+  test("does not replay over HTTP if the socket closes after a connection-limit retry", async () => {
+    const sent: unknown[] = [];
+    const sockets = installManualCodexWebSocketMock(sent);
+    const pending = tryProxyCodexWebSocket({
+      headers: new Headers(),
+      accountKey: "fake-account",
+      bodyJson: codexStreamingUsageBody,
+    });
+    await waitFor(() => sent.length === 1);
+    sockets[0]?.dispatch("message", {
+      data: JSON.stringify({
+        type: "error",
+        error: { code: "websocket_connection_limit_reached" },
+      }),
+    });
+    await waitFor(() => sent.length === 2);
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      sockets[1]?.dispatch("close", { code: 1006 });
+      const response = await pending;
+      expect(response?.status).toBe(502);
+      expect(response?.headers.get("x-should-retry")).toBe("false");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("ignores queued rejections and closes from a replaced socket", async () => {
     const sentBodies: unknown[] = [];
     const sockets = installManualCodexWebSocketMock(sentBodies);
@@ -2988,6 +3013,50 @@ describe("proxy contract: codex", () => {
     expect(fallback).toBeNull();
     expect(sockets).toHaveLength(6);
     expect(sentBodies).toHaveLength(0);
+  });
+
+  test("allows full HTTP fallback when a reused socket closes before the turn's first event", async () => {
+    const sent: unknown[] = [];
+    const sockets = installManualCodexWebSocketMock(sent);
+    const session = {
+      headers: new Headers(),
+      accountKey: "fake-account",
+      sessionId: "reused",
+    };
+    const first = { role: "user", content: "hello" };
+    const next = { role: "user", content: "continue" };
+    const initial = tryProxyCodexWebSocket({
+      ...session,
+      bodyJson: { ...codexStreamingUsageBody, input: [first] },
+    });
+    await waitFor(() => sent.length === 1);
+    sockets[0]?.dispatch("message", {
+      data: JSON.stringify({
+        type: "response.completed",
+        response: { id: "resp_first", status: "completed" },
+      }),
+    });
+    await (await initial)?.text();
+
+    const bodyJson = { ...codexStreamingUsageBody, input: [first, next] };
+    const pending = tryProxyCodexWebSocket({ ...session, bodyJson });
+    await waitFor(() => sent.length === 2);
+    expect(sent[1]).toMatchObject({
+      previous_response_id: "resp_first",
+      input: [next],
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      sockets[0]?.dispatch("close", { code: 1006 });
+      expect(await pending).toBeNull();
+      expect(bodyJson).toEqual({
+        ...codexStreamingUsageBody,
+        input: [first, next],
+      });
+      expect(sockets[0]?.terminated).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("isolates close-before-terminal fallback to one session", async () => {

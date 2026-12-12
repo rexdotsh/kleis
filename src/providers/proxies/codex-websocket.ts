@@ -959,7 +959,7 @@ export const tryProxyCodexWebSocket = async (
     try {
       resetResponseIdleTimer("idle_timeout_sending_websocket_request");
       const sendEpoch = socketEpoch;
-      // A failed write or missing first event cannot rule out upstream execution.
+      // Even a failed write can reach Codex.
       canFallback = false;
       active.socket.send(requestPayloadText, (error?: Error) => {
         // Terminated sockets flush pending send callbacks with an error;
@@ -1035,9 +1035,12 @@ export const tryProxyCodexWebSocket = async (
     active.release(false);
     if (!isUserCancelledStage(stage)) {
       const webSocketCloseCode = readWebSocketCloseCode(error);
-      const immediateFallback =
-        stage === "socket_closed_before_terminal" &&
-        webSocketCloseCode !== null;
+      const closed = stage === "socket_closed_before_terminal";
+      // Accept duplicate risk on a silent close. Count events across retries.
+      if (closed && payloadCount === 0) {
+        canFallback = true;
+      }
+      const immediateFallback = closed && webSocketCloseCode !== null;
       if (immediateFallback) {
         markSessionFallback(cacheKey);
       }
