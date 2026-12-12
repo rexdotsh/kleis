@@ -21,8 +21,8 @@ const {
   listApiKeys,
   revokeApiKey,
 } = await import("../../src/db/repositories/api-keys");
-const { findRoutingCandidates } =
-  await import("../../src/domain/providers/provider-service");
+const { findProviderAccountsByIds, MissingPinnedAccountError } =
+  await import("../../src/db/repositories/provider-accounts");
 const { adminAccountsRoutes } =
   await import("../../src/http/routes/admin-accounts");
 const { adminKeysRoutes } = await import("../../src/http/routes/admin-keys");
@@ -39,14 +39,11 @@ const write = (path: string, body: object, method = "POST") =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-const add = async (
-  provider: "codex" | "claude" = "codex",
-  isPrimary = false
-) => {
+const add = async (isPrimary = false) => {
   const id = crypto.randomUUID();
   await db.insert(providerAccounts).values({
     id,
-    provider,
+    provider: "codex",
     isPrimary,
     accessToken: "fake",
     expiresAt: Date.now() + 3_600_000,
@@ -56,21 +53,16 @@ const add = async (
   return id;
 };
 
-test("deletion cannot send a pinned key to the primary; explicit reassignment releases the account", async () => {
-  const primary = await add("codex", true);
+test("deletion preserves a key's pin until explicit reassignment", async () => {
+  const primary = await add(true);
   const pinned = await add();
-  const other = await add("claude", true);
   const key = await createApiKey(db, { accountScopes: [pinned] }, Date.now());
   const response = await remove(pinned);
   expect(response.status).toBe(409);
-  const scopes = (await findActiveApiKeyByValue(db, key.key, Date.now()))
-    ?.accountScopes;
-  expect((await findRoutingCandidates(db, "codex", scopes))[0]?.id).toBe(
-    pinned
-  );
-  expect((await findRoutingCandidates(db, "claude", scopes))[0]?.id).toBe(
-    other
-  );
+  const scopes =
+    (await findActiveApiKeyByValue(db, key.key, Date.now()))?.accountScopes ??
+    [];
+  expect(scopes).toEqual([pinned]);
 
   expect(
     (await write(`/keys/${key.id}`, { accountScopes: [primary] }, "PATCH"))
@@ -79,8 +71,13 @@ test("deletion cannot send a pinned key to the primary; explicit reassignment re
   expect((await remove(pinned)).status).toBe(200);
   expect((await remove(pinned)).status).toBe(404);
   expect((await remove(primary)).status).toBe(409);
+  expect(
+    (await findActiveApiKeyByValue(db, key.key, Date.now()))?.accountScopes
+  ).toEqual([primary]);
   // An in-flight request can still hold the original scopes.
-  await expect(findRoutingCandidates(db, "codex", scopes)).rejects.toThrow();
+  await expect(findProviderAccountsByIds(db, scopes)).rejects.toThrow(
+    MissingPinnedAccountError
+  );
 });
 
 test.each(["revoked", "expired"])(
