@@ -157,7 +157,7 @@ export const createLimitsRoutes = (database: Database) =>
         : null;
       const upstream =
         parseModelForProxyRoute(model, route).upstreamModel ?? "";
-      const { account } = choosePlacement(database, {
+      const plan = choosePlacement(database, {
         provider,
         settings: settings[provider],
         pool,
@@ -166,14 +166,14 @@ export const createLimitsRoutes = (database: Database) =>
         model: upstream,
       });
       const routePlan = {
-        account,
+        ...plan,
         pool,
-        settings: settings[provider],
+        failover: settings[provider].failover,
         pending: state?.targetId ?? null,
       };
       const routed =
         chooseFailover(database, routePlan, upstream, [], now)?.account ??
-        account;
+        plan.account;
       for (const account of pool.accounts) {
         const bound =
           counts.find(

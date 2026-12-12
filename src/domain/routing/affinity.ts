@@ -1,9 +1,6 @@
 import type { Database } from "../../db";
 import type { Binding } from "../../db/repositories/conversation-bindings";
-import {
-  getRoutingSettings,
-  type RoutingSettings,
-} from "../../db/repositories/routing-settings";
+import { getRoutingSettings } from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
 import type { TokenUsage } from "../../usage/token-usage";
 import { promptTokens } from "../../usage/prompt-cache";
@@ -43,7 +40,7 @@ export type ConversationRoute = Placement & {
   pool: RoutingPool;
   binding: Binding | null;
   pending: string | null;
-  settings: RoutingSettings;
+  failover: boolean;
   resolve(id: string, served?: string): Promise<string | null>;
   rejectFirstTurn?: () => void;
 };
@@ -113,7 +110,7 @@ export const routeConversation = async (
         ?.id ?? null
     );
   };
-  const routing = { resolve, settings };
+  const routing = { resolve, failover: settings.failover };
   if (
     !request ||
     (request.history && !previous) ||
@@ -201,20 +198,25 @@ export const observeTurn = async (
     input;
   if (!request) return;
   const success = status >= 200 && status < 300;
-  if (success && (!binding || binding.providerAccountId === providerAccountId))
-    rememberHistory(request, providerAccountId, !!binding);
-  if (!binding) return;
+  if (!binding) {
+    if (success) rememberHistory(request, providerAccountId, false);
+    return;
+  }
   const store = bindingStoreFor(database);
   const observation = { providerAccountId, startedAt };
+  if (!success) return store.touch(binding, observation);
   const turn = classifyTurn(request, binding);
   const { cachedTokens, contextTokens } = usage ? promptTokens(usage) : binding;
   const fingerprint = usage && mainFingerprint(request, contextTokens);
-  if (!success || turn === "side" || (turn === "seed" && !fingerprint))
-    return store.touch(binding, observation);
+  const main = turn === "main" || (turn === "seed" && !!fingerprint);
   let served = binding;
   const { failover } = input;
-  if (failover && binding.providerAccountId !== providerAccountId) {
-    if (turn === "seed" && binding.lastMainAt !== null) return;
+  if (binding.providerAccountId !== providerAccountId) {
+    // A complete sessionless history can identify a conversation without
+    // tools or a main fingerprint. An explicit title must never move it.
+    const historyTurn = request.history && request.turnHint !== "side";
+    const mainTurn = main && (turn === "main" || binding.lastMainAt === null);
+    if (!failover || (!historyTurn && !mainTurn)) return;
     if ((await failover(providerAccountId)) !== providerAccountId) return;
     const result = await store.move(
       binding,
@@ -222,9 +224,15 @@ export const observeTurn = async (
       "failover",
       (id) => failover(id, providerAccountId)
     );
-    if (!result.applied || !result.binding) return;
+    if (
+      !result.applied ||
+      result.binding?.providerAccountId !== providerAccountId
+    )
+      return;
     served = result.binding;
   }
+  rememberHistory(request, providerAccountId, true);
+  if (!main) return store.touch(served, observation);
   store.touch(served, {
     ...observation,
     main: {

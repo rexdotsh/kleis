@@ -914,8 +914,8 @@ const refusal = (seconds: number | null, claim = "five_hour", extra = {}) =>
     }
   );
 
-const anonymous = (headers = {}) =>
-  post("/anthropic/v1/messages", headers, { model: "claude-sonnet" });
+const anonymous = (headers = {}, model = "claude-sonnet") =>
+  post("/anthropic/v1/messages", headers, { model });
 
 test("a full meter still allows paid usage on the owner and on a failover target", async () => {
   respond = limits("5h", "1");
@@ -952,11 +952,39 @@ test("a fresh exploration refused on its first turn keeps the successful alterna
   expect(calls).toEqual(["a", "b", "a", "a"]);
 });
 
+test("a sessionless opening that fails over binds to the successful account on continuation", async () => {
+  respond = () => (calls.at(-1) === "a" ? refusal(60) : message());
+  expect(await pi([opening])).toBe(200);
+  expect(await db.select().from(conversationBindings)).toHaveLength(0);
+  advance(2);
+  respond = message;
+  await pi([opening, reply, next]);
+  expect(calls).toEqual(["a", "b", "b"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "b" },
+  ]);
+});
+
+test("a sessionless history follows its successful failover even after the original account resets", async () => {
+  await pi([opening]);
+  respond = () => (calls.at(-1) === "a" ? refusal(60) : message());
+  expect(await pi([opening, reply, next])).toBe(200);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { fromAccountId: "a", toAccountId: "b", cause: "failover" },
+  ]);
+  advance(2);
+  respond = message;
+  await pi([opening, reply, next, reply, next]);
+  expect(calls).toEqual(["a", "a", "b", "b"]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(1);
+});
+
 test("a forced primary waits for its reset without using a spare", async () => {
   await patchRoutingSettings(db, "claude", { forcePrimary: true });
   respond = () => refusal(3600);
   expect(await claude()).toBe(429);
   expect(await routed("thread")).toBe("a");
+  expect(await routed("fresh")).toBe("a");
   advance(1);
   expect((await anonymous()).headers.get("retry-after")).toBe("3540");
   const fail = await anonymous({ "x-kleis-on-limit": "fail" });
@@ -1082,15 +1110,14 @@ test("unbound calls skip shared blocks, wait for the first fully recovered seat 
   expect(fail.headers.has("retry-after")).toBe(false);
   advance(121);
   respond = message;
-  expect(await claude("", {}, { model: "claude-opus" })).toBe(200);
+  expect((await anonymous({}, "claude-opus")).status).toBe(200);
   expect(calls).toEqual(["a", "b", "b"]);
   expect(await db.select().from(conversationBindings)).toEqual([]);
 });
 
 test("a missing reset is rechecked even if unrelated headers refresh the snapshot", async () => {
   respond = () => refusal(null, "seven_day_overage_included");
-  const fable = () =>
-    post("/anthropic/v1/messages", {}, { model: "claude-fable" });
+  const fable = () => anonymous({}, "claude-fable");
   expect((await fable()).headers.get("retry-after")).toBe("10");
   advance(0.1);
   respond = limits("5h", "0.2");
@@ -1198,6 +1225,19 @@ test("an explicit opt-out or a pin edit during refusal prevents replay", async (
   expect(calls).toEqual(["a", "a"]);
 });
 
+test.each([{ forcePrimary: true }, { failover: false }])(
+  "the primary honors a routing edit during a refusal: %j",
+  async (patch) => {
+    respond = async () => {
+      await patchRoutingSettings(db, "claude", patch);
+      return refusal(3600);
+    };
+    const response = await anonymous();
+    expect(response.headers.get("retry-after")).toBe("3600");
+    expect(calls).toEqual(["a"]);
+  }
+);
+
 test("an unreadable rejection reports the named meter without resting or replaying the owner", async () => {
   const model = "claude-opus-5";
   const headers = refusal(3600, "seven_day_opus", {
@@ -1235,8 +1275,9 @@ test("an HTTP success with a stream error, ambiguous 429s and terminal billing n
     stream({ type: "error", error: rate }),
     new Response("{", { status: 429, headers }),
     Response.json({ error: rate }, { status: 429 }),
+    refusal(3600, "five_hour", { "x-should-retry": "false" }),
     Response.json(
-      { error: { ...rate, message: "Extra usage is required." } },
+      { error: { ...rate, details: { error_code: "credits_required" } } },
       { status: 429, headers }
     ),
     Response.json(
@@ -1303,6 +1344,11 @@ test("failover holds SSE slots through the first frame and releases them on canc
   };
   const first = await anonymous();
   const second = await anonymous();
+  const drain = async () => {
+    const response = await anonymous();
+    expect(response.status).toBe(200);
+    await response.text();
+  };
   const reader = first.body?.getReader();
   try {
     expect((await reader?.read())?.done).toBe(false);
@@ -1310,9 +1356,9 @@ test("failover holds SSE slots through the first frame and releases them on canc
       stream({ type: "error", error: { type: "overloaded_error" } });
     expect((await anonymous()).status).toBe(429);
     await reader?.cancel();
-    expect(await claude("")).toBe(200);
+    await drain();
     respond = () => stream({ type: "message_stop" });
-    expect(await claude("")).toBe(200);
+    await drain();
     const rows = await recordedUsage();
     expect(rows.find((row) => row.providerAccountId === "b")).toMatchObject({
       requestCount: 3,

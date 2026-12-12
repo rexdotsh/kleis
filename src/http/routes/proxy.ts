@@ -29,7 +29,6 @@ import {
 } from "../../domain/routing/codex";
 import {
   admitFailover,
-  canFailover,
   chooseFailover,
   restClaudeAccount,
 } from "../../domain/routing/failover";
@@ -723,16 +722,20 @@ const proxyRequest = async (
       !isEventStreamResponse(response)
     ) {
       restClaudeAccount(served, usageModel, decision, respondedAt);
-      if (
-        canFailover(selection.settings, served) &&
-        canFailover((await getRoutingSettings(db)).claude, served)
-      ) {
+      if (selection.failover && !selection.forcedPrimary) {
+        const generation = lookupCacheGeneration();
+        const settings = (await getRoutingSettings(db)).claude;
         selection.pool = await readPool();
+        const eligible = eligibleAccounts(selection.pool, Date.now());
+        const current = eligible.find((seat) => seat.id === served.id);
         if (
-          failedOver ||
-          eligibleAccounts(selection.pool, Date.now()).some(
-            (seat) => seat.id !== served.id
-          )
+          generation === lookupCacheGeneration() &&
+          settings.failover &&
+          !(
+            settings.forcePrimary &&
+            (served.isPrimary || current?.isPrimary)
+          ) &&
+          (failedOver || eligible.some((seat) => seat.id !== served.id))
         ) {
           response.body?.cancel().catch(() => undefined);
           attempted.push(served.id);
