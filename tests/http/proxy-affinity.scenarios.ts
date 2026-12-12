@@ -1127,24 +1127,24 @@ test("a missing reset is rechecked even if unrelated headers refresh the snapsho
   expect(calls).toEqual(["a", "b", "a", "a"]);
 });
 
-test("an unknown reset cannot shorten the earliest confirmed recovery", async () => {
+test("an unknown reset prompts a recheck before the earliest confirmed recovery", async () => {
   respond = () =>
     calls.at(-1) === "a"
       ? refusal(null)
       : refusal(3600, "", {
           "anthropic-ratelimit-unified-5h-utilization": "1",
         });
-  expect((await anonymous()).headers.get("retry-after")).toBe("3600");
+  expect((await anonymous()).headers.get("retry-after")).toBe("10");
   expect(await routed("next")).toBe("b");
   expect(calls).toEqual(["a", "b"]);
 });
 
-test("busy alternatives preserve a known wait, release on completion and respect fail mode", async () => {
+test("a busy alternative caps a five-day wait, releases on completion and respects fail mode", async () => {
   const busy = Promise.withResolvers<undefined>();
   const gate = Promise.withResolvers<undefined>();
   let admissions = 0;
   respond = async () => {
-    if (calls.at(-1) === "a") return refusal(7200);
+    if (calls.at(-1) === "a") return refusal(5 * 86_400, "seven_day");
     if (calls.at(-1) === "e") return message();
     if (++admissions === 2) busy.resolve(undefined);
     await gate.promise;
@@ -1153,7 +1153,9 @@ test("busy alternatives preserve a known wait, release on completion and respect
   const requests = Promise.all([anonymous(), anonymous()]);
   await busy.promise;
   try {
-    expect((await anonymous()).headers.get("retry-after")).toBe("7200");
+    const wait = await anonymous();
+    expect(wait.status).toBe(429);
+    expect(wait.headers.get("retry-after")).toBe("10");
     const fail = await anonymous({ "x-kleis-on-limit": "fail" });
     expect(fail.status).toBe(429);
     expect(fail.headers.has("retry-after")).toBe(false);
@@ -1170,12 +1172,12 @@ test("busy alternatives preserve a known wait, release on completion and respect
   expect(admissions).toBe(3);
 });
 
-test("two rejected alternatives stop at the known reset while the next request can still try another seat", async () => {
+test("two rejected alternatives prompt a short wait when another seat is untried", async () => {
   await addSeat("e");
   await addSeat("f");
   respond = () => refusal(1800, "");
   const response = await anonymous();
-  expect(response.headers.get("retry-after")).toBe("1800");
+  expect(response.headers.get("retry-after")).toBe("10");
   expect(new Set(calls).size).toBe(3);
   respond = message;
   expect((await anonymous()).status).toBe(200);
