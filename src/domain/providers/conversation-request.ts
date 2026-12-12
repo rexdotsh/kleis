@@ -77,20 +77,19 @@ const incomingCompactions = (messages: unknown): string[] => {
   return digests;
 };
 
-// Claude Code also keeps the agent ID on titles and compaction requests.
+// Claude Code sends session IDs even when gateway hints are off (the default
+// for custom base URLs). Agent IDs also appear on titles and compactions.
 // https://code.claude.com/docs/en/llm-gateway-protocol#gateway-hint-headers
 const claudeTurnHint = (
   headers: Headers,
-  agent: string | null,
-  client: ConversationRequest["client"]
+  agent: string | null
 ): ConversationRequest["turnHint"] => {
   if (headers.has("x-claude-code-compaction")) return "side";
   const requestClass = headers.get("x-claude-code-request-class");
   if (requestClass === "main") return "main";
   if (agent && (requestClass === "subagent" || requestClass === "workflow"))
     return "main";
-  if (requestClass !== null || client === "claude-code") return "side";
-  return "match";
+  return requestClass === null ? "match" : "side";
 };
 
 const clientSession = (
@@ -111,10 +110,9 @@ const clientSession = (
       client: pi ? "pi" : "codex",
     };
   }
-  const metadata = metadataSession(body);
-  if (metadata) return { session: metadata, client: "claude-code" };
   return {
     session:
+      metadataSession(body) ??
       text(headers.get("x-session-affinity")) ??
       text(headers.get("x-session-id")),
     client: pi ? "pi" : "unknown",
@@ -156,7 +154,7 @@ export const readConversationRequest = (
       ? bindingIdForSession(apiKeyId, provider, parentSession)
       : null;
   const turnHint = claude
-    ? claudeTurnHint(headers, agent, client)
+    ? claudeTurnHint(headers, agent)
     : input.operation === "compact"
       ? "side"
       : "match";
