@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeEach,
   expect,
   setSystemTime,
@@ -37,15 +38,20 @@ const anchor = createClient({ url: process.env.TURSO_CONNECTION_URL });
 afterAll(() => anchor.close());
 const { db } = await import("../../src/db");
 const {
-  apiKeys,
   providerAccounts,
   conversationBindings,
   bindingMoves,
   requestUsageBuckets,
   routingSettings,
 } = await import("../../src/db/schema");
-const { createApiKey, findActiveApiKeyByValue, updateApiKey } =
-  await import("../../src/db/repositories/api-keys");
+const {
+  createApiKey,
+  deleteRevokedApiKey,
+  findActiveApiKeyByValue,
+  listApiKeys,
+  revokeApiKey,
+  updateApiKey,
+} = await import("../../src/db/repositories/api-keys");
 const {
   deleteProviderAccount,
   findProviderAccountById,
@@ -88,13 +94,17 @@ globalThis.fetch = (async (_url, init) => {
 const advance = (minutes: number) =>
   setSystemTime(new Date(Date.now() + minutes * 60_000));
 
-beforeEach(async () => {
+afterEach(async () => {
   await flushProxyUsage();
   await store.flush();
-  await db.delete(requestUsageBuckets);
+  for (const { id } of await listApiKeys(db)) {
+    await revokeApiKey(db, id, Date.now());
+    await deleteRevokedApiKey(db, id);
+  }
+});
+
+beforeEach(async () => {
   await db.delete(bindingMoves);
-  await db.delete(conversationBindings);
-  await db.delete(apiKeys);
   await db.delete(providerAccounts);
   await db.delete(routingSettings);
   // Expire the previous scenario's burst and give each seat a new quota identity.
