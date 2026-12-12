@@ -100,7 +100,7 @@ test("billing lookup failures, temporary holds and exhausted credits keep the Cl
   for (const input of [
     await rejected(creditsRequired, "fetch_error"),
     await rejected({ message: required }, "org_level_disabled_until"),
-    await rejected({ message: "Rate limit exceeded." }, "out_of_credits"),
+    await rejected({ message: required }, "out_of_credits"),
     await rejected({
       message: required,
       details: { error_code: "extra_usage_out_of_credits" },

@@ -12,11 +12,12 @@ export const requiresClaudeExtraUsage = (
     "anthropic-ratelimit-unified-overage-disabled-reason"
   );
   const code = getObjectProperty(error, "details")?.error_code;
-  // Claude Code 2.1.337 reads billing exceptions from the header and
-  // distinguishes depleted credits from required credits in error.details.
+  // A plan reset can help when credits ran out, even if the message says
+  // credits are required.
   if (
     reason === "fetch_error" ||
     reason === "org_level_disabled_until" ||
+    reason === "out_of_credits" ||
     code === "extra_usage_out_of_credits"
   )
     return false;
