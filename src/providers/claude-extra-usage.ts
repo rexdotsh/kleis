@@ -11,18 +11,18 @@ export const requiresClaudeExtraUsage = (
   const reason = headers.get(
     "anthropic-ratelimit-unified-overage-disabled-reason"
   );
-  const code = getObjectProperty(error, "details")?.error_code ?? error.code;
-  if (reason === "fetch_error" || reason === "org_level_disabled_until")
-    return false;
+  const code = getObjectProperty(error, "details")?.error_code;
+  // Claude Code 2.1.337 reads billing exceptions from the header and
+  // distinguishes depleted credits from required credits in error.details.
   if (
-    code === "extra_usage_fetch_error" ||
-    code === "extra_usage_org_level_disabled_until" ||
+    reason === "fetch_error" ||
+    reason === "org_level_disabled_until" ||
     code === "extra_usage_out_of_credits"
   )
     return false;
 
   return (
-    code === "extra_usage_required" ||
+    code === "credits_required" ||
     (typeof error.message === "string" &&
       /\b(?:(?:extra usage|usage credits) (?:is |are )?required|requires? (?:extra usage|usage credits))\b/i.test(
         error.message
