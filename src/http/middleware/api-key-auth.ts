@@ -2,7 +2,7 @@ import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 
 import { db } from "../../db";
-import { lookupCacheGeneration } from "../../db/lookup-cache";
+import { lookupCacheGeneration, readStableLookup } from "../../db/lookup-cache";
 import {
   findActiveApiKeyByValue,
   isActiveAt,
@@ -55,22 +55,16 @@ const authenticateApiKey = async (
     : invalidApiKeyResponse(context);
 };
 
-// A rotation or revoke during the lookup or a slow body upload bumps the
-// generation, so the key is looked up again before the request is forwarded.
-const reauthenticateIfChanged = async (
-  auth: AuthenticatedApiKey
-): Promise<ApiKeyRecord | null> => {
-  let { apiKey, generation } = auth;
-  while (generation !== lookupCacheGeneration()) {
-    generation = lookupCacheGeneration();
-    const current = await findActiveApiKeyByValue(db, auth.token, Date.now());
-    if (!current) {
-      return null;
-    }
-    apiKey = current;
-  }
-  return apiKey;
-};
+export const routingChangedResponse = (context: Context) =>
+  context.json(
+    {
+      error: {
+        type: "routing_changed",
+        message: "Account routing changed repeatedly. Retry the request.",
+      },
+    },
+    503
+  );
 
 export const requireApiKey = createMiddleware(async (context, next) => {
   const auth = await authenticateApiKey(context);
@@ -128,7 +122,14 @@ export const requireProxyApiKey = createMiddleware(async (context, next) => {
     context.set("proxyRequestBody", requestBody);
   }
 
-  const apiKey = await reauthenticateIfChanged(auth);
+  // Rotation or revocation can race the lookup or a slow body upload.
+  const apiKey =
+    auth.generation === lookupCacheGeneration()
+      ? auth.apiKey
+      : await readStableLookup(() =>
+          findActiveApiKeyByValue(db, auth.token, Date.now())
+        );
+  if (apiKey === undefined) return routingChangedResponse(context);
   if (!apiKey || !isActiveAt(apiKey, Date.now())) {
     return invalidApiKeyResponse(context);
   }

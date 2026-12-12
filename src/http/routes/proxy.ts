@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 
 import { db } from "../../db";
-import { lookupCacheGeneration } from "../../db/lookup-cache";
+import { lookupCacheGeneration, readStableLookup } from "../../db/lookup-cache";
 import { findActiveApiKeyByValue } from "../../db/repositories/api-keys";
 import {
   buildRequestUsageRow,
@@ -12,7 +12,7 @@ import { recordProviderAccountLiveLimits } from "../../domain/providers/provider
 import {
   eligibleAccounts,
   findRoutingPool,
-  getRoutableProviderAccount,
+  prepareRoutedAccount,
   ProviderAccountNeedsReauthorizationError,
   refreshProviderAccountAfterAuthFailure,
 } from "../../domain/providers/provider-service";
@@ -57,7 +57,10 @@ import {
 import { isObjectRecord, readBooleanField } from "../../utils/object";
 import { logWarn } from "../../utils/log";
 import { sendWithAuthReplay } from "../auth-replay";
-import { proxyScopeError } from "../middleware/api-key-auth";
+import {
+  proxyScopeError,
+  routingChangedResponse,
+} from "../middleware/api-key-auth";
 import { createUpstreamProxyHeaders } from "../proxy-headers";
 import { createUpstreamFailureLogger } from "../upstream-failure-log";
 import {
@@ -254,6 +257,8 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
   };
 };
 
+class RoutingChangedError extends Error {}
+
 // A binding write or credential refresh can outlive a key edit. Read through
 // the same generation caches for the initial choice, reconciliation and replay.
 const proxyPoolReader = (
@@ -264,8 +269,7 @@ const proxyPoolReader = (
   const credential = context.get("apiKey");
   const scopes = context.get("proxyApiKeyAccountScopeIds");
   return async () => {
-    for (;;) {
-      const generation = lookupCacheGeneration();
+    const pool = await readStableLookup(async () => {
       let ids = scopes;
       if (credential) {
         const key = await findActiveApiKeyByValue(
@@ -281,9 +285,10 @@ const proxyPoolReader = (
           return { pinned: true, accounts: [] };
         ids = key.accountScopes;
       }
-      const pool = await findRoutingPool(db, route.provider, ids);
-      if (generation === lookupCacheGeneration()) return pool;
-    }
+      return findRoutingPool(db, route.provider, ids);
+    });
+    if (!pool) throw new RoutingChangedError();
+    return pool;
   };
 };
 
@@ -341,6 +346,19 @@ const proxyRequest = async (
   });
 
   const request = promptCacheRequest?.affinity ?? null;
+  const missingAccount = (pinned: boolean) => {
+    const status = pinned ? 403 : 400;
+    usageRecorder.recordImmediate(status);
+    return context.json(
+      proxyErrorResponse(
+        pinned
+          ? `No scoped ${route.provider} account is available for this API key`
+          : `No primary ${route.provider} account is configured`,
+        pinned ? "account_scope_missing" : "account_missing"
+      ),
+      status
+    );
+  };
   const readPool = proxyPoolReader(context, route, requestedModel);
   const stillAllowed = async (candidate: ProviderAccountRecord | null) => {
     if (!candidate) return null;
@@ -353,6 +371,11 @@ const proxyRequest = async (
   let selection: ConversationRoute;
   let account: ProviderAccountRecord | null;
   try {
+    // Reject orphaned pins before looking up or creating a conversation.
+    if (request && context.get("proxyApiKeyAccountScopeIds")?.length) {
+      const pool = await readPool();
+      if (pool.pinned && !pool.accounts.length) return missingAccount(true);
+    }
     selection = await routeConversation(db, {
       apiKeyId,
       provider: route.provider,
@@ -381,7 +404,7 @@ const proxyRequest = async (
       );
     }
     const generation = lookupCacheGeneration();
-    account = await getRoutableProviderAccount(
+    account = await prepareRoutedAccount(
       db,
       route.provider,
       Date.now(),
@@ -390,6 +413,10 @@ const proxyRequest = async (
     if (generation !== lookupCacheGeneration() || account !== selection.account)
       account = await stillAllowed(account);
   } catch (error) {
+    if (error instanceof RoutingChangedError) {
+      usageRecorder.recordImmediate(503);
+      return routingChangedResponse(context);
+    }
     usageRecorder.recordImmediate(502);
     return context.json(
       error instanceof ProviderAccountNeedsReauthorizationError
@@ -402,19 +429,7 @@ const proxyRequest = async (
     );
   }
 
-  if (!account) {
-    const isAccountScoped = selection.pool.pinned;
-    usageRecorder.recordImmediate(isAccountScoped ? 403 : 400);
-    return context.json(
-      proxyErrorResponse(
-        isAccountScoped
-          ? `No scoped ${route.provider} account is configured for this API key`
-          : `No primary ${route.provider} account is configured`,
-        isAccountScoped ? "account_scope_missing" : "account_missing"
-      ),
-      isAccountScoped ? 403 : 400
-    );
-  }
+  if (!account) return missingAccount(selection.pool.pinned);
 
   providerAccountId = account.id;
   context.set("proxyLogContext", {
