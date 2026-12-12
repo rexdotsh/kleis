@@ -42,19 +42,21 @@ import {
 import {
   deleteProviderAccount,
   findProviderAccountById,
+  findProviderAccountRowById,
   listProviderAccounts,
   listProviderStatuses,
   summarizeProviderStatuses,
   setProviderAccountsEnabled,
   setPrimaryProviderAccount,
+  toProviderAccountRecord,
   type ProviderAccountRecord,
   updateProviderAccountProfile,
   ProviderAccountReauthorizationConflict,
 } from "../../db/repositories/provider-accounts";
 import { providers } from "../../db/schema";
+import { resolveCodexIdentity } from "../../providers/codex";
 import {
-  parseImportedProviderAccountMetadata,
-  providerAccountMetadataSchema,
+  parseProviderAccountMetadataInput,
   type ProviderAccountMetadata,
 } from "../../providers/metadata";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
@@ -148,39 +150,56 @@ const accountNotFoundBody = {
   message: "Account not found",
 } as const;
 
-const invalidMetadataBody = {
-  error: "bad_request",
-  message: "Invalid provider metadata payload",
-} as const;
+const invalidMetadataBody = (error: z.ZodError) => {
+  const issue = error.issues[0];
+  return {
+    error: "bad_request",
+    message:
+      issue?.code === "invalid_type"
+        ? `metadata.${issue.path.join(".")} must be ${issue.expected} or null`
+        : "Invalid provider metadata payload",
+  };
+};
 
-const resolveUpdatedAccountMetadata = (input: {
-  account: ProviderAccountRecord;
-  accountId: string | null;
-  patch: Record<string, unknown> | null | undefined;
-}): ProviderAccountMetadata | null | undefined | "invalid" => {
-  if (input.patch === undefined || input.patch === null) {
-    return input.patch;
+const resolveUpdatedAccountIdentity = (
+  account: ProviderAccountRecord,
+  body: z.infer<typeof updateAccountBodySchema>
+) => {
+  const accountId = resolvePatchedValue(
+    account.accountId,
+    normalizeEditableText(body.accountId)
+  );
+  const metadata =
+    body.metadata === null
+      ? null
+      : parseProviderAccountMetadataInput({
+          provider: account.provider,
+          accountId,
+          metadata: { ...account.metadata, ...body.metadata },
+        });
+  if (account.provider !== "codex") {
+    return { accountId, ...(body.metadata !== undefined && { metadata }) };
   }
 
-  const baseMetadata =
-    input.account.metadata ??
-    parseImportedProviderAccountMetadata({
-      provider: input.account.provider,
-      accountId: input.accountId,
-      metadata: null,
-    });
-
-  const parsedMetadata = providerAccountMetadataSchema.safeParse({
-    ...baseMetadata,
-    ...input.patch,
-    provider: input.account.provider,
-  });
-
-  if (!parsedMetadata.success) {
-    return "invalid";
+  const identity = resolveCodexIdentity(account, { accountId, metadata });
+  const codex = metadata?.provider === "codex" ? metadata : null;
+  const chatgptUserId = codex?.chatgptUserId?.trim() || null;
+  if (
+    (account.accountId && !accountId) ||
+    (account.accountUserId && !chatgptUserId)
+  ) {
+    throw new ProviderAccountReauthorizationConflict(
+      "Cannot clear a known Codex workspace or user"
+    );
   }
-
-  return parsedMetadata.data;
+  return {
+    accountId: identity.chatgptAccountId,
+    metadata: codex && {
+      ...codex,
+      chatgptAccountId: identity.chatgptAccountId,
+      chatgptUserId,
+    },
+  };
 };
 
 const toAdminAccountView = (account: ProviderAccountRecord) => ({
@@ -407,38 +426,37 @@ export const adminAccountsRoutes = new Hono()
       const { id } = context.req.valid("param");
       const body = context.req.valid("json");
 
-      const existing = await findProviderAccountById(db, id);
+      const existing = await findProviderAccountRowById(db, id);
       if (!existing) {
         return context.json(accountNotFoundBody, 404);
       }
 
-      const accountId = normalizeEditableText(body.accountId);
-      const metadata = resolveUpdatedAccountMetadata({
-        account: existing,
-        accountId: resolvePatchedValue(existing.accountId, accountId),
-        patch: body.metadata,
-      });
-
-      if (metadata === "invalid") {
-        return context.json(invalidMetadataBody, 400);
-      }
-
-      const updated = await updateProviderAccountProfile(db, id, {
-        label: normalizeEditableText(body.label),
-        accountId,
-        metadata,
-        now: Date.now(),
-      });
-
-      if (updated === "account_id_conflict") {
-        return context.json(
-          {
-            error: "conflict",
-            message:
-              "Another account for this provider already uses that account ID and user",
-          },
-          409
-        );
+      let updated;
+      try {
+        const editsIdentity =
+          body.accountId !== undefined || body.metadata !== undefined;
+        updated = await updateProviderAccountProfile(db, id, {
+          label: normalizeEditableText(body.label),
+          ...(editsIdentity && {
+            expected: existing,
+            ...resolveUpdatedAccountIdentity(
+              toProviderAccountRecord(existing),
+              body
+            ),
+          }),
+          now: Date.now(),
+        });
+      } catch (error) {
+        if (error instanceof z.ZodError) {
+          return context.json(invalidMetadataBody(error), 400);
+        }
+        if (error instanceof ProviderAccountReauthorizationConflict) {
+          return context.json(
+            { error: "conflict", message: error.message },
+            409
+          );
+        }
+        throw error;
       }
 
       if (!updated) {
@@ -648,13 +666,16 @@ export const adminAccountsRoutes = new Hono()
 
       let metadata: ProviderAccountMetadata;
       try {
-        metadata = parseImportedProviderAccountMetadata({
+        metadata = parseProviderAccountMetadataInput({
           provider,
           accountId,
           metadata: body.metadata,
         });
-      } catch {
-        return context.json(invalidMetadataBody, 400);
+      } catch (error) {
+        if (error instanceof z.ZodError) {
+          return context.json(invalidMetadataBody(error), 400);
+        }
+        throw error;
       }
 
       const now = Date.now();

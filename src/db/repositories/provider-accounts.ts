@@ -87,14 +87,16 @@ export const listConfiguredProviders = async (
   return rows.map((row) => row.provider);
 };
 
+export const findProviderAccountRowById = (database: Database, id: string) =>
+  database.query.providerAccounts.findFirst({
+    where: eq(providerAccounts.id, id),
+  });
+
 export const findProviderAccountById = async (
   database: Database,
   id: string
 ): Promise<ProviderAccountRecord | null> => {
-  const row = await database.query.providerAccounts.findFirst({
-    where: eq(providerAccounts.id, id),
-  });
-
+  const row = await findProviderAccountRowById(database, id);
   return row ? toProviderAccountRecord(row) : null;
 };
 
@@ -838,12 +840,14 @@ export const updateProviderAccountProfile = withInvalidation(
     database: Database,
     id: string,
     input: {
-      label: string | null | undefined;
-      accountId: string | null | undefined;
-      metadata: ProviderAccountMetadata | null | undefined;
+      label?: string | null | undefined;
+      accountId?: string | null;
+      metadata?: ProviderAccountMetadata | null;
       now: number;
+      expected?: typeof providerAccounts.$inferSelect;
     }
-  ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
+  ): Promise<ProviderAccountRecord | null> => {
+    const { expected } = input;
     try {
       const [updated] = await database
         .update(providerAccounts)
@@ -856,12 +860,29 @@ export const updateProviderAccountProfile = withInvalidation(
               : serializeProviderAccountMetadata(input.metadata),
           updatedAt: input.now,
         })
-        .where(eq(providerAccounts.id, id))
+        // Compare the exact JSON used for the merge, including legacy rows
+        // whose key order and omitted defaults differ from serialization.
+        .where(
+          and(
+            eq(providerAccounts.id, id),
+            expected && eq(providerAccounts.accessToken, expected.accessToken),
+            expected &&
+              sql`${providerAccounts.accountId} is ${expected.accountId}`,
+            expected &&
+              sql`${providerAccounts.metadataJson} is ${expected.metadataJson}`
+          )
+        )
         .returning();
-      return updated ? toProviderAccountRecord(updated) : null;
+      if (updated) return toProviderAccountRecord(updated);
+      if (expected && (await findProviderAccountRowById(database, id))) {
+        throw new ProviderAccountReauthorizationConflict(
+          "Account changed during the edit; reload and try again"
+        );
+      }
+      return null;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
-        return "account_id_conflict";
+        throw accountIdConflict();
       }
       throw error;
     }

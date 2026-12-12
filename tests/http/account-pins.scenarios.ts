@@ -134,42 +134,47 @@ test.each(["POST", "PATCH"])(
   }
 );
 
-test("renaming a pinned account cannot erase an identity learned during refresh", async () => {
-  const id = await add();
-  afterRead("provider_accounts", async () => {
-    await updateProviderAccountTokens(db, id, {
-      accessToken: "fake-rotated",
-      refreshToken: "fake-refresh",
-      expiresAt: Date.now() + 3_600_000,
-      accountId: "fake-team",
-      metadata: {
-        provider: "codex",
-        chatgptAccountId: "fake-team",
-        chatgptUserId: "fake-user",
-        email: null,
-        scope: null,
-      },
-      lastRefreshStatus: "success",
-      now: Date.now(),
+test.each([
+  [{ label: "Renamed" }, 200, "Renamed"],
+  [{ accountId: "other-team" }, 409, null],
+  [{ metadata: { email: "fake@example.com" } }, 409, null],
+] as const)(
+  "a profile edit cannot erase an identity learned during refresh: %j",
+  async (patch, status, label) => {
+    const id = await add();
+    const accountId = `fake-team-${id}`;
+    afterRead("provider_accounts", async () => {
+      await updateProviderAccountTokens(db, id, {
+        accessToken: "fake-rotated",
+        refreshToken: "fake-refresh",
+        expiresAt: Date.now() + 3_600_000,
+        accountId,
+        metadata: {
+          provider: "codex",
+          chatgptAccountId: accountId,
+          chatgptUserId: "fake-user",
+          email: null,
+          scope: null,
+        },
+        lastRefreshStatus: "success",
+        now: Date.now(),
+      });
     });
-  });
 
-  const response = await write(
-    `/accounts/${id}`,
-    { label: "Renamed" },
-    "PATCH"
-  );
-  expect(response.status).toBe(200);
-  expect(await findRoutingCandidates(db, "codex", [id])).toMatchObject([
-    {
-      id,
-      label: "Renamed",
-      accountId: "fake-team",
-      accountUserId: "fake-user",
-      accessToken: "fake-rotated",
-    },
-  ]);
-});
+    const response = await write(`/accounts/${id}`, patch, "PATCH");
+    expect(response.status).toBe(status);
+    expect(await findRoutingCandidates(db, "codex", [id])).toMatchObject([
+      {
+        id,
+        label,
+        accountId,
+        accountUserId: "fake-user",
+        metadata: { chatgptAccountId: accountId },
+        accessToken: "fake-rotated",
+      },
+    ]);
+  }
+);
 
 test("renewing an expired key cannot erase a concurrent pin", async () => {
   const id = await add();
