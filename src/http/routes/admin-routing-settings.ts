@@ -4,8 +4,8 @@ import { z } from "zod";
 
 import type { Database } from "../../db";
 import {
-  getRoutingSettings,
   patchRoutingSettings,
+  readRoutingSettings,
 } from "../../db/repositories/routing-settings";
 import { providers } from "../../db/schema";
 
@@ -20,11 +20,11 @@ const settingsPatch = z
 export const createRoutingSettingsRoutes = (database: Database) =>
   new Hono()
     .get("/", async (context) =>
-      context.json({ settings: await getRoutingSettings(database) })
+      context.json({ settings: await readRoutingSettings(database) })
     )
     .get("/:provider", validateProvider, async (context) => {
       const { provider } = context.req.valid("param");
-      const settings = await getRoutingSettings(database);
+      const settings = await readRoutingSettings(database);
       return context.json({ settings: settings[provider] });
     })
     .patch(
