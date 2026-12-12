@@ -2150,7 +2150,7 @@ test("default mode waits for known exhausted resets and retries unknown resets w
         },
         {
           reset: null,
-          retryAfter: null,
+          retryAfter: provider === "claude" ? "60" : null,
           when: null,
           duration: null,
           option: undefined,
