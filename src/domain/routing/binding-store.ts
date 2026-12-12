@@ -294,7 +294,7 @@ export const createBindingStore = (
         if (fence) {
           const to =
             (await resolve(from.providerAccountId)) ?? from.providerAccountId;
-          change = newChange(from, to, "hard_override");
+          change = newChange(from, to, "hard_override", initial.explicit);
         }
         const row = await within(persist(change), fenceMs);
         if (row === undefined) throw new Error("Binding write timed out");
@@ -325,7 +325,7 @@ export const createBindingStore = (
         state.binding = row;
         state.targetId = replacement;
         state.status = "pending";
-        change = newChange(row, replacement, "hard_override");
+        change = newChange(row, replacement, "hard_override", initial.explicit);
         fence = false;
       } catch {
         frozenUntil = Date.now() + WRITE_BACKOFF_MS;

@@ -408,6 +408,41 @@ describe("conversation bindings", () => {
     }
   );
 
+  test.each([false, true])(
+    "a timed-out forced move settles on an excluded primary (competing move: %s)",
+    async (competing) => {
+      await database.insert(providerAccounts).values({
+        ...account("primary"),
+        isPrimary: true,
+        pooled: false,
+      });
+      store = createBindingStore(database, { fenceMs: 20 });
+      const release = delayBatch(database);
+      try {
+        const move = store.move(
+          row,
+          "primary",
+          "hard_override",
+          () => "primary",
+          true
+        );
+        if (competing) await contender.move(row, "b", "manual", allow);
+        expect(await move).toMatchObject({
+          status: "settled",
+          binding: { providerAccountId: "primary" },
+        });
+      } finally {
+        await release();
+      }
+      expect(await bindingQuery(database, row.id)).toMatchObject([
+        {
+          providerAccountId: "primary",
+          version: row.version + (competing ? 2 : 1),
+        },
+      ]);
+    }
+  );
+
   test("an uncertain move fences onto a safe target when the source is forbidden", async () => {
     const spy = spyOn(database.$client, "batch").mockRejectedValueOnce(
       new Error("lost response")
