@@ -57,6 +57,7 @@ const {
   findProviderAccountById,
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
+  updateProviderAccountProfile,
   markProviderAccountNeedsReauthorization,
 } = await import("../../src/db/repositories/provider-accounts");
 const { requireProxyApiKey } =
@@ -1000,6 +1001,21 @@ const recordedUsage = async () => {
     .from(requestUsageBuckets)
     .orderBy(requestUsageBuckets.providerAccountId);
 };
+
+test("an excluded primary gets neither fresh conversations nor quota retries", async () => {
+  await updateProviderAccountProfile(db, "a", {
+    pooled: false,
+    now: Date.now(),
+  });
+  expect(await routed("thread")).toBe("b");
+  respond = () => (calls.at(-1) === "b" ? refusal(3600) : message());
+  expect(await claude()).toBe(429);
+  expect(calls).toEqual(["b"]);
+  expect(await routed("thread")).toBe("b");
+  await pin("a");
+  expect(await claude("pinned")).toBe(200);
+  expect(calls.at(-1)).toBe("a");
+});
 
 test("a refused main turn streams once on the serving account even while the binding write stalls", async () => {
   await claude();

@@ -805,9 +805,10 @@ export const updateProviderAccountProfile = withInvalidation(
     database: Database,
     id: string,
     input: {
-      label: string | null;
-      accountId: string | null;
-      metadata: ProviderAccountMetadata | null;
+      label?: string | null;
+      accountId?: string | null;
+      metadata?: ProviderAccountMetadata | null;
+      pooled?: boolean;
       now: number;
     }
   ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
@@ -817,7 +818,11 @@ export const updateProviderAccountProfile = withInvalidation(
         .set({
           label: input.label,
           accountId: input.accountId,
-          metadataJson: serializeProviderAccountMetadata(input.metadata),
+          metadataJson:
+            input.metadata === undefined
+              ? undefined
+              : serializeProviderAccountMetadata(input.metadata),
+          pooled: input.pooled,
           updatedAt: input.now,
         })
         .where(eq(providerAccounts.id, id));
