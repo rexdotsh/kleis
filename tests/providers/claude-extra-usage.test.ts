@@ -6,6 +6,10 @@ import { rewriteUsageLimitResponse } from "../../src/providers/proxies/usage-lim
 const now = Date.parse("2026-10-19T00:00:00Z");
 const reset = now + 4 * 3_600_000;
 const required = "Usage credits are required for this model.";
+const creditsRequired = {
+  message: "Fake model needs credits.",
+  details: { error_code: "credits_required" },
+};
 
 test("a rejected model window gets its reset without exhausting the shared allowance", () => {
   const headers = new Headers({
@@ -74,13 +78,7 @@ test("a Claude feature requiring extra usage keeps its error and measured usage 
   for (const [mode, error] of [
     ["wait", { message: required }],
     ["fail", { message: "Extra usage is required for long context requests." }],
-    [
-      "wait",
-      {
-        message: "Payment required.",
-        details: { error_code: "extra_usage_required" },
-      },
-    ],
+    ["wait", creditsRequired],
   ] as const) {
     const input = await rejected(error);
     const response =
@@ -100,8 +98,9 @@ test("a Claude feature requiring extra usage keeps its error and measured usage 
 
 test("billing lookup failures, temporary holds and exhausted credits keep the Claude quota wait", async () => {
   for (const input of [
-    await rejected({ message: required }, "fetch_error"),
+    await rejected(creditsRequired, "fetch_error"),
     await rejected({ message: required }, "org_level_disabled_until"),
+    await rejected({ message: "Rate limit exceeded." }, "out_of_credits"),
     await rejected({
       message: required,
       details: { error_code: "extra_usage_out_of_credits" },
