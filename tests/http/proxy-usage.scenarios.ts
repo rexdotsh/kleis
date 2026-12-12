@@ -1255,6 +1255,7 @@ for (const [provider, path] of [
   test.each([403, 429, 503])(
     `${provider} non-2xx %s is logged once without provider content`,
     async (status) => {
+      const apiKeyId = "fake-log-key";
       const original = globalThis.fetch;
       const warn = spyOn(console, "warn").mockImplementation(() => undefined);
       const error = spyOn(console, "error").mockImplementation(() => undefined);
@@ -1274,6 +1275,7 @@ for (const [provider, path] of [
       try {
         const response = await app.request(path, {
           method: "POST",
+          headers: { "x-test-api-key-id": apiKeyId },
           body: "{}",
         });
         expect(response.status).toBe(status);
@@ -1289,7 +1291,7 @@ for (const [provider, path] of [
           provider,
           endpoint: provider === "claude" ? "messages" : "responses",
           providerAccountIdHash: hashLogId(accountId),
-          apiKeyIdHash: hashLogId("fake-key"),
+          apiKeyIdHash: hashLogId(apiKeyId),
           requestIdHash: hashLogId("private-request"),
           status,
           errorType: "permission_error",
@@ -1298,7 +1300,7 @@ for (const [provider, path] of [
         });
         expect(line).not.toContain("private");
         expect(line).not.toContain(accountId);
-        expect(line).not.toContain("fake-key");
+        expect(line).not.toContain(apiKeyId);
       } finally {
         warn.mockRestore();
         error.mockRestore();
