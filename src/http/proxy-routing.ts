@@ -65,21 +65,21 @@ type ProxyRequestBodyError = {
 };
 
 const MAX_BODY_MIB = 64;
+const MAX_BODY_BYTES = MAX_BODY_MIB * 1024 * 1024;
 const BODY_ENCODINGS = new Set(["zstd", "gzip", "deflate"]);
 
 class BodyTooLargeError extends Error {}
+
+const bodyLimitMessage = (label: string) =>
+  `${label} request body exceeds ${MAX_BODY_MIB} MiB`;
 
 const limitBytes = (label: string) => {
   let total = 0;
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller): void {
       total += chunk.byteLength;
-      if (total > MAX_BODY_MIB * 1024 * 1024) {
-        controller.error(
-          new BodyTooLargeError(
-            `${label} request body exceeds ${MAX_BODY_MIB} MiB`
-          )
-        );
+      if (total > MAX_BODY_BYTES) {
+        controller.error(new BodyTooLargeError(bodyLimitMessage(label)));
         return;
       }
       controller.enqueue(chunk);
@@ -92,10 +92,20 @@ const readRequestText = async (
 ): Promise<string | ProxyRequestBodyError> => {
   const encoding =
     request.headers.get("content-encoding")?.trim().toLowerCase() ?? "";
-  if (!encoding || encoding === "identity") {
-    return request.text();
-  }
-  if (!BODY_ENCODINGS.has(encoding)) {
+  const plain = !encoding || encoding === "identity";
+  if (plain) {
+    // Bun frames fixed-length uploads, so these can use its native text reader.
+    const length = request.headers.get("content-length");
+    if (
+      length &&
+      /^\d+$/.test(length) &&
+      !request.headers.has("transfer-encoding")
+    ) {
+      return Number(length) > MAX_BODY_BYTES
+        ? { status: 413, message: bodyLimitMessage("Uncompressed") }
+        : request.text();
+    }
+  } else if (!BODY_ENCODINGS.has(encoding)) {
     return {
       status: 415,
       message: `Unsupported request content-encoding: ${encoding}`,
@@ -105,20 +115,27 @@ const readRequestText = async (
     return "";
   }
 
-  const decoded = request.body
-    .pipeThrough(limitBytes("Compressed"))
-    .pipeThrough(
-      new DecompressionStream(
-        encoding as CompressionFormat
-      ) as ReadableWritablePair<Uint8Array, Uint8Array>
-    )
-    .pipeThrough(limitBytes("Decompressed"));
+  const decoded = plain
+    ? request.body.pipeThrough(limitBytes("Uncompressed"))
+    : request.body
+        .pipeThrough(limitBytes("Compressed"))
+        .pipeThrough(
+          new DecompressionStream(
+            encoding as CompressionFormat
+          ) as ReadableWritablePair<Uint8Array, Uint8Array>
+        )
+        .pipeThrough(limitBytes("Decompressed"));
   try {
     return await new Response(decoded).text();
   } catch (error) {
-    return error instanceof BodyTooLargeError
-      ? { status: 413, message: error.message }
-      : { status: 400, message: `Request body is not valid ${encoding} data` };
+    if (error instanceof BodyTooLargeError) {
+      return { status: 413, message: error.message };
+    }
+    if (plain) throw error;
+    return {
+      status: 400,
+      message: `Request body is not valid ${encoding} data`,
+    };
   }
 };
 
