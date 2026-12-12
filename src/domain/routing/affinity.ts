@@ -140,6 +140,7 @@ export const routeConversation = async (
     (provider === "codex" && !portable) ||
     plan.forcedPrimary ||
     (!settings.pooling && !pool.pinned && account.isPrimary);
+  const openingOwner = !previous?.bound && account.id === historyOwnerId;
   try {
     const result =
       initial && cause
@@ -154,7 +155,7 @@ export const routeConversation = async (
               client: request.client,
             },
             resolve,
-            explicit
+            explicit || (openingOwner && "insert-only")
           );
     // A CAS loser follows the winner. Pending moves serve the source while
     // permitted; neither an old source nor a stale target grants permission.
