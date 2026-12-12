@@ -44,8 +44,10 @@ export const routeConversation = async (
 ): Promise<ConversationRoute> => {
   const { apiKeyId, provider, model, request, portable, readPool } = input;
   const store = bindingStoreFor(database);
+  const previous = request?.history?.previous;
+  const historyOwnerId = previous?.accountId ?? null;
   const state =
-    request && (!request.history || request.history.previous)
+    request && (!request.history || previous?.bound)
       ? await store.get(request.id)
       : null;
   const parent =
@@ -76,6 +78,7 @@ export const routeConversation = async (
     pool,
     model,
     state,
+    historyOwnerId,
     main,
     compacted,
     portable,
@@ -86,6 +89,7 @@ export const routeConversation = async (
   const { account, cause } = plan;
   if (
     !request ||
+    (request.history && !previous) ||
     !account ||
     (initial && (state?.status !== "settled" || !cause))
   ) {
@@ -129,6 +133,7 @@ export const routeConversation = async (
     model,
     pool,
     state: result,
+    historyOwnerId,
     portable,
     main: false,
     now: Date.now(),
@@ -163,10 +168,11 @@ export const observeTurn = (
 ) => {
   const { binding, request, providerAccountId, startedAt, usage, status } =
     input;
-  if (!binding || !request) return;
+  if (!request) return;
   const success = status >= 200 && status < 300;
-  if (success && binding.providerAccountId === providerAccountId)
-    rememberHistory(request);
+  if (success && (!binding || binding.providerAccountId === providerAccountId))
+    rememberHistory(request, providerAccountId, !!binding);
+  if (!binding) return;
   const store = bindingStoreFor(database);
   const observation = { providerAccountId, startedAt };
   const turn = classifyTurn(request, binding);

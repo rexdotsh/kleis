@@ -8,9 +8,21 @@ import {
 import type { ProxyOperation } from "../../providers/proxy-endpoints";
 import { isObjectRecord, type JsonObject } from "../../utils/object";
 
+type HistoryTip = {
+  hash: string;
+  id: string;
+  accountId: string;
+  bound: boolean;
+  next?: string;
+};
+
 export type ConversationRequest = {
   id: string;
-  history: { hash: string; previous: string | null; ambiguous: boolean } | null;
+  history: {
+    hash: string;
+    previous: HistoryTip | null;
+    ambiguous: boolean;
+  } | null;
   parentId: string | null;
   forkParentId: string | null;
   client: "claude-code" | "opencode" | "codex" | "pi" | "unknown";
@@ -45,42 +57,46 @@ const claudeMessage = (message: unknown) => {
 };
 
 const MAX_HISTORIES = 4096;
-const tips = new Map<string, { id: string; next?: string } | null>();
+const tips = new Map<string, HistoryTip | null>();
 
 // Match the longest complete tip, never just a shared tail after compaction.
 // https://github.com/router-for-me/CLIProxyAPI/blob/60c4f9a7395c20c140d244740a766158137efbae/sdk/cliproxy/session/lcp.go#L2752-L2767
 const matchHistory = (scope: string, items: unknown[], claude: boolean) => {
   let hash = scope;
-  let previous: string | null = null;
+  let tip: HistoryTip | null | undefined;
   for (const item of items) {
-    if (tips.has(hash)) previous = hash;
+    const prefix = tips.get(hash);
+    if (prefix !== undefined) tip = prefix;
     hash = digest([hash, claude ? claudeMessage(item) : item]);
   }
-  if (tips.has(hash)) previous = null;
-  const tip = previous && tips.get(previous);
+  if (tips.has(hash)) tip = undefined;
   // Reserve one branch while it is in flight. A failed attempt can retry it.
   if (tip && (!tip.next || tip.next === hash)) {
     tip.next = hash;
-    return { id: tip.id, history: { hash, previous, ambiguous: false } };
+    return { id: tip.id, history: { hash, previous: tip, ambiguous: false } };
   }
   return {
     id: digest(crypto.randomUUID()),
-    history: { hash, previous: null, ambiguous: previous !== null },
+    history: { hash, previous: null, ambiguous: tip !== undefined },
   };
 };
 
-export const rememberHistory = ({ id, history }: ConversationRequest) => {
+export const rememberHistory = (
+  { id, history }: ConversationRequest,
+  accountId: string,
+  bound: boolean
+) => {
   if (!history) return;
   const { hash, previous } = history;
   if (previous) {
-    if (tips.get(previous)?.id !== id) return;
-    tips.delete(previous);
+    if (tips.get(previous.hash) !== previous) return;
+    tips.delete(previous.hash);
   }
-  // Two independently bound requests can have identical histories. Keep the
+  // Two independent requests can have identical histories. Keep the
   // ambiguity until a later turn supplies its own distinct tip.
   const duplicate = tips.has(hash);
   tips.delete(hash);
-  tips.set(hash, duplicate ? null : { id });
+  tips.set(hash, duplicate ? null : { hash, id, accountId, bound });
   if (tips.size > MAX_HISTORIES) tips.delete(tips.keys().next().value ?? "");
 };
 

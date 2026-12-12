@@ -576,6 +576,7 @@ test("pi keeps its account as the cache breakpoint moves, but a rewritten histor
       ],
     },
   ]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(0);
   await setPrimaryProviderAccount(db, "b", Date.now());
   await pi([opening, reply, next]);
   const summary = { role: "user", content: "summary" };
@@ -597,7 +598,7 @@ test("identical openings have no unique owner until their histories diverge", as
   await setPrimaryProviderAccount(db, "b", Date.now());
   await pi([...right, reply, next]);
   expect(calls).toEqual(["a", "b", "b", "a", "b", "a"]);
-  expect(await db.select().from(conversationBindings)).toHaveLength(4);
+  expect(await db.select().from(conversationBindings)).toHaveLength(2);
 });
 
 test("a matching history cannot cross an explicit session, model or API key", async () => {
@@ -619,6 +620,32 @@ const sealed = [
   { type: "reasoning", encrypted_content: "opaque" },
   next,
 ];
+
+test("a sessionless Codex opening binds only when its history continues, on the account that served it", async () => {
+  await headerlessCodex([opening]);
+  expect(await db.select().from(conversationBindings)).toHaveLength(0);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  expect(await headerlessCodex(sealed)).toBe(200);
+  expect(calls).toEqual(["c", "c"]);
+  expect(await db.select().from(conversationBindings)).toMatchObject([
+    { providerAccountId: "c" },
+  ]);
+});
+
+test("losing the opening account during a deferred insert cannot send seals to the new primary", async () => {
+  await headerlessCodex([opening]);
+  await setPrimaryProviderAccount(db, "d", Date.now());
+  const gate = holdCreate();
+  const pending = headerlessCodex(sealed);
+  await gate.started;
+  try {
+    await deleteProviderAccount(db, "c");
+  } finally {
+    gate.release();
+  }
+  expect(await pending).toBe(409);
+  expect(calls).toEqual(["c"]);
+});
 
 test("a headerless Codex history cannot claim model access or move sealed items after a pin edit", async () => {
   await pin("d");
