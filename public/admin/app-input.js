@@ -396,7 +396,7 @@ const isTyping = (target) =>
   (target.isContentEditable ||
     ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName));
 
-const TABS = ["usage", "accounts", "keys", "oauth"];
+const TABS = Array.from($$(".tab"), (tab) => tab.dataset.tab);
 const WINDOWS = [3_600_000, 21_600_000, 86_400_000, 604_800_000, 2_592_000_000];
 
 const ACCOUNT_SHORTCUTS = {

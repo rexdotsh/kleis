@@ -26,6 +26,7 @@ import {
   normalizeUsage,
   showLoading,
 } from "./app-render-shared.js";
+import { renderRoutingList } from "./app-routing.js";
 import {
   invalidateUsageDetails,
   pruneUsageDetails,
@@ -77,6 +78,7 @@ async function loadKeys() {
     state.keysById = usageMapFromList(state.keys, "id");
     pruneUsageDetails("key", state.keysById);
     state.keysLoaded = true;
+    renderRoutingList();
 
     if (usageResult.status === "fulfilled") {
       if (typeof usageResult.value.windowMs === "number") {
