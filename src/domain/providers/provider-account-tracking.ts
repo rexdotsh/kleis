@@ -999,13 +999,6 @@ export const recordProviderAccountLiveLimits = (
     const cached = cache.get(key);
     const credential = credentialBinding(account);
     const entry = cached?.credential === credential ? cached : undefined;
-    const poll = liveDuringPoll.get(key);
-    if (
-      poll?.credential === credential &&
-      poll.generation === generations.get(key)
-    ) {
-      poll.readings.push({ limits, observedAt: now });
-    }
     const quota: AccountQuota = {
       fetchedAt: now,
       error: null,
@@ -1023,6 +1016,16 @@ export const recordProviderAccountLiveLimits = (
           ? Math.max(entry.expiresAt, now + CACHE_MS)
           : (entry?.expiresAt ?? now),
     });
+    const poll = liveDuringPoll.get(key);
+    if (
+      poll?.credential === credential &&
+      poll.generation === generations.get(key)
+    ) {
+      // The poll persists the reconciled limits. A provisional reading can
+      // have a later timestamp and block that result even when it loses.
+      poll.readings.push({ limits, observedAt: now });
+      return;
+    }
     snapshots?.recordQuota(account, quota, quotaSignature(quota.data));
   } catch (error) {
     logWarn("provider_account_live_limits_failed", {
