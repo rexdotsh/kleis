@@ -389,6 +389,7 @@ const proxyRequest = async (
         body: parsedRequestBody,
       }),
     });
+    if (selection.blocked === "frozen") throw new RoutingChangedError();
     if (selection.blocked) {
       const owner = selection.blocked === "owner";
       const status = owner ? 409 : 400;
