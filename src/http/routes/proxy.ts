@@ -29,8 +29,9 @@ import {
 } from "../../domain/routing/codex";
 import {
   admitFailover,
+  canFailover,
   chooseFailover,
-  observeClaudeQuota,
+  restClaudeAccount,
 } from "../../domain/routing/failover";
 import {
   readClaudeLiveLimits,
@@ -682,7 +683,7 @@ const proxyRequest = async (
         : readClaudeLiveLimits(
             response.headers,
             errorPayload,
-            response.status === 429
+            response.status === 429 ? "infer" : "ignore"
           );
     const limit = {
       response,
@@ -697,36 +698,36 @@ const proxyRequest = async (
       attempt.transformResponse && response.status === 429
         ? classifyUsageLimit(limit)
         : null;
-    // An ambiguous refusal can still carry measured limits. Don't infer a
-    // full window from the rejected claim unless the body confirms it.
     recordProviderAccountLiveLimits(
       served,
       decision &&
         decision.kind !== "exhausted" &&
         liveLimits?.provider === "claude"
-        ? readClaudeLiveLimits(response.headers, errorPayload, false)
+        ? readClaudeLiveLimits(response.headers, errorPayload, "scoped")
         : liveLimits
     );
-    if (route.provider === "claude" && (response.ok || decision))
-      observeClaudeQuota(served, usageModel, decision, startedAt, respondedAt);
     if (!decision) return { attempt, rewritten: null };
     if (
       decision.kind === "exhausted" &&
       route.provider === "claude" &&
-      !isEventStreamResponse(response) &&
-      selection.failover &&
-      (await getRoutingSettings(db)).claude.failover
+      !isEventStreamResponse(response)
     ) {
-      selection.pool = await readPool();
+      restClaudeAccount(served, usageModel, decision, respondedAt);
       if (
-        failedOver ||
-        eligibleAccounts(selection.pool, Date.now()).some(
-          (seat) => seat.id !== served.id
-        )
+        canFailover(selection.settings, served) &&
+        canFailover((await getRoutingSettings(db)).claude, served)
       ) {
-        response.body?.cancel().catch(() => undefined);
-        attempted.push(served.id);
-        return null;
+        selection.pool = await readPool();
+        if (
+          failedOver ||
+          eligibleAccounts(selection.pool, Date.now()).some(
+            (seat) => seat.id !== served.id
+          )
+        ) {
+          response.body?.cancel().catch(() => undefined);
+          attempted.push(served.id);
+          return null;
+        }
       }
     }
     return {

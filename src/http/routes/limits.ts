@@ -168,7 +168,7 @@ export const createLimitsRoutes = (database: Database) =>
       const routePlan = {
         account,
         pool,
-        failover: settings[provider].failover,
+        settings: settings[provider],
         pending: state?.targetId ?? null,
       };
       const routed =

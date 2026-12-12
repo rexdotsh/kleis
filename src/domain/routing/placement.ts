@@ -5,7 +5,6 @@ import type { AccountQuota } from "../providers/provider-account-tracking";
 import type { CodexModelAccess } from "./codex";
 
 const HOUR = 3_600_000;
-export const RECHECK_MS = 10_000;
 
 const placementTier = (
   maxUsed: number,
@@ -23,7 +22,7 @@ export const quotaView = (
   now: number,
   restUntil: number | null = null
 ) => {
-  const meters = quotaWindows(snapshot, now - RECHECK_MS);
+  const meters = quotaWindows(snapshot);
   const windows = (meters ?? []).filter(({ scope }) =>
     limitAppliesToModel(scope, model)
   );

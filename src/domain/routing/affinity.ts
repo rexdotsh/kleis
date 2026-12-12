@@ -1,6 +1,9 @@
 import type { Database } from "../../db";
 import type { Binding } from "../../db/repositories/conversation-bindings";
-import { getRoutingSettings } from "../../db/repositories/routing-settings";
+import {
+  getRoutingSettings,
+  type RoutingSettings,
+} from "../../db/repositories/routing-settings";
 import type { Provider } from "../../db/schema";
 import type { TokenUsage } from "../../usage/token-usage";
 import { promptTokens } from "../../usage/prompt-cache";
@@ -16,7 +19,7 @@ import {
 } from "../providers/provider-service";
 import { bindingStoreFor } from "./binding-store";
 import { codexModelAccessFor } from "./codex";
-import { quotaFor } from "./failover";
+import { claudeRest } from "./failover";
 import { placementBurstFor } from "./placement";
 import { choosePlacement, type Placement } from "./route-plan";
 
@@ -40,7 +43,7 @@ export type ConversationRoute = Placement & {
   pool: RoutingPool;
   binding: Binding | null;
   pending: string | null;
-  failover: boolean;
+  settings: RoutingSettings;
   resolve(id: string, served?: string): Promise<string | null>;
   rejectFirstTurn?: () => void;
 };
@@ -99,10 +102,7 @@ export const routeConversation = async (
     const at = Date.now();
     const allowed = eligibleAccounts(current, at);
     const winner = allowed.find((candidate) => candidate.id === id);
-    if (
-      winner &&
-      (!served || id === served || !quotaFor(winner, model, at).exhausted)
-    )
+    if (winner && (!served || id === served || !claudeRest(winner, model, at)))
       return id;
     if (provider === "codex") return null;
     // A failover CAS can lose to a writer that still sees the rested seat.
@@ -113,7 +113,7 @@ export const routeConversation = async (
         ?.id ?? null
     );
   };
-  const routing = { resolve, failover: settings.failover };
+  const routing = { resolve, settings };
   if (
     !request ||
     (request.history && !previous) ||

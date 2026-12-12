@@ -917,6 +917,54 @@ const refusal = (seconds: number | null, claim = "five_hour", extra = {}) =>
 const anonymous = (headers = {}) =>
   post("/anthropic/v1/messages", headers, { model: "claude-sonnet" });
 
+test("a full meter still allows paid usage on the owner and on a failover target", async () => {
+  respond = limits("5h", "1");
+  await claude();
+  await pin("b");
+  respond = limits("5h", "0.99");
+  await anonymous();
+  await pin();
+  advance(1);
+  expect(await routed("fresh")).toBe("b");
+  expect(await routed("thread")).toBe("a");
+  respond = limits("5h", "1");
+  expect(await claude()).toBe(200);
+  await pin("b");
+  await anonymous();
+  await pin();
+  respond = () => (calls.at(-1) === "a" ? refusal(3600) : message());
+  expect(await claude()).toBe(200);
+  expect(calls).toEqual(["a", "b", "a", "b", "a", "b"]);
+});
+
+test("a fresh exploration refused on its first turn keeps the successful alternate after reset", async () => {
+  respond = limits("5h", "0.2");
+  await anonymous();
+  expect(await routed("thread")).toBe("b");
+  respond = () => (calls.at(-1) === "b" ? refusal(60) : message());
+  expect(await claude()).toBe(200);
+  expect(await db.select().from(bindingMoves)).toMatchObject([
+    { fromAccountId: "b", toAccountId: "a", cause: "failover" },
+  ]);
+  advance(2);
+  expect(await routed("thread")).toBe("a");
+  await claude();
+  expect(calls).toEqual(["a", "b", "a", "a"]);
+});
+
+test("a forced primary waits for its reset without using a spare", async () => {
+  await patchRoutingSettings(db, "claude", { forcePrimary: true });
+  respond = () => refusal(3600);
+  expect(await claude()).toBe(429);
+  expect(await routed("thread")).toBe("a");
+  advance(1);
+  expect((await anonymous()).headers.get("retry-after")).toBe("3540");
+  const fail = await anonymous({ "x-kleis-on-limit": "fail" });
+  expect(fail.status).toBe(429);
+  expect(fail.headers.has("retry-after")).toBe(false);
+  expect(calls).toEqual(["a"]);
+});
+
 test("a refused main turn streams once on the serving account even while the binding write stalls", async () => {
   await claude();
   await store.flush();
@@ -987,7 +1035,7 @@ test("a Fable title can fail over without moving the main thread or blocking Son
       ? refusal(3600, "seven_day_overage_included")
       : message();
   expect(await title()).toBe(200);
-  respond = limits("5h", "0.7");
+  respond = limits("7d_oi", "0.7");
   await claude();
   expect(await routed("thread", "claude-fable-5")).toBe("b");
   expect(await routed("thread")).toBe("a");
@@ -1034,7 +1082,19 @@ test("a missing reset is rechecked even if unrelated headers refresh the snapsho
   expect(calls).toEqual(["a", "b", "a", "a"]);
 });
 
-test("busy alternatives cause a short hold, release on completion and never bypass fail mode", async () => {
+test("an unknown reset cannot shorten the earliest confirmed recovery", async () => {
+  respond = () =>
+    calls.at(-1) === "a"
+      ? refusal(null)
+      : refusal(3600, "", {
+          "anthropic-ratelimit-unified-5h-utilization": "1",
+        });
+  expect((await anonymous()).headers.get("retry-after")).toBe("3600");
+  expect(await routed("next")).toBe("b");
+  expect(calls).toEqual(["a", "b"]);
+});
+
+test("busy alternatives preserve a known wait, release on completion and respect fail mode", async () => {
   const busy = Promise.withResolvers<undefined>();
   const gate = Promise.withResolvers<undefined>();
   let admissions = 0;
@@ -1048,7 +1108,7 @@ test("busy alternatives cause a short hold, release on completion and never bypa
   const requests = Promise.all([anonymous(), anonymous()]);
   await busy.promise;
   try {
-    expect((await anonymous()).headers.get("retry-after")).toBe("10");
+    expect((await anonymous()).headers.get("retry-after")).toBe("7200");
     const fail = await anonymous({ "x-kleis-on-limit": "fail" });
     expect(fail.status).toBe(429);
     expect(fail.headers.has("retry-after")).toBe(false);
@@ -1065,12 +1125,12 @@ test("busy alternatives cause a short hold, release on completion and never bypa
   expect(admissions).toBe(3);
 });
 
-test("two rejected alternatives stop the request without making the next caller wait for a full reset", async () => {
+test("two rejected alternatives stop at the known reset while the next request can still try another seat", async () => {
   await addSeat("e");
   await addSeat("f");
   respond = () => refusal(1800, "");
   const response = await anonymous();
-  expect(response.headers.get("retry-after")).toBe("10");
+  expect(response.headers.get("retry-after")).toBe("1800");
   expect(new Set(calls).size).toBe(3);
   respond = message;
   expect((await anonymous()).status).toBe(200);
@@ -1078,7 +1138,7 @@ test("two rejected alternatives stop the request without making the next caller 
   expect(calls).toHaveLength(4);
 });
 
-test("a shorter overlapping refusal preserves the longer block until a fresh reading shows capacity", async () => {
+test("a shorter overlapping refusal and a fresh meter reading cannot clear a longer rest", async () => {
   const started = Promise.withResolvers<undefined>();
   const gate = Promise.withResolvers<Response>();
   respond = () => {
@@ -1100,6 +1160,9 @@ test("a shorter overlapping refusal preserves the longer block until a fresh rea
   await anonymous();
   await pin();
   await anonymous();
+  expect(calls.at(-1)).toBe("b");
+  advance(58);
+  await anonymous();
   expect(calls.at(-1)).toBe("a");
 });
 
@@ -1114,6 +1177,36 @@ test("an explicit opt-out or a pin edit during refusal prevents replay", async (
     return refusal(3600);
   };
   expect(await claude()).toBe(429);
+  expect(calls).toEqual(["a", "a"]);
+});
+
+test("an unreadable rejection reports the named meter without resting or replaying the owner", async () => {
+  const model = "claude-opus-5";
+  const headers = refusal(3600, "seven_day_opus", {
+    "anthropic-ratelimit-unified-5h-utilization": "0.25",
+  }).headers;
+  respond = () => new Response("{", { status: 429, headers });
+  expect(await claude("thread", {}, { model })).toBe(429);
+  const shown = await app.request(`/api/limits?session=thread&model=${model}`, {
+    headers: { authorization: `Bearer ${key.key}` },
+  });
+  expect(await shown.json()).toMatchObject({
+    accounts: [
+      {
+        id: "a",
+        routed: true,
+        windows: [
+          { usedPercent: 25, scope: { kind: "all" } },
+          {
+            usedPercent: 100,
+            scope: { kind: "model", models: ["claude-opus"] },
+          },
+        ],
+      },
+    ],
+  });
+  respond = message;
+  expect(await claude("thread", {}, { model })).toBe(200);
   expect(calls).toEqual(["a", "a"]);
 });
 
