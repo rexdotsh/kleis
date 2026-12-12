@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
 
@@ -167,4 +167,67 @@ test("an orphaned pin cannot authorize or rotate until repaired", async () => {
   expect(
     (await findActiveApiKeyByValue(db, key.key, Date.now()))?.accountScopes
   ).toEqual([replacement]);
+});
+
+test.each([
+  { providerScopes: ["codex"] },
+  { modelScopes: ["gpt-fake"] },
+  { expiresAt: Date.now() + 3_600_000 },
+])(
+  "renaming a key cannot undo a concurrent restriction: %j",
+  async (change) => {
+    const key = await createApiKey(db, {}, Date.now());
+    const path = `/keys/${key.id}`;
+    afterRead("api_keys", async () => {
+      expect((await write(path, change, "PATCH")).status).toBe(200);
+    });
+
+    const response = await write(path, { label: "Renamed" }, "PATCH");
+    expect(response.status).toBe(409);
+    expect(await findApiKeyById(db, key.id)).toMatchObject(change);
+  }
+);
+
+const legacyKey = async (providerScopeJson: string) => {
+  const key = await createApiKey(db, {}, Date.now());
+  await db.run(
+    sql`update api_keys set provider_scope_json = ${providerScopeJson} where id = ${key.id}`
+  );
+  return key;
+};
+
+test.each(['[ "copilot", "codex" ]', '"codex"', "codex"])(
+  "editing a legacy key preserves its provider restriction: %s",
+  async (providerScopeJson) => {
+    const key = await legacyKey(providerScopeJson);
+    const response = await write(
+      `/keys/${key.id}`,
+      { label: "Renamed" },
+      "PATCH"
+    );
+    expect(response.status).toBe(200);
+    expect(
+      await findActiveApiKeyByValue(db, key.key, Date.now())
+    ).toMatchObject({
+      label: "Renamed",
+      providerScopes: ["codex"],
+    });
+  }
+);
+
+test("a removed provider cannot become unrestricted through a key edit", async () => {
+  const key = await legacyKey('["copilot"]');
+  const path = `/keys/${key.id}`;
+  expect((await write(path, { label: "Renamed" }, "PATCH")).status).toBe(200);
+  expect((await write(path, { providerScopes: null }, "PATCH")).status).toBe(
+    400
+  );
+  expect(await findActiveApiKeyByValue(db, key.key, Date.now())).toBeNull();
+
+  expect(
+    (await write(path, { providerScopes: ["claude"] }, "PATCH")).status
+  ).toBe(200);
+  expect(
+    (await findActiveApiKeyByValue(db, key.key, Date.now()))?.providerScopes
+  ).toEqual(["claude"]);
 });

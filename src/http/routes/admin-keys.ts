@@ -11,6 +11,7 @@ import {
   createApiKey,
   deleteRevokedApiKey,
   findApiKeyById,
+  findApiKeyForEdit,
   listApiKeys,
   revokeApiKey,
   rotateApiKey,
@@ -73,10 +74,10 @@ const invalidAccountScopesBody = {
   message: "accountScopes must reference existing provider accounts",
 } as const;
 
-const pinConflictBody = {
+const keyConflictBody = {
   error: "conflict",
   message:
-    "Account pins changed or an account is missing. Reload and check the API key's pins before retrying.",
+    "The API key changed or a pinned account is missing. Reload and check the key before retrying.",
 } as const;
 
 const invalidScopedAccountProvidersBody = {
@@ -201,7 +202,7 @@ export const adminKeysRoutes = new Hono()
       );
     } catch (error) {
       if (error instanceof MissingPinnedAccountError) {
-        return context.json(pinConflictBody, 409);
+        return context.json(keyConflictBody, 409);
       }
       throw error;
     }
@@ -220,39 +221,45 @@ export const adminKeysRoutes = new Hono()
       const { id } = context.req.valid("param");
       const body = context.req.valid("json");
 
-      const existing = await findApiKeyById(db, id);
-      if (!existing) {
+      const snapshot = await findApiKeyForEdit(db, id);
+      if (!snapshot) {
         return context.json(apiKeyNotFoundBody, 404);
       }
 
-      const now = Date.now();
-      const providerScopes = normalizeProviderScopeList(
-        resolvePatchedValue(existing.providerScopes, body.providerScopes)
-      );
-      const modelScopes = normalizeStringList(
-        resolvePatchedValue(existing.modelScopes, body.modelScopes)
-      );
-      const accountScopes = normalizeStringList(
-        resolvePatchedValue(existing.accountScopes, body.accountScopes)
-      );
-      const expiresAt = resolvePatchedValue(
-        existing.expiresAt,
+      const { record: existing, expected } = snapshot;
+      const expiresAt =
         body.expiresAt == null
           ? body.expiresAt
-          : toMillisecondsTimestamp(body.expiresAt)
-      );
+          : toMillisecondsTimestamp(body.expiresAt);
 
-      if (
-        body.expiresAt !== undefined &&
-        expiresAt !== null &&
-        expiresAt <= now
-      ) {
+      if (expiresAt != null && expiresAt <= Date.now()) {
         return context.json(expiresAtInvalidBody, 400);
       }
 
+      // The editor sends null when it has no recognized provider to display.
+      if (
+        existing.providerScopes?.length === 0 &&
+        body.providerScopes !== undefined &&
+        !body.providerScopes?.length
+      ) {
+        return context.json(
+          {
+            error: "bad_request",
+            message:
+              "This key only allows retired providers. Select a supported provider before saving.",
+          },
+          400
+        );
+      }
+
       const accountScopeError = await validateAccountScopes({
-        providerScopes,
-        accountScopes,
+        providerScopes: resolvePatchedValue(
+          existing.providerScopes,
+          body.providerScopes
+        ),
+        accountScopes: normalizeStringList(
+          resolvePatchedValue(existing.accountScopes, body.accountScopes)
+        ),
       });
       if (accountScopeError) {
         return context.json(accountScopeError, 400);
@@ -263,15 +270,15 @@ export const adminKeysRoutes = new Hono()
           existing.label,
           normalizeEditableText(body.label)
         ),
-        providerScopes,
-        modelScopes,
-        accountScopes,
-        expectedAccountScopes: existing.accountScopes,
+        providerScopes: body.providerScopes,
+        modelScopes: body.modelScopes,
+        accountScopes: body.accountScopes,
         expiresAt,
+        expected,
       });
       if (!updated) {
         return (await findApiKeyById(db, id))
-          ? context.json(pinConflictBody, 409)
+          ? context.json(keyConflictBody, 409)
           : context.json(apiKeyNotFoundBody, 404);
       }
 
@@ -299,7 +306,7 @@ export const adminKeysRoutes = new Hono()
         return context.json(apiKeyNotFoundBody, 404);
       }
       if (existing.revokedAt === null) {
-        return context.json(pinConflictBody, 409);
+        return context.json(keyConflictBody, 409);
       }
 
       return context.json(
