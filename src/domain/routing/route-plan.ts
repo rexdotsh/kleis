@@ -35,7 +35,7 @@ const acceptsHandoff = (
 export type Placement = {
   account: ProviderAccountRecord | null;
   cause?: MoveCause;
-  blocked?: "owner" | "model";
+  blocked?: "owner" | "model" | "frozen";
 };
 
 type PlacementInput = {
@@ -80,7 +80,7 @@ export const choosePlacement = (
       return current ? modelBlocked : ownerBlocked;
   }
   if (codex && !portable) {
-    if (state?.status === "frozen") return ownerBlocked;
+    if (state?.status === "frozen") return { account: null, blocked: "frozen" };
     // An unrecognized history may predate bindings. Only the legacy route
     // can plausibly own its seals; evidence for a different seat is irrelevant.
     const legacy = pool.pinned

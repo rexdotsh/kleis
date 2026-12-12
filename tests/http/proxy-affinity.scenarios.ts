@@ -468,6 +468,32 @@ test("a Codex continuation stays on its owner, even when a child shares its cach
   );
 });
 
+test("a failed binding flush makes cold Codex history retryable while known owners keep serving", async () => {
+  const history = { previous_response_id: "old" };
+  await codex("warm");
+  advance(1);
+  await codex("warm", history);
+  const batch = spyOn(db.$client, "batch").mockRejectedValueOnce(
+    new Error("unavailable")
+  );
+  try {
+    await store.flush();
+  } finally {
+    batch.mockRestore();
+  }
+  const response = await post(
+    "/openai/v1/responses",
+    { "x-opencode-session-id": "cold" },
+    { model: "openai/staged", ...history }
+  );
+  expect(response.status).toBe(503);
+  expect(await response.json()).toMatchObject({
+    error: { type: "routing_changed" },
+  });
+  expect(await codex("warm", history)).toBe(200);
+  expect(calls).toEqual(["c", "c", "c"]);
+});
+
 test("a plaintext side call cannot reassign a deleted owner's sealed history", async () => {
   const history = { previous_response_id: "old" };
   await codex("thread", history);
