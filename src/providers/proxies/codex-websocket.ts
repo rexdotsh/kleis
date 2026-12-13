@@ -774,7 +774,15 @@ export const tryProxyCodexWebSocket = async (
     : sessionId
       ? await namespaceCodexKey(input.accountKey, sessionId)
       : crypto.randomUUID();
-  const cacheKey = sessionId ? `${input.accountKey}:${sessionId}` : null;
+  // OpenCode children share their parent's upstream affinity, but each
+  // session needs its own socket and response history.
+  const openCodeSessionId = readString(
+    input.headers.get("x-opencode-session-id")
+  );
+  const cacheKey =
+    sessionId || openCodeSessionId
+      ? JSON.stringify([input.accountKey, sessionId, openCodeSessionId])
+      : null;
   const headers = buildWebSocketHeaders(input.headers, requestId);
 
   if (isCompactionRequest(body, input.headers)) {
