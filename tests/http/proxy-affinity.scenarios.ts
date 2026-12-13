@@ -54,6 +54,7 @@ const {
 } = await import("../../src/db/repositories/provider-accounts");
 const { requireProxyApiKey } =
   await import("../../src/http/middleware/api-key-auth");
+const { adminKeysRoutes } = await import("../../src/http/routes/admin-keys");
 const { proxyRoutes, flushProxyUsage } =
   await import("../../src/http/routes/proxy");
 await migrate(db, { migrationsFolder: "./drizzle/migrations" });
@@ -98,8 +99,15 @@ beforeEach(async () => {
   await db.delete(routingSettings);
   // Expire the previous scenario's burst and give each seat a new quota identity.
   advance(31);
+  await seedAccounts("a", "b", "c", "d", "off");
+  key = await createApiKey(db, {}, Date.now());
+  calls.length = 0;
+  respond = message;
+});
+
+const seedAccounts = async (...ids: string[]) => {
   const now = Date.now();
-  for (const id of ["a", "b", "c", "d", "off"]) {
+  for (const id of ids) {
     await db.insert(providerAccounts).values({
       id,
       provider: id === "c" || id === "d" ? "codex" : "claude",
@@ -112,10 +120,7 @@ beforeEach(async () => {
       expiresAt: now + 24 * 3_600_000,
     });
   }
-  key = await createApiKey(db, {}, now);
-  calls.length = 0;
-  respond = message;
-});
+};
 
 const pin = (...accountScopes: string[]) =>
   updateApiKey(db, key.id, { ...key, accountScopes });
@@ -240,6 +245,24 @@ test("a cold process and subsequent warm turns keep the durable owner after a pr
   advance(0.1);
   await claude();
   expect(calls).toEqual(["a", "a"]);
+});
+
+test("an admin key pinned to two Claude accounts spreads new conversations across both", async () => {
+  const accountScopes = [crypto.randomUUID(), crypto.randomUUID()];
+  await seedAccounts(...accountScopes);
+  const response = await adminKeysRoutes.request("/", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ providerScopes: ["claude"], accountScopes }),
+  });
+  expect(response.status).toBe(201);
+  key = ((await response.json()) as { key: typeof key }).key;
+
+  expect(await claude("first")).toBe(200);
+  const next = await routed("second");
+  expect(await claude("second")).toBe(200);
+  expect(calls[1]).toBe(next);
+  expect(calls.toSorted()).toEqual(accountScopes.toSorted());
 });
 
 test("a missing pin blocks every provider without a lookup per session until repaired", async () => {
