@@ -276,44 +276,29 @@ function formFoot(primaryButton, cancelAction) {
 
 /* Inline forms survive list re-renders */
 
-function fieldKey(input) {
-  if (input.type === "checkbox" || input.type === "radio") {
-    return `${input.name || input.className}:${input.value}`;
-  }
-  return input.id || `${input.className}:${input.dataset.provider ?? ""}`;
-}
-
 const isChoice = (input) => input.type === "checkbox" || input.type === "radio";
 
+function fieldKey(input) {
+  const form = input.closest(".inline-form").dataset.form;
+  const field = isChoice(input) ? `${input.name}:${input.value}` : input.id;
+  return `${form}:${field}`;
+}
+
 function renderPreservingForm(container, html) {
-  const form = container.querySelector?.(".inline-form");
-  const saved = form
-    ? {
-        id: form.dataset.form,
-        focus: form.contains(document.activeElement)
-          ? fieldKey(document.activeElement)
-          : null,
-        fields: new Map(
-          Array.from(
-            form.querySelectorAll("input, textarea, select"),
-            (input) => [
-              fieldKey(input),
-              isChoice(input) ? input.checked : input.value,
-            ]
-          )
-        ),
-      }
-    : null;
+  const fields = ".inline-form :is(input, textarea, select)";
+  const focused = document.activeElement;
+  const saved = new Map();
+  for (const input of container.querySelectorAll(fields)) {
+    saved.set(fieldKey(input), input);
+  }
   container.innerHTML = html;
-  const next = saved && container.querySelector(".inline-form");
-  if (!next || next.dataset.form !== saved.id) return;
-  for (const input of next.querySelectorAll("input, textarea, select")) {
-    const key = fieldKey(input);
-    if (saved.fields.has(key)) {
-      if (isChoice(input)) input.checked = saved.fields.get(key);
-      else input.value = saved.fields.get(key);
-    }
-    if (key === saved.focus) input.focus();
+  if (!saved.size) return;
+  for (const input of container.querySelectorAll(fields)) {
+    const previous = saved.get(fieldKey(input));
+    if (!previous) continue;
+    if (isChoice(input)) input.checked = previous.checked;
+    else input.value = previous.value;
+    if (previous === focused) input.focus();
   }
 }
 

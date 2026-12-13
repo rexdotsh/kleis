@@ -48,59 +48,30 @@ import {
 import { requestUsageDetail } from "./app-usage.js";
 import { usageSlotHtml } from "./app-usage-render.js";
 
-const KEY_SCOPE_FORMS = {
-  create: {
-    providerSelector: ".key-scope-provider",
-    pinSelector: ".key-account-pin",
-    accountSelector: ".key-scope-account",
-    accountContainer: "#key-account-scopes",
-  },
-  edit: {
-    providerSelector: ".edit-key-scope-provider",
-    pinSelector: ".edit-key-account-pin",
-    accountSelector: ".edit-key-scope-account",
-    accountContainer: "#edit-key-account-scopes",
-  },
-};
+const keyPrefix = (mode) => (mode === "create" ? "key-" : "edit-key-");
 
-function renderKeyAccess(mode, key) {
-  const container = $(KEY_SCOPE_FORMS[mode].accountContainer);
-  if (container) container.innerHTML = keyAccessHtml(mode, key);
+function accountChoice(account, checked) {
+  const tags = [
+    account.isPrimary && "Primary",
+    isFreeTierAccount(account) && "Free",
+    account.enabled === false && "Disabled",
+  ].filter(Boolean);
+  return `<label class="scope-check"><input type="checkbox" name="accountScopes" value="${escapeHtml(account.id)}"${checked ? " checked" : ""}><span>${escapeHtml(accountLabel(account))}${tags.length ? ` <span class="tag">${tags.join(" · ")}</span>` : ""}</span></label>`;
 }
 
-function accessNote({ on, hasAccounts, pinned, pinnedDisabled }) {
-  if (!on) return { text: "No access", cls: "" };
-  if (!hasAccounts) return { text: "No account connected", cls: "warn" };
-  if (pinnedDisabled) return { text: "Account disabled", cls: "warn" };
-  return pinned
-    ? { text: "Always this account", cls: "" }
-    : { text: "Follows the primary", cls: "" };
-}
-
-const accessNoteHtml = (note) =>
-  `<span class="access-note${note.cls ? ` ${note.cls}` : ""}">${note.text}</span>`;
-
-// One line per provider: whether the key may use it, and through which
-// account. Pins only apply to their own provider.
-function keyAccessHtml(mode, key = null) {
-  const config = KEY_SCOPE_FORMS[mode];
+function keyAccessHtml(prefix, formId, key) {
   const allowed = key?.providerScopes?.length
     ? new Set(key.providerScopes)
     : null;
   const selectedIds = new Set(key?.accountScopes || []);
-  const formId = mode === "create" ? "create-key" : `edit-key:${key?.id}`;
-  const current = $(config.accountContainer);
+  const current = $(`#${prefix}account-scopes`);
+  // Hidden free-tier pins need a checkbox for form restoration, even when switched off.
   const keepIds = new Set(selectedIds);
-  if (current?.closest?.("[data-form]")?.dataset.form === formId) {
-    for (const select of current.querySelectorAll(config.pinSelector)) {
-      if (select.value) keepIds.add(select.value);
-    }
+  if (current?.closest("[data-form]")?.dataset.form === formId) {
+    const pins = current.querySelectorAll('[name="accountScopes"]:checked');
+    for (const pin of pins) keepIds.add(pin.value);
   }
-  const knownIds = new Set(state.accounts.map((account) => account.id));
-  const unavailableIds =
-    mode === "edit"
-      ? Array.from(selectedIds).filter((id) => !knownIds.has(id))
-      : [];
+  const unavailableIds = [...keepIds].filter((id) => !accountById(id));
 
   const rows = PROVIDERS.map((provider) => {
     const on = !allowed || allowed.has(provider);
@@ -116,34 +87,20 @@ function keyAccessHtml(mode, key = null) {
           Number(right.isPrimary) - Number(left.isPrimary) ||
           left.createdAt - right.createdAt
       );
-    const primary = accounts.find((account) => account.isPrimary);
-    const pinned = accounts.find((account) => selectedIds.has(account.id));
     const name = providerLabel(provider);
-    const first = connected.length
-      ? `Primary account${primary ? ` (${escapeHtml(accountLabel(primary))})` : ""}`
-      : "No accounts connected";
     const options = accounts
-      .map(
-        (account) =>
-          `<option value="${account.id}"${account === pinned ? " selected" : ""}${account.enabled === false ? ' data-disabled="true"' : ""}>${escapeHtml(accountLabel(account))}${isFreeTierAccount(account) ? " (free)" : ""}${account.enabled === false ? " (disabled)" : ""}</option>`
-      )
+      .map((account) => accountChoice(account, selectedIds.has(account.id)))
       .join("");
-    const note = accessNote({
-      on,
-      hasAccounts: connected.length > 0,
-      pinned: Boolean(pinned),
-      pinnedDisabled: pinned?.enabled === false,
-    });
-    return `<div class="access-row${on ? "" : " off"}" data-provider="${provider}">
-        <label class="access-provider"><input type="checkbox" role="switch" class="toggle ${config.providerSelector.slice(1)}" value="${provider}"${on ? " checked" : ""}><span>${name}</span></label>
-        <select class="field-input ${config.pinSelector.slice(1)}" data-provider="${provider}" data-has-accounts="${connected.length > 0}" aria-label="${name} account"${on && connected.length ? "" : " disabled"}><option value="">${first}</option>${options}</select>
-        ${accessNoteHtml(note)}
+    return `<div class="access-row" data-has-accounts="${connected.length > 0}">
+        <label class="access-provider"><input type="checkbox" role="switch" class="toggle" name="providerScopes" value="${provider}"${on ? " checked" : ""}><span>${name}</span></label>
+        <fieldset class="access-accounts" aria-label="${name} accounts">${options}</fieldset>
+        <span class="access-note" aria-live="polite"></span>
       </div>`;
   }).join("");
   const preserved = unavailableIds
     .map(
       (id) =>
-        `<label class="scope-check"><input type="checkbox" value="${escapeHtml(id)}" class="${config.accountSelector.slice(1)}" data-preserved-scope="true" checked> Keep the pin to ${escapeHtml(shortId(id))}, which is not in the loaded account list</label>`
+        `<label class="scope-check"><input type="checkbox" name="accountScopes" value="${escapeHtml(id)}" checked> Keep the pin to ${escapeHtml(shortId(id))}, which is not in the loaded account list</label>`
     )
     .join("");
   const freeCount = state.accounts.filter(isFreeTierAccount).length;
@@ -155,48 +112,40 @@ function keyAccessHtml(mode, key = null) {
 
 // null when every provider is on (no restriction); [] when none is.
 function selectedProviderScopes(mode) {
-  const toggles = Array.from($$(KEY_SCOPE_FORMS[mode].providerSelector));
-  const on = toggles
-    .filter((toggle) => toggle.checked)
-    .map((toggle) => toggle.value);
-  return on.length === toggles.length ? null : on;
+  const on = checkedValues(`#${keyPrefix(mode)}account-scopes .toggle`);
+  return on.length === PROVIDERS.length ? null : on;
 }
 
 function selectedAccountScopes(mode) {
-  const config = KEY_SCOPE_FORMS[mode];
-  const pinned = Array.from($$(config.pinSelector))
-    .filter((select) => select.value && !select.disabled)
-    .map((select) => select.value);
-  return [...pinned, ...checkedValues(config.accountSelector)];
+  return checkedValues(
+    `#${keyPrefix(mode)}account-scopes [name="accountScopes"]:enabled`
+  );
 }
 
-function syncScopedAccountAvailability(mode) {
-  const config = KEY_SCOPE_FORMS[mode];
-  for (const toggle of $$(config.providerSelector)) {
-    const row = toggle.closest(".access-row");
-    const select = row?.querySelector("select");
-    if (!(row && select)) continue;
-    const on = toggle.checked;
-    const hasAccounts = select.dataset.hasAccounts === "true";
-    row.classList.toggle("off", !on);
-    select.disabled = !(on && hasAccounts);
-    const note = accessNote({
-      on,
-      hasAccounts,
-      pinned: Boolean(select.value),
-      pinnedDisabled: select.selectedOptions[0]?.dataset.disabled === "true",
-    });
-    const noteEl = row.querySelector(".access-note");
-    if (noteEl) {
-      noteEl.textContent = note.text;
-      noteEl.className = `access-note${note.cls ? ` ${note.cls}` : ""}`;
-    }
+function syncScopedAccountAvailability(access) {
+  for (const row of access.querySelectorAll(".access-row")) {
+    const on = row.querySelector(".toggle").checked;
+    const accounts = row.querySelector("fieldset");
+    accounts.disabled = !on;
+    const pins = [...accounts.querySelectorAll(":checked")];
+    const disabled = pins.filter(
+      (pin) => accountById(pin.value)?.enabled === false
+    );
+    const note = row.querySelector(".access-note");
+    const empty = row.dataset.hasAccounts === "false";
+    note.classList.toggle("warn", on && (empty || disabled.length > 0));
+    if (!on) note.textContent = "No access";
+    else if (empty) note.textContent = "No account connected";
+    else if (disabled.length)
+      note.textContent = `${disabled.length} of ${pins.length} disabled`;
+    else note.textContent = pins.length ? `${pins.length} pinned` : "Automatic";
   }
 }
 
 function keyFormHtml(mode, key = null) {
   const create = mode === "create";
-  const prefix = create ? "key-" : "edit-key-";
+  const prefix = keyPrefix(mode);
+  const formId = create ? "create-key" : `edit-key:${key.id}`;
   const rows = [
     formRow(
       "Label",
@@ -206,8 +155,8 @@ function keyFormHtml(mode, key = null) {
     ),
     formRow(
       "Access",
-      "Switch a provider off to block it. Each provider uses its primary account unless you pick one.",
-      `<div id="${prefix}account-scopes" class="access">${keyAccessHtml(mode, key)}</div>`
+      "Pin one or more accounts per provider, or leave all unchecked for automatic routing. Switch a provider off to block it.",
+      `<div id="${prefix}account-scopes" class="access">${keyAccessHtml(prefix, formId, key)}</div>`
     ),
     formRow(
       "Models",
@@ -227,50 +176,40 @@ function keyFormHtml(mode, key = null) {
   const submit = create
     ? `<button id="btn-submit-key" class="btn btn-primary btn-sm" data-action="submit-key" ${mutationAttributes("submit-key")} type="button">Create key</button>`
     : `<button id="btn-save-key" class="btn btn-primary btn-sm" data-action="save-key" data-key-id="${key.id}" ${mutationAttributes("save-key", key.id)} type="button">Save</button>`;
-  return `<div class="${create ? "create-form" : "detail"} inline-form" data-form="${create ? "create-key" : `edit-key:${key.id}`}"${key ? ` data-detail-for="${key.id}"` : ""}>
+  return `<div class="${create ? "create-form" : "detail"} inline-form" data-form="${formId}"${key ? ` data-detail-for="${key.id}"` : ""}>
     ${create ? '<div class="form-title">New API key</div>' : ""}
     <div class="form-rows">${rows.join("")}</div>
     ${formFoot(submit, create ? "cancel-create-key" : "cancel-edit-key")}
   </div>`;
 }
 
-// Each provider the key may use and the account it goes through.
-function keyAccess(key) {
-  const pinned = new Map();
-  for (const accountId of key.accountScopes || []) {
-    const account = accountById(accountId);
-    if (account) pinned.set(account.provider, account);
-  }
+function keyAccess(key, { named = false } = {}) {
+  const pinned = (key.accountScopes || []).map(accountById);
+  const unavailable = pinned.filter((account) => !account).length;
   const providers = key.providerScopes?.length
     ? PROVIDERS.filter((provider) => key.providerScopes.includes(provider))
     : PROVIDERS;
+  const restricted = providers.length < PROVIDERS.length;
+  const routes = providers.map((provider) => {
+    const accounts = pinned.filter((account) => account?.provider === provider);
+    let via = unavailable ? "" : "(automatic)";
+    if (!named && accounts.length > 1) via = `via ${accounts.length} accounts`;
+    else if (accounts.length)
+      via = `via ${accounts.map(accountName).join(", ")}`;
+    return {
+      provider: `${providerName(provider)}${!named && restricted ? " only" : ""}`,
+      via,
+    };
+  });
   return {
-    restricted: providers.length < PROVIDERS.length,
-    routes: providers.map((provider) => ({
-      provider,
-      account: pinned.get(provider) ?? null,
-    })),
+    label: restricted
+      ? `${providers.map(providerName).join(", ")} only`
+      : "All providers",
+    routes: named || restricted || pinned.length ? routes : [],
+    unavailable: unavailable
+      ? `${unavailable} unavailable pin${unavailable === 1 ? "" : "s"}`
+      : "",
   };
-}
-
-function routeText(route, { named = false } = {}) {
-  if (route.account) return `via ${accountName(route.account)}`;
-  const primary = named
-    ? state.accounts.find(
-        (account) => account.provider === route.provider && account.isPrimary
-      )
-    : null;
-  return primary ? `via primary (${accountName(primary)})` : "via primary";
-}
-
-// null when the key can use every provider through its primary account.
-function keyScopeParts(key) {
-  const { restricted, routes } = keyAccess(key);
-  if (!(restricted || routes.some((route) => route.account))) return null;
-  return routes.map((route) => ({
-    provider: `${providerName(route.provider)}${routes.length === 1 ? " only" : ""}`,
-    via: routeText(route),
-  }));
 }
 
 const modelCountText = (key) =>
@@ -278,28 +217,34 @@ const modelCountText = (key) =>
     ? `${key.modelScopes.length} model${key.modelScopes.length === 1 ? "" : "s"}`
     : "";
 
-function keyScopeHtml(key) {
-  const parts = keyScopeParts(key);
-  const access = parts
-    ? parts
+function keyScopeHtml(key, access) {
+  const providers = access.routes.length
+    ? access.routes
         .map(
           (part) =>
             `${escapeHtml(part.provider)} <span class="muted">${escapeHtml(part.via)}</span>`
         )
         .join('<span class="muted"> \u00b7 </span>')
-    : "All providers";
+    : access.label;
   const models = modelCountText(key);
-  return models
-    ? `${access} <span class="muted" title="${escapeHtml(key.modelScopes.join(", "))}">\u00b7 ${models}</span>`
-    : access;
+  return [
+    providers,
+    access.unavailable && `<span class="warn">${access.unavailable}</span>`,
+    models &&
+      `<span class="muted" title="${escapeHtml(key.modelScopes.join(", "))}">${models}</span>`,
+  ]
+    .filter(Boolean)
+    .join('<span class="muted"> \u00b7 </span>');
 }
 
-function keyScopeText(key) {
-  const parts = keyScopeParts(key);
+function keyScopeText(key, access) {
   return [
-    parts
-      ? parts.map((part) => `${part.provider} ${part.via}`).join(" \u00b7 ")
-      : "All providers",
+    access.routes.length
+      ? access.routes
+          .map((part) => `${part.provider} ${part.via}`.trim())
+          .join(" \u00b7 ")
+      : access.label,
+    access.unavailable,
     modelCountText(key),
   ]
     .filter(Boolean)
@@ -317,7 +262,7 @@ function keyMatches(key, filter) {
 }
 
 function keyFacts(key) {
-  const access = keyAccess(key);
+  const access = keyAccess(key, { named: true });
   let expiry;
   if (key.revokedAt) {
     expiry = fact("Revoked", shortDate(key.revokedAt), [
@@ -338,23 +283,16 @@ function keyFacts(key) {
   return [
     usageFact(usageForKey(key.id), state.keyUsageWindowMs),
     tokensFact(usageForKey(key.id)),
-    fact(
-      "Access",
-      escapeHtml(
-        access.restricted
-          ? `${access.routes.map((route) => providerName(route.provider)).join(", ")} only`
-          : "All providers"
+    fact("Access", escapeHtml(access.label), [
+      ...access.routes.map(
+        (route) =>
+          `<span class="key-route">${escapeHtml(route.provider)} ${escapeHtml(route.via)}</span>`
       ),
-      [
-        ...access.routes.map(
-          (route) =>
-            `${escapeHtml(providerName(route.provider))} ${escapeHtml(routeText(route, { named: true }))}`
-        ),
-        key.modelScopes?.length
-          ? `<span title="${escapeHtml(key.modelScopes.join(", "))}">${escapeHtml(key.modelScopes.join(", "))}</span>`
-          : "",
-      ]
-    ),
+      access.unavailable,
+      key.modelScopes?.length
+        ? `<span title="${escapeHtml(key.modelScopes.join(", "))}">${escapeHtml(key.modelScopes.join(", "))}</span>`
+        : "",
+    ]),
     expiry,
     fact("Created", key.createdAt ? shortDate(key.createdAt) : "\u2014", [
       `<span class="mono" title="${escapeHtml(key.id)}">${escapeHtml(key.id)}</span>`,
@@ -413,16 +351,17 @@ function keyRowHtml(key) {
     ? relativeTime(metrics.lastRequestAt)
     : "\u2014";
   const name = keyName(key);
+  const access = keyAccess(key);
   const cursor = state.cursorKeyId === key.id ? " cursor" : "";
 
   return `<div class="row t-key${open ? " open" : ""}${active || open ? "" : " dim"}${revoked ? " revoked" : ""}${cursor}" data-key-id="${key.id}" data-flip="key:${key.id}" tabindex="0" role="button" aria-expanded="${open}">
     <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${tag ? `<span class="tag${expiringSoon ? " warn" : ""}">${escapeHtml(tag)}</span>` : ""}</span>
     <span class="key-mask mono muted ellipsis d">${escapeHtml(maskKey(key.key))}</span>
-    <span class="ellipsis d">${keyScopeHtml(key)}</span>
+    <span class="ellipsis d">${keyScopeHtml(key, access)}</span>
     <span class="num">${revoked && !metrics.requestCount ? '<span class="muted">\u2014</span>' : requestsCellHtml(usage)}</span>
     <span class="num muted d">${escapeHtml(lastUsed)}</span>
     <button class="more" type="button" data-menu="key" data-key-id="${key.id}" aria-label="Actions for ${escapeHtml(name)}" aria-haspopup="menu" aria-expanded="false">${icon("more")}</button>
-    <span class="l2"><span class="key-mask">${escapeHtml(maskKey(key.key))}</span> \u00b7 ${escapeHtml([keyScopeText(key), metrics.lastRequestAt ? lastUsed : ""].filter(Boolean).join(" \u00b7 "))}</span>
+    <span class="l2"><span class="key-mask">${escapeHtml(maskKey(key.key))}</span> \u00b7 ${escapeHtml([keyScopeText(key, access), metrics.lastRequestAt ? lastUsed : ""].filter(Boolean).join(" \u00b7 "))}</span>
   </div>${open ? keyDetailHtml(key) : ""}`;
 }
 
@@ -492,8 +431,8 @@ function renderKeys() {
     }
   );
   syncMutationControls();
-  if (state.creatingKey) syncScopedAccountAvailability("create");
-  if (state.editingKeyId) syncScopedAccountAvailability("edit");
+  for (const access of $$("#keys-list .access"))
+    syncScopedAccountAvailability(access);
   const expanded = state.expandedKeyId;
   if (
     expanded &&
@@ -609,8 +548,6 @@ function renderOpenCodeSetup() {
 }
 
 export {
-  renderKeyAccess,
-  keyAccessHtml,
   selectedProviderScopes,
   selectedAccountScopes,
   syncScopedAccountAvailability,

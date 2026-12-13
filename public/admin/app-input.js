@@ -135,14 +135,16 @@ const accountCursorRow = (id) =>
   id === FREE_TIER_CURSOR_ID ? $(".free-tier-heading") : accountRow(id);
 
 function toggleFreeTier(button) {
-  const list = button?.closest("#keys-list") ? "#keys-list" : "#accounts-list";
+  const listId = button?.closest(".access")?.id || "accounts-list";
   setShowFreeTier(!state.showFreeTier);
   renderAccounts();
   if (state.keysLoaded || state.creatingKey || state.editingKeyId) renderKeys();
   if (state.cursorAccountId && !accountCursorRow(state.cursorAccountId)) {
     state.cursorAccountId = null;
   }
-  $(`${list} [data-action="toggle-free-tier"]`)?.focus({ preventScroll: true });
+  $(`#${listId} [data-action="toggle-free-tier"]`)?.focus({
+    preventScroll: true,
+  });
 }
 
 function toggleRevokedKeys(button) {
