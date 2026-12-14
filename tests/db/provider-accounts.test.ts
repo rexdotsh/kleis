@@ -83,6 +83,20 @@ describe("provider account enablement", () => {
     anchor.close();
   });
 
+  test("using the outer database inside a transaction fails and releases the queue", async () => {
+    const failure = await database
+      .transaction(async (tx) => {
+        await tx.delete(providerAccounts);
+        await listProviderAccounts(database);
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).toMatchObject({
+      message: expect.stringMatching(/use tx/i),
+    });
+    expect(await listProviderAccounts(database)).toHaveLength(3);
+  }, 1000);
+
   test("scheduled refresh and the admin account list can overlap a primary change", async () => {
     const now = Date.now();
     codexAdapter.refreshAccount = async () => ({
