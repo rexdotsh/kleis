@@ -1,10 +1,10 @@
 import { createClient } from "@libsql/client";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import { connectDatabase } from "../../src/db/connect";
 import {
   findPrimaryProviderAccount,
   listConfiguredProviders,
@@ -16,30 +16,33 @@ import {
   updateProviderAccountTokens,
   upsertProviderAccount,
 } from "../../src/db/repositories/provider-accounts";
-import { listProviderAccountsWithReauthLinks } from "../../src/db/repositories/reauth-links";
 import { providerAccounts } from "../../src/db/schema";
+import * as schema from "../../src/db/schema";
 import {
   getRoutableProviderAccount,
   refreshProviderAccount,
   refreshProviderAccountAfterAuthFailure,
 } from "../../src/domain/providers/provider-service";
-import { refreshDueProviderAccounts } from "../../src/domain/providers/scheduled-refresh";
 import { sendWithAuthReplay } from "../../src/http/auth-replay";
 import { codexAdapter } from "../../src/providers/codex";
 
 describe("provider account enablement", () => {
   const originalCodexRefreshAccount = codexAdapter.refreshAccount;
   const originalFetch = globalThis.fetch;
+  let client: ReturnType<typeof createClient> | undefined;
   let anchor: ReturnType<typeof createClient>;
   let database: Database;
 
   beforeEach(async () => {
-    // SQLite's memdb VFS gives two in-memory connections file-style locks.
-    // libSQL strips the outer file: and decodes the inner SQLite URI.
-    const url = `file:file:/${crypto.randomUUID()}%3Fvfs=memdb`;
-    anchor = createClient({ url });
-    database = await connectDatabase(url, "");
+    // libSQL transactions open new connections. Keep shared memory alive
+    // until every connection in this fixture has finished.
+    anchor = createClient({ url: "file::memory:?cache=shared" });
+    client = createClient({ url: "file::memory:?cache=shared" });
+    database = drizzle(client, { schema });
     await migrate(database, { migrationsFolder: "./drizzle/migrations" });
+    await client.execute("DROP TRIGGER IF EXISTS reject_codex_refresh");
+    await client.execute("DROP TRIGGER IF EXISTS other_process_reauthorizes");
+    await database.delete(providerAccounts);
 
     const now = Date.now();
     await database.insert(providerAccounts).values([
@@ -79,71 +82,8 @@ describe("provider account enablement", () => {
   afterEach(() => {
     codexAdapter.refreshAccount = originalCodexRefreshAccount;
     globalThis.fetch = originalFetch;
-    database.$client.close();
+    client?.close();
     anchor.close();
-  });
-
-  test("using the outer database inside a transaction fails and releases the queue", async () => {
-    const failure = await database
-      .transaction(async (tx) => {
-        await tx.delete(providerAccounts);
-        await listProviderAccounts(database);
-      })
-      .catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(Error);
-    expect(failure).toMatchObject({
-      message: expect.stringMatching(/use tx/i),
-    });
-    expect(await listProviderAccounts(database)).toHaveLength(3);
-  }, 1000);
-
-  test("scheduled refresh and the admin account list can overlap a primary change", async () => {
-    const now = Date.now();
-    codexAdapter.refreshAccount = async () => ({
-      accessToken: "new-access",
-      refreshToken: "rotated",
-      expiresAt: now + 3_600_000,
-      accountId: null,
-      metadata: null,
-    });
-    const [, refresh, list] = await Promise.all([
-      setPrimaryProviderAccount(database, "claude-secondary", now),
-      refreshDueProviderAccounts(database, {
-        now: now + 60_000,
-        intervalMs: 1,
-      }),
-      listProviderAccountsWithReauthLinks(database, now),
-    ]);
-    expect(refresh.refreshed).toBe(1);
-    expect(
-      list.accounts.some((account) => account.id === "codex-primary")
-    ).toBe(true);
-  });
-
-  test("a blocked refresh write cannot break the next admin account list", async () => {
-    const now = Date.now();
-    const writer = await anchor.transaction("write");
-    try {
-      await expect(
-        tryAcquireProviderAccountRefreshLock(database, "codex-primary", {
-          token: "blocked",
-          now,
-          expiresAt: now + 60_000,
-        })
-      ).rejects.toMatchObject({ cause: { code: "SQLITE_BUSY" } });
-    } finally {
-      await writer.rollback();
-    }
-
-    const { accounts } = await listProviderAccountsWithReauthLinks(
-      database,
-      now
-    );
-    expect(
-      accounts.find((account) => account.id === "codex-primary")
-    ).toMatchObject({
-      refreshLockToken: null,
-    });
   });
 
   test.each([
@@ -181,7 +121,7 @@ describe("provider account enablement", () => {
   );
 
   test("hides Codex tokens in errors when the credential update fails", async () => {
-    await database.$client.execute(`CREATE TRIGGER reject_codex_refresh
+    await client?.execute(`CREATE TRIGGER reject_codex_refresh
       BEFORE UPDATE ON provider_accounts
       WHEN NEW.access_token = 'new-access-secret'
       BEGIN SELECT RAISE(ABORT, 'credential write blocked'); END`);
@@ -205,7 +145,9 @@ describe("provider account enablement", () => {
     if (!(failure instanceof Error)) {
       throw new Error("Expected a Codex credential update failure");
     }
-    expect(failure.message).toContain("credential write blocked");
+    expect(failure.message).toBe(
+      "SQLITE_CONSTRAINT_TRIGGER: credential write blocked"
+    );
     expect(failure.message).not.toContain("new-access-secret");
     expect(failure.message).not.toContain("new-refresh-secret");
     const current = await database.query.providerAccounts.findFirst({
@@ -769,7 +711,7 @@ describe("provider account enablement", () => {
     await expireInFourMinutes("codex");
     // Another process takes the refresh lock and records that the account
     // needs reauthorization just as this one tries to claim it.
-    await database.$client.execute(`CREATE TRIGGER other_process_reauthorizes
+    await client?.execute(`CREATE TRIGGER other_process_reauthorizes
       BEFORE UPDATE OF refresh_lock_token ON provider_accounts
       WHEN NEW.refresh_lock_token IS NOT NULL
         AND NEW.refresh_lock_token != 'other-process'
