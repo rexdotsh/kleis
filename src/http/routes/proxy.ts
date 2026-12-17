@@ -387,13 +387,23 @@ const proxyRequest = async (
       provider: route.provider,
       model: usageModel,
       request,
+      signal: context.req.raw.signal,
       readPool,
       allowAmbiguous:
         !!request?.history?.ambiguous && isSelfContainedCodexRequest(original),
-      portable: isPortableCodexRequest({
-        ...original,
-        sessionId: request && !request.history ? request.id : null,
-      }),
+      // A first sighting after rollout can already have a warm Claude history.
+      portable:
+        route.provider === "claude"
+          ? !!request &&
+            !request.history &&
+            isObjectRecord(parsedRequestBody) &&
+            Array.isArray(parsedRequestBody.messages) &&
+            parsedRequestBody.messages.length === 1 &&
+            parsedRequestBody.messages[0]?.role === "user"
+          : isPortableCodexRequest({
+              ...original,
+              sessionId: request && !request.history ? request.id : null,
+            }),
     });
     if (selection.blocked === "frozen") throw new RoutingChangedError();
     if (selection.blocked) {
