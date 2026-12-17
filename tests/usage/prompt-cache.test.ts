@@ -310,7 +310,64 @@ test("a turn that reads far less than the previous turn cached is reported only 
       null,
     ],
     [
-      "conversations sharing only a prompt_cache_key",
+      "a Claude Code compaction hint excludes the summary from main-turn cost",
+      [
+        claude(warm),
+        claude(
+          cold,
+          {},
+          { headers: { ...mainClass, "x-claude-code-compaction": "manual" } }
+        ),
+      ],
+      { reason: "unknown", isMain: false },
+    ],
+    [
+      "a Claude Code metadata session switching accounts without headers",
+      [
+        claude(
+          warm,
+          { metadata: { user_id: ' {"session_id":"s1"}' } },
+          { headers: {} }
+        ),
+        claude(
+          cold,
+          { metadata: { user_id: "user_fake_account__session_s1" } },
+          { headers: {}, account: "account-2" }
+        ),
+      ],
+      { reason: "account_changed" },
+    ],
+    [
+      "a Claude Code body agent cannot inherit the parent's cache baseline",
+      [claude(warm), claude(cold, { agent_id: "child" })],
+      null,
+    ],
+    [
+      "a body agent's own misses are subagent usage",
+      [
+        claude(warm, { agent_id: "child" }),
+        claude(cold, { subagent_id: "child" }),
+      ],
+      { reason: "unknown", isMain: false },
+    ],
+    [
+      "OpenCode siblings with the same Codex prefix and upstream affinity",
+      ["one", "two"].map((id, index) =>
+        codex(
+          codexUsage(index ? 0 : 20_000),
+          {},
+          {
+            headers: {
+              "x-session-affinity": "parent",
+              "x-opencode-session-id": id,
+            },
+          }
+        )
+      ),
+      null,
+    ],
+    [
+      "Codex turns with only a prompt_cache_key",
       [
         codex(
           codexUsage(20_000),
@@ -319,7 +376,7 @@ test("a turn that reads far less than the previous turn cached is reported only 
         ),
         codex(codexUsage(0), { prompt_cache_key: "fake" }, { headers: {} }),
       ],
-      null,
+      { reason: "unknown", repaidTokens: 20_000 },
     ],
     [
       "two first turns running at the same time",
