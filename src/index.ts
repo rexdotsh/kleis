@@ -8,6 +8,7 @@ import {
 } from "./http/middleware/api-key-auth";
 import { adminAccountsRoutes } from "./http/routes/admin-accounts";
 import { adminKeysRoutes } from "./http/routes/admin-keys";
+import { createAdminRoutingRoutes } from "./http/routes/admin-routing";
 import { adminUiRoutes } from "./http/routes/admin-ui";
 import { adminUsageRoutes } from "./http/routes/admin-usage";
 import { healthRoutes } from "./http/routes/health";
@@ -49,6 +50,7 @@ adminApi.use("/*", requireAdminAuth);
 adminApi.get("/session", (context) => context.body(null, 204));
 adminApi.route("/accounts", adminAccountsRoutes);
 adminApi.route("/keys", adminKeysRoutes);
+adminApi.route("/routing", createAdminRoutingRoutes(db));
 adminApi.route("/usage", adminUsageRoutes);
 app.route("/admin", adminApi);
 
