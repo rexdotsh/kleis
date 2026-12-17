@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 // Each process gets its own database and transport configuration.
-test.each(["proxy-usage", "codex-websocket-usage"])(
+test.each(["proxy-usage", "codex-websocket-usage", "proxy-affinity"])(
   "%s records each request and its tokens once",
   (scenario) => {
     const result = Bun.spawnSync(

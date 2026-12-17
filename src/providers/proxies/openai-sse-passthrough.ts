@@ -10,6 +10,7 @@ import {
 } from "./upstream-error";
 import { readOpenAiResponseStatus } from "./openai-event-types";
 import {
+  isCompletedResponse,
   normalizeOpenAiResponsesEvent,
   readOpenAiIncompleteReason,
   readOpenAiResponsesEventShapeIssue,
@@ -23,6 +24,7 @@ type OpenAiSsePassthroughInput = {
   providerAccountId?: string | undefined;
   onTokenUsage?: ((usage: TokenUsage) => void) | null | undefined;
   onStreamEnd?: ((statusCode: number) => void) | null | undefined;
+  onCompleted?: (() => void) | undefined;
   keepAliveIntervalMs?: number;
 };
 
@@ -128,6 +130,12 @@ export const createOpenAiSseUsagePassthrough = (
             normalized.type === "response.failed" ||
             normalized.type === "error"
           ) {
+            if (
+              input.response.ok &&
+              state.endStatus === null &&
+              isCompletedResponse(normalized.response, normalized.type)
+            )
+              input.onCompleted?.();
             state.endStatus ??= anomaly
               ? readStreamErrorStatus(normalized)
               : 200;

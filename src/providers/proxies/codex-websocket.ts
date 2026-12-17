@@ -23,6 +23,7 @@ import { logError, logWarn } from "../../utils/log";
 import { isObjectRecord, readBooleanField } from "../../utils/object";
 import { createSseKeepAlive, createSseResponseHeaders } from "./sse-keepalive";
 import {
+  isCompletedResponse,
   normalizeOpenAiResponsesEvent,
   readOpenAiIncompleteReason,
   readOpenAiResponsesEventShapeIssue,
@@ -89,6 +90,7 @@ type CodexWebSocketInput = {
   upstreamSessionId?: string | null;
   onTokenUsage?: ((usage: TokenUsage) => void) | null;
   onStreamEnd?: ((statusCode: number) => void) | null;
+  onCompleted?: () => void;
   onLiveLimits?: ((limits: CodexLiveLimits | null) => void) | null;
   signal?: AbortSignal;
 };
@@ -1081,6 +1083,8 @@ export const tryProxyCodexWebSocket = async (
     wakePull();
     const usage = readOpenAiResponsesUsageFromSseEvent(payload);
     if (usage) input.onTokenUsage?.(usage);
+    if (isCompletedResponse(payload.response, payload.type))
+      input.onCompleted?.();
     onStreamEnd?.(readTerminalStatus(payload));
   };
 

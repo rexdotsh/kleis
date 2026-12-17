@@ -145,6 +145,16 @@ export const readPromptCacheRequest = (
   };
 };
 
+export const promptTokens = (usage: TokenUsage) => {
+  const call = usage.lastCall ?? usage;
+  const cachedTokens = call.cacheReadTokens + call.cacheWriteTokens;
+  return {
+    cachedTokens,
+    contextTokens: call.inputTokens + cachedTokens,
+    cacheReadTokens: call.cacheReadTokens,
+  };
+};
+
 const remember = <State>(
   states: Map<bigint, State>,
   key: bigint,
@@ -206,9 +216,8 @@ export const createPromptCacheTracker = () => {
     ): PromptCacheMiss | null {
       const now = input.now ?? Date.now();
       const { usage } = input;
-      const call = usage.lastCall ?? usage;
-      const cachedTokens = call.cacheReadTokens + call.cacheWriteTokens;
-      const contextTokens = call.inputTokens + cachedTokens;
+      const { cachedTokens, contextTokens, cacheReadTokens } =
+        promptTokens(usage);
       const compacted = usage.compacted === true;
       const state: ConversationState = {
         providerAccountId: input.providerAccountId,
@@ -266,10 +275,10 @@ export const createPromptCacheTracker = () => {
       } else {
         return null;
       }
-      const repaidTokens = expectedCachedTokens - call.cacheReadTokens;
+      const repaidTokens = expectedCachedTokens - cacheReadTokens;
       if (
         expectedCachedTokens < MIN_REUSABLE_TOKENS ||
-        call.cacheReadTokens >= expectedCachedTokens / 2 ||
+        cacheReadTokens >= expectedCachedTokens / 2 ||
         (!previous && repaidTokens < MIN_REUSABLE_TOKENS)
       ) {
         return null;
@@ -294,7 +303,7 @@ export const createPromptCacheTracker = () => {
               ? "certain"
               : "possible",
         contextTokens,
-        cachedTokens: call.cacheReadTokens,
+        cachedTokens: cacheReadTokens,
         expectedCachedTokens,
         repaidTokens,
         conversationHash: turn.conversation.toString(16),
