@@ -22,6 +22,7 @@ import { describeAccountLimits } from "../../domain/providers/account-limits";
 import { bindingIdForSession } from "../../domain/providers/conversation-request";
 import type { RoutingPool } from "../../domain/providers/provider-service";
 import { bindingStoreFor } from "../../domain/routing/binding-store";
+import { chooseFailover } from "../../domain/routing/failover";
 import { choosePlacement } from "../../domain/routing/route-plan";
 import {
   isModelInScope,
@@ -154,14 +155,25 @@ export const createLimitsRoutes = (database: Database) =>
       const state = id
         ? bindingStoreFor(database).estimate(id, bindings[index]?.[0] ?? null)
         : null;
-      const { account: routed } = choosePlacement(database, {
+      const upstream =
+        parseModelForProxyRoute(model, route).upstreamModel ?? "";
+      const plan = choosePlacement(database, {
         provider,
         settings: settings[provider],
         pool,
         state,
         now,
-        model: parseModelForProxyRoute(model, route).upstreamModel ?? "",
+        model: upstream,
       });
+      const routePlan = {
+        ...plan,
+        pool,
+        failover: settings[provider].failover,
+        pending: state?.targetId ?? null,
+      };
+      const routed =
+        chooseFailover(database, routePlan, upstream, [], now)?.account ??
+        plan.account;
       for (const account of pool.accounts) {
         const bound =
           counts.find(

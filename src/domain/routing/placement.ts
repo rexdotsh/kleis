@@ -1,3 +1,4 @@
+import type { Database } from "../../db";
 import { limitAppliesToModel } from "../../providers/account-tracking/limit-scope";
 import { quotaWindows, WEEK_SECONDS } from "../providers/account-limits";
 import type { AccountQuota } from "../providers/provider-account-tracking";
@@ -144,6 +145,16 @@ export class PlacementBurst {
     };
   }
 }
+
+const bursts = new WeakMap<Database, PlacementBurst>();
+export const placementBurstFor = (database: Database) => {
+  let burst = bursts.get(database);
+  if (!burst) {
+    burst = new PlacementBurst();
+    bursts.set(database, burst);
+  }
+  return burst;
+};
 
 const compareHours = (a: number[], b: number[], count: number) => {
   for (const [index, hour] of a.entries()) {
