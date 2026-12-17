@@ -1,4 +1,8 @@
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
+import {
+  claudeWindowScope,
+  type LimitScope,
+} from "../../providers/account-tracking/limit-scope";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
 import {
   getCachedProviderAccountQuota,
@@ -6,15 +10,6 @@ import {
   peekCodexResetCredits,
 } from "./provider-account-tracking";
 import { describeClaudeResets } from "./reset-spends";
-
-// The requests a window limits. A model window covers each model ID in
-// `models` and every ID that extends it with "-", such as dated snapshots, so
-// "claude-opus" covers "claude-opus-5-5". "unknown" is a window Kleis cannot
-// tie to models, such as a surface or a Codex feature limit.
-type LimitScope =
-  | { kind: "all" }
-  | { kind: "model"; models: string[] }
-  | { kind: "unknown" };
 
 type LimitWindow = {
   label: string;
@@ -55,19 +50,6 @@ const claudeWindowLabel = (key: string): string =>
 
 const ALL: LimitScope = { kind: "all" };
 const UNKNOWN: LimitScope = { kind: "unknown" };
-
-// Claude Code 2.1.337 names seven_day_overage_included (its 7d_oi header) the
-// "Fable limit".
-const CLAUDE_MODEL_WINDOWS: Partial<Record<string, string>> = {
-  seven_day_opus: "claude-opus",
-  seven_day_sonnet: "claude-sonnet",
-  seven_day_overage_included: "claude-fable",
-};
-
-const claudeWindowScope = (key: string): LimitScope => {
-  const model = CLAUDE_MODEL_WINDOWS[key];
-  return model ? { kind: "model", models: [model] } : UNKNOWN;
-};
 
 // A scoped row names its model by display name, a family ("Fable") or a model
 // ("Fable 5.1"), the way Claude's model IDs spell them: claude-fable-5-1.
