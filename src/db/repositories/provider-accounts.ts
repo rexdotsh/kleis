@@ -13,6 +13,7 @@ import {
 
 import type { Database } from "../index";
 import {
+  apiKeys,
   providerAccounts,
   providers,
   reauthLinks,
@@ -97,6 +98,12 @@ export const findProviderAccountById = async (
   return row ? toProviderAccountRecord(row) : null;
 };
 
+export class MissingPinnedAccountError extends Error {
+  constructor() {
+    super("A pinned account is missing");
+  }
+}
+
 export const findProviderAccountsByIds = async (
   database: Database,
   ids: readonly string[]
@@ -112,6 +119,12 @@ export const findProviderAccountsByIds = async (
     .select()
     .from(providerAccounts)
     .where(inArray(providerAccounts.id, uniqueIds));
+
+  // A request can still hold the old pins after a reassignment and deletion.
+  // A missing ID has no known provider, so a primary fallback is unsafe.
+  if (rows.length !== uniqueIds.length) {
+    throw new MissingPinnedAccountError();
+  }
 
   return rows
     .map(toProviderAccountRecord)
@@ -834,17 +847,29 @@ export const updateProviderAccountProfile = withInvalidation(
 );
 
 export const deleteProviderAccount = withInvalidation(
-  async (database: Database, id: string): Promise<boolean> => {
-    const account = await findProviderAccountById(database, id);
+  async (
+    database: Database,
+    id: string
+  ): Promise<"deleted" | "pinned" | "not_found"> => {
+    const unpinned = sql`not exists (
+      select 1 from ${apiKeys}, json_each(${apiKeys.accountScopeJson}) as pin
+      where pin.value = ${id}
+    )`;
+    const [[account], [remaining]] = await database.batch([
+      database
+        .delete(providerAccounts)
+        .where(and(eq(providerAccounts.id, id), unpinned))
+        .returning({
+          provider: providerAccounts.provider,
+          isPrimary: providerAccounts.isPrimary,
+        }),
+      database
+        .select({ id: providerAccounts.id })
+        .from(providerAccounts)
+        .where(eq(providerAccounts.id, id)),
+    ]);
     if (!account) {
-      return false;
-    }
-
-    const result = await database
-      .delete(providerAccounts)
-      .where(eq(providerAccounts.id, id));
-    if (result.rowsAffected === 0) {
-      return false;
+      return remaining ? "pinned" : "not_found";
     }
 
     if (account.isPrimary) {
@@ -863,7 +888,7 @@ export const deleteProviderAccount = withInvalidation(
       }
     }
 
-    return true;
+    return "deleted";
   }
 );
 
