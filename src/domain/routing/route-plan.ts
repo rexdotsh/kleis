@@ -44,6 +44,7 @@ type PlacementInput = {
   pool: RoutingPool;
   now: number;
   state?: BindingState | null;
+  historyOwnerId?: string | null;
   main?: boolean;
   compacted?: boolean;
   forkParent?: Binding | null;
@@ -60,23 +61,22 @@ export const choosePlacement = (
   const { provider, pool, state, model, now } = input;
   const binding = state?.binding;
   const accounts = eligibleAccounts(pool, now);
-  const current = accounts.find(
-    (account) => account.id === binding?.providerAccountId
-  );
+  const ownerId = binding?.providerAccountId ?? input.historyOwnerId;
+  const current = accounts.find((account) => account.id === ownerId);
   const codex = provider === "codex";
-  const portable = input.portable ?? !binding;
+  const portable = input.portable ?? !ownerId;
   const access = (account: ProviderAccountRecord) =>
     codexModelAccessFor(database).get(account, model, now);
   const modelBlocked = { account: null, blocked: "model" } as const;
   const ownerBlocked = { account: null, blocked: "owner" } as const;
 
-  if (codex && binding) {
+  if (codex && ownerId) {
     // A plaintext title can share a session with sealed history. Only an
     // exclusive first-turn rejection proves the old owner wrote nothing.
-    if (state.status === "pending" || state.status === "unsettled")
+    if (state?.status === "pending" || state?.status === "unsettled")
       return ownerBlocked;
     if (current && access(current) !== "denied") return { account: current };
-    if (!portable || !input.rejectedFirstTurn || state.status !== "settled")
+    if (!portable || !input.rejectedFirstTurn || state?.status !== "settled")
       return current ? modelBlocked : ownerBlocked;
   }
   if (codex && !portable) {
@@ -93,8 +93,9 @@ export const choosePlacement = (
 
   const preferred = accounts[0];
   if (!preferred) return { account: null };
-  if (current && !codex && binding) {
+  if (current && !codex) {
     if (
+      !binding ||
       state?.status !== "settled" ||
       input.main === false ||
       current === preferred ||
