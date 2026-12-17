@@ -211,6 +211,20 @@ describe("conversation bindings", () => {
     expect(await bindingMovesQuery(database)).toEqual([]);
   });
 
+  test("retaining an opening owner cannot authorize an excluded replacement during reconciliation", async () => {
+    await database.insert(providerAccounts).values({
+      ...account("excluded"),
+      pooled: false,
+    });
+    const result = await store.create(
+      session("key2"),
+      () => "excluded",
+      "insert-only"
+    );
+    expect(result.binding?.providerAccountId).toBe("a");
+    expect(await bindingMovesQuery(database)).toEqual([]);
+  });
+
   test("two stores racing a move adopt the same winner with one history entry", async () => {
     const results = await Promise.all([
       store.move(row, "b", "manual", allow),
@@ -405,6 +419,41 @@ describe("conversation bindings", () => {
       }
       expect(await bindingQuery(database, row.id)).toEqual([winner]);
       expect(await bindingMovesQuery(database)).toHaveLength(committed ? 1 : 0);
+    }
+  );
+
+  test.each([false, true])(
+    "a timed-out forced move settles on an excluded primary (competing move: %s)",
+    async (competing) => {
+      await database.insert(providerAccounts).values({
+        ...account("primary"),
+        isPrimary: true,
+        pooled: false,
+      });
+      store = createBindingStore(database, { fenceMs: 20 });
+      const release = delayBatch(database);
+      try {
+        const move = store.move(
+          row,
+          "primary",
+          "hard_override",
+          () => "primary",
+          true
+        );
+        if (competing) await contender.move(row, "b", "manual", allow);
+        expect(await move).toMatchObject({
+          status: "settled",
+          binding: { providerAccountId: "primary" },
+        });
+      } finally {
+        await release();
+      }
+      expect(await bindingQuery(database, row.id)).toMatchObject([
+        {
+          providerAccountId: "primary",
+          version: row.version + (competing ? 2 : 1),
+        },
+      ]);
     }
   );
 

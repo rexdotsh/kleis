@@ -185,6 +185,7 @@ function accountRowHtml(account, serving, grouped = false) {
     <span class="meters d${updating ? " stale" : ""}">${limitMetersHtml(account, windows)}</span>
     ${updating ? `<span class="num d reset muted">${UPDATING_HTML}</span>` : `<span class="num d reset ${resetSeverity || "muted"}">${reset ? `<small>${escapeHtml(reset.label)}</small> ` : ""}${escapeHtml(countdown)}</span>`}
     <span class="num">${requestsCellHtml(usage)}</span>
+    <button class="switch" type="button" role="switch" aria-checked="${account.pooled}" aria-label="Include ${escapeHtml(name)} in pooling" title="Include in pooling. Pinned keys, existing conversations and manual moves still work when off." data-action="toggle-pooling" data-account-id="${account.id}" ${mutationAttributes("toggle-pooling", account.id)}></button>
     <button class="more" type="button" data-menu="account" data-account-id="${account.id}" aria-label="Actions for ${escapeHtml(name)}" aria-haspopup="menu" aria-expanded="false">${icon("more")}</button>
     <span class="l2">${phoneParts.join(" \u00b7 ")}</span>
   </div>${open ? accountDetailHtml(account) : ""}`;
