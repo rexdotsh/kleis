@@ -21,8 +21,12 @@ const {
   listApiKeys,
   revokeApiKey,
 } = await import("../../src/db/repositories/api-keys");
-const { findProviderAccountsByIds, MissingPinnedAccountError } =
-  await import("../../src/db/repositories/provider-accounts");
+const {
+  findProviderAccountById,
+  findProviderAccountsByIds,
+  MissingPinnedAccountError,
+  updateProviderAccountTokens,
+} = await import("../../src/db/repositories/provider-accounts");
 const { adminAccountsRoutes } =
   await import("../../src/http/routes/admin-accounts");
 const { adminKeysRoutes } = await import("../../src/http/routes/admin-keys");
@@ -129,6 +133,46 @@ test.each(["POST", "PATCH"])(
     expect(response.status).toBe(409);
     expect((await listApiKeys(db)).length).toBe(before);
     expect((await findApiKeyById(db, key.id))?.accountScopes).toBeNull();
+  }
+);
+
+test.each([
+  [{ label: "Renamed" }, 200, "Renamed"],
+  [{ accountId: "other-team" }, 409, null],
+  [{ metadata: { email: "fake@example.com" } }, 409, null],
+] as const)(
+  "a profile edit cannot erase an identity learned during refresh: %j",
+  async (patch, status, label) => {
+    const id = await add();
+    const accountId = `fake-team-${id}`;
+    afterRead("provider_accounts", async () => {
+      await updateProviderAccountTokens(db, id, {
+        accessToken: "fake-rotated",
+        refreshToken: "fake-refresh",
+        expiresAt: Date.now() + 3_600_000,
+        accountId,
+        metadata: {
+          provider: "codex",
+          chatgptAccountId: accountId,
+          chatgptUserId: "fake-user",
+          email: null,
+          scope: null,
+        },
+        lastRefreshStatus: "success",
+        now: Date.now(),
+      });
+    });
+
+    const response = await write(`/accounts/${id}`, patch, "PATCH");
+    expect(response.status).toBe(status);
+    expect(await findProviderAccountById(db, id)).toMatchObject({
+      id,
+      label,
+      accountId,
+      accountUserId: "fake-user",
+      metadata: { chatgptAccountId: accountId },
+      accessToken: "fake-rotated",
+    });
   }
 );
 

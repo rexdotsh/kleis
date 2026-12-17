@@ -6,7 +6,10 @@ import {
   createOAuthState,
   findOAuthState,
 } from "../db/repositories/oauth-states";
-import type { ProviderAccountRecord } from "../db/repositories/provider-accounts";
+import {
+  ProviderAccountReauthorizationConflict,
+  type ProviderAccountRecord,
+} from "../db/repositories/provider-accounts";
 import { CODEX_ORIGINATOR, CODEX_USER_AGENT } from "./constants";
 import { readOAuthErrorCode, requireOkResponse } from "./http";
 import type { CodexAccountMetadata } from "./metadata";
@@ -149,20 +152,75 @@ const parseJwtClaims = (token: string): IdTokenClaims | null => {
   }
 };
 
-const extractAccountIdFromClaims = (
-  claims: IdTokenClaims | null
-): string | null =>
-  claims?.chatgpt_account_id ||
-  claims?.["https://api.openai.com/auth"]?.chatgpt_account_id ||
-  null;
+const matchingId = (field: "workspace" | "user", ...values: unknown[]) => {
+  let id: string | null = null;
+  for (const value of values) {
+    const candidate = readOAuthText(value)?.trim();
+    if (!candidate) continue;
+    if (id && id !== candidate) {
+      throw new ProviderAccountReauthorizationConflict(
+        `Codex credentials name a different ${field}`
+      );
+    }
+    id = candidate;
+  }
+  return id;
+};
 
-const extractUserIdFromClaims = (claims: IdTokenClaims | null) =>
-  readOAuthText(claims?.["https://api.openai.com/auth"]?.chatgpt_user_id) ??
-  readOAuthText(claims?.["https://api.openai.com/auth"]?.user_id);
+// Either token can omit claims. Check both before choosing a row.
+const tokenIdentity = (
+  access: IdTokenClaims | null,
+  id: IdTokenClaims | null
+) => {
+  const accessAuth = access?.["https://api.openai.com/auth"];
+  const idAuth = id?.["https://api.openai.com/auth"];
+  return {
+    chatgptAccountId: matchingId(
+      "workspace",
+      access?.chatgpt_account_id,
+      accessAuth?.chatgpt_account_id,
+      id?.chatgpt_account_id,
+      idAuth?.chatgpt_account_id
+    ),
+    chatgptUserId: matchingId(
+      "user",
+      accessAuth?.chatgpt_user_id,
+      accessAuth?.user_id,
+      idAuth?.chatgpt_user_id,
+      idAuth?.user_id
+    ),
+  };
+};
 
-// Codex access tokens carry the same user claims as the ID token.
-export const readCodexAccessTokenUserId = (accessToken: string) =>
-  extractUserIdFromClaims(parseJwtClaims(accessToken));
+// A legacy row can have a known identity only in its access token.
+export const resolveCodexIdentity = (
+  input: Pick<ProviderTokenResult, "accessToken" | "accountId" | "metadata"> & {
+    accountUserId?: string;
+  },
+  refreshed?: Pick<ProviderTokenResult, "accountId" | "metadata">
+) => {
+  const token = tokenIdentity(parseJwtClaims(input.accessToken), null);
+  const metadata = input.metadata?.provider === "codex" ? input.metadata : null;
+  const next =
+    refreshed?.metadata?.provider === "codex" ? refreshed.metadata : null;
+  return {
+    chatgptAccountId: matchingId(
+      "workspace",
+      input.accountId,
+      metadata?.chatgptAccountId,
+      token.chatgptAccountId,
+      refreshed?.accountId,
+      next?.chatgptAccountId
+    ),
+    chatgptUserId: matchingId(
+      "user",
+      input.accountUserId,
+      metadata?.chatgptUserId,
+      token.chatgptUserId,
+      next?.chatgptUserId
+    ),
+  };
+};
 
 const waitForCodexDevicePoll = async (input: {
   intervalMs: number;
@@ -325,25 +383,25 @@ const buildCodexMetadata = (
 ): CodexAccountMetadata => {
   const existing =
     account?.metadata?.provider === "codex" ? account.metadata : null;
-  const claims =
-    (tokens.id_token ? parseJwtClaims(tokens.id_token) : null) ??
-    parseJwtClaims(tokens.access_token);
-  const chatgptAccountId =
-    extractAccountIdFromClaims(claims) ??
-    account?.accountId ??
-    existing?.chatgptAccountId ??
-    null;
+  const access = parseJwtClaims(tokens.access_token);
+  const id = tokens.id_token ? parseJwtClaims(tokens.id_token) : null;
+  const claims = id ?? access;
+  const identity = tokenIdentity(access, id);
   const auth = claims?.["https://api.openai.com/auth"];
   return {
     provider: "codex",
     scope: tokens.scope ?? existing?.scope ?? null,
-    chatgptAccountId,
+    chatgptAccountId:
+      identity.chatgptAccountId ??
+      account?.accountId ??
+      existing?.chatgptAccountId ??
+      null,
     email:
       readOAuthText(claims?.email) ??
       readOAuthText(claims?.["https://api.openai.com/profile"]?.email) ??
       existing?.email ??
       null,
-    chatgptUserId: extractUserIdFromClaims(claims) ?? existing?.chatgptUserId,
+    chatgptUserId: identity.chatgptUserId ?? existing?.chatgptUserId,
     planTypeClaim:
       readOAuthText(auth?.chatgpt_plan_type) ?? existing?.planTypeClaim,
     subscriptionActiveStart:

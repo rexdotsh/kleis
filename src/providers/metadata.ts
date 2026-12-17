@@ -41,7 +41,7 @@ export type ProviderAccountMetadata = z.infer<
   typeof providerAccountMetadataSchema
 >;
 
-export const parseImportedProviderAccountMetadata = (input: {
+export const parseProviderAccountMetadataInput = (input: {
   provider: Provider;
   accountId: string | null;
   metadata: Record<string, unknown> | null | undefined;
@@ -59,24 +59,12 @@ export const parseImportedProviderAccountMetadata = (input: {
     return defaults;
   }
 
-  const parsed = providerAccountMetadataSchema.safeParse({
+  return providerAccountMetadataSchema.parse({
     ...defaults,
     ...input.metadata,
     provider: input.provider,
   });
-  if (!parsed.success) {
-    throw new Error("Invalid provider metadata payload");
-  }
-
-  return parsed.data;
 };
-
-export const resolveImportedProviderAccountId = (
-  explicitAccountId: string | null,
-  metadata: ProviderAccountMetadata
-): string | null =>
-  explicitAccountId ||
-  (metadata.provider === "codex" ? metadata.chatgptAccountId : null);
 
 export const parseProviderAccountMetadata = (
   metadataJson: string | null
