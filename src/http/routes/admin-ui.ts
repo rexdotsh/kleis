@@ -73,6 +73,7 @@ const JAVASCRIPT_FILES = [
   "app-pwa.js",
   "app-render-shared.js",
   "app-reset-credits.js",
+  "app-routing.js",
   "app-usage.js",
   "app-usage-render.js",
   "app.js",

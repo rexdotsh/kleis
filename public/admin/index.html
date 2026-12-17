@@ -230,6 +230,14 @@
           <path d="M2.75 14c.6-2.9 2.7-4.5 5.25-4.5s4.65 1.6 5.25 4.5" />
         </g>
       </symbol>
+      <symbol id="i-routing" viewBox="0 0 16 16">
+        <g fill="none" stroke="currentColor" stroke-width="1.25">
+          <circle cx="4" cy="3.5" r="1.75" />
+          <circle cx="12" cy="3.5" r="1.75" />
+          <circle cx="8" cy="12.5" r="1.75" />
+          <path d="M4 5.25V6q0 2 2 2h4q2 0 2-2v-.75M8 8v2.75" />
+        </g>
+      </symbol>
       <symbol id="i-plus" viewBox="0 0 16 16">
         <g
           fill="none"
@@ -287,8 +295,38 @@
               </svg>
               <span>Connect</span>
             </button>
+            <button class="tab" data-tab="routing" type="button">
+              <svg class="tab-icon" width="24" height="24" aria-hidden="true">
+                <use href="#i-routing"></use>
+              </svg>
+              <span>Routing</span>
+            </button>
           </nav>
           <div class="top-right">
+            <div class="top-ctl" data-for="routing" hidden>
+              <label class="filter">
+                <input
+                  id="routing-filter"
+                  type="search"
+                  aria-label="Filter routing"
+                  placeholder="Filter routing"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <span class="kbd" aria-hidden="true">/</span>
+              </label>
+              <button
+                id="btn-refresh-routing"
+                class="icon-btn"
+                type="button"
+                aria-label="Refresh routing"
+                title="Refresh routing"
+              >
+                <svg width="16" height="16" aria-hidden="true">
+                  <use href="#i-refresh"></use>
+                </svg>
+              </button>
+            </div>
             <div class="top-ctl" data-for="usage">
               <div
                 class="seg"
@@ -425,6 +463,32 @@
           </div>
           <div id="opencode-setup" hidden></div>
           <div id="keys-list" class="list"></div>
+        </section>
+
+        <section id="panel-routing" class="tab-panel">
+          <div id="routing-settings" class="list"></div>
+          <div class="sh">
+            <div
+              id="routing-view"
+              class="seg"
+              role="group"
+              aria-label="Routing activity"
+            >
+              <button
+                type="button"
+                value="bindings"
+                class="active"
+                aria-pressed="true"
+              >
+                Bindings
+              </button>
+              <button type="button" value="moves" aria-pressed="false">
+                Moves
+              </button>
+            </div>
+            <span class="small muted" id="routing-count"></span>
+          </div>
+          <div id="routing-list" class="list"></div>
         </section>
 
         <section id="panel-oauth" class="tab-panel">
@@ -652,7 +716,7 @@
       <section>
         <p class="cap">Anywhere</p>
         <dl>
-          <dt><kbd>1–4</kbd></dt>
+          <dt><kbd>1–5</kbd></dt>
           <dd>Switch tab</dd>
           <dt><kbd>&#91;</kbd><kbd>&#93;</kbd></dt>
           <dd>Shorter or longer window</dd>
