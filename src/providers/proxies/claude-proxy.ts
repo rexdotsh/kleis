@@ -566,6 +566,7 @@ export const prepareClaudeProxyRequest = (
             device_id: sha256Hex(`device:${sessionKey}`),
             account_uuid: input.metadata?.accountUuid ?? "",
             session_id: sessionId,
+            cc_entrypoint: "cli",
           }),
         },
       }

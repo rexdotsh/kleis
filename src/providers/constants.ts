@@ -17,9 +17,8 @@ export const ANTHROPIC_API_BASE_URL = "https://api.anthropic.com";
 // https://github.com/badlogic/pi-mono/blob/5c0ec26c28c918c5301f218e8c13fcc540d8e3a4/packages/ai/src/providers/anthropic.ts#L536
 const CLAUDE_CODE_BETA_HEADER = "claude-code-20250219";
 export const CLAUDE_OAUTH_BETA_HEADER = "oauth-2025-04-20";
-// From Claude Code 2.1.337's model table and the rules it applies to it, by
-// model ID without a date. It sends effort and tool changes for models missing
-// from the table, and per-turn control only for the ones listed.
+// Claude Code uses undated model IDs. Unknown models get effort and tool
+// changes, while per-turn control requires an explicit match.
 const CLAUDE_MODELS_WITHOUT_EFFORT = new Set([
   "claude-haiku-4-5",
   "claude-opus-4",
@@ -43,14 +42,13 @@ const CLAUDE_MODELS_WITH_PER_TURN_CONTROL = new Set([
   "claude-haiku-5-5",
   "claude-mythos-5-2",
   "claude-opus-5-5",
+  "claude-opus-5-6",
   "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
 ]);
 const isClaude4OrLater = (model: string) => !model.startsWith("claude-3-");
-// Claude Code 2.1.337's main-thread betas in its order, with the models it
-// sends each for. It moves claude-code after prompt-caching-scope on haiku.
-// Betas that change thinking output or tool permissions are left out:
-// thinking-binding-controls, thinking-display-updates, afk-mode and
-// dangerous-tool-use.
+// Claude Code's main-thread order puts claude-code after prompt-caching-scope
+// on Haiku. Clients opt in to thinking controls and tool classifiers.
 export const CLAUDE_BETA_HEADERS: ReadonlyArray<{
   beta: string;
   when?: (model: string) => boolean;
@@ -72,7 +70,7 @@ export const CLAUDE_BETA_HEADERS: ReadonlyArray<{
   },
   { beta: "tool-provenance-2026-10-26" },
   { beta: "thinking-token-count-2026-05-13", when: isClaude4OrLater },
-  { beta: "advanced-tool-use-2025-11-20" },
+  { beta: "advanced-tool-use-2025-11-20", when: isClaude4OrLater },
   {
     beta: "effort-2025-11-24",
     when: (model) =>
@@ -83,9 +81,9 @@ export const CLAUDE_BETA_HEADERS: ReadonlyArray<{
 export const CLAUDE_EXTENDED_CACHE_TTL_BETA_HEADER =
   "extended-cache-ttl-2025-04-11";
 export const CLAUDE_CACHE_DIAGNOSIS_BETA_HEADER = "cache-diagnosis-2026-04-07";
-const CLAUDE_CODE_VERSION = "2.1.337";
+const CLAUDE_CODE_VERSION = "2.1.354";
 export const CLAUDE_CLI_USER_AGENT = `claude-cli/${CLAUDE_CODE_VERSION} (external, cli)`;
-// The Anthropic SDK build and Bun runtime bundled in Claude Code 2.1.337.
+// The SDK and runtime versions reported by the interactive Claude Code CLI.
 export const CLAUDE_STAINLESS_HEADERS = {
   "x-stainless-lang": "js",
   "x-stainless-package-version": "0.128.0",
