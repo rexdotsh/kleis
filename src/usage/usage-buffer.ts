@@ -1,9 +1,9 @@
 import type { Database } from "../db";
 import {
-  CACHE_REPAID_GROUP_COLUMNS,
   type UsageBucketWrite,
   upsertUsageRows,
 } from "../db/repositories/request-usage";
+import { CACHE_REPAID_GROUP_COLUMNS } from "../db/repositories/usage-shared";
 import { errorLogFields, logError, logWarn } from "../utils/log";
 
 const FLUSH_INTERVAL_MS = 2000;

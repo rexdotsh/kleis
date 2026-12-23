@@ -5,27 +5,25 @@ import {
   classifyRequestOutcome,
   type UsageRequestSource,
 } from "../../usage/request-outcome";
-import {
-  PROMPT_CACHE_MISS_GROUPS,
-  type PromptCacheMissGroup,
-} from "../../usage/prompt-cache";
+import { PROMPT_CACHE_MISS_GROUPS } from "../../usage/prompt-cache";
 import type { TokenUsage } from "../../usage/token-usage";
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
 import { apiKeys, requestUsageBuckets, type Provider } from "../schema";
 import {
-  averageUsageRow,
-  mapEndpointUsageRows,
-  mapModelUsageRows,
-  mapUsageBucketRows,
-  selectUsageCounterSums,
-  selectUsageTokenSums,
-  selectUsageTotals,
-  summarizeGroupedUsageRows,
+  byRequestsThenRecency,
+  CACHE_REPAID_COLUMNS,
+  CACHE_REPAID_GROUP_COLUMNS,
+  groupUsageBy,
+  listUsageGroups,
+  summarizeEndpoints,
+  summarizeModels,
+  summarizeUsageBy,
+  sumUsage,
   toUsageBucketStart,
-  usageDetailQueries,
+  usageGroupsQuery,
   type AveragedUsageTotals,
-  type UsageBucketRow,
+  type CacheRepaidColumn,
   type UsageEndpointBreakdown,
   type UsageModelBreakdown,
   type UsageProviderSummary,
@@ -55,29 +53,6 @@ export type RecordTokenUsageInput = {
   occurredAt: number;
   tokenUsage: TokenUsage;
 };
-
-export const CACHE_REPAID_COLUMNS = {
-  main: {
-    account: "cacheRepaidMainAccountTokens",
-    expired: "cacheRepaidMainExpiredTokens",
-    changed: "cacheRepaidMainChangedTokens",
-    unknown: "cacheRepaidMainUnknownTokens",
-  },
-  side: {
-    account: "cacheRepaidSideAccountTokens",
-    expired: "cacheRepaidSideExpiredTokens",
-    changed: "cacheRepaidSideChangedTokens",
-    unknown: "cacheRepaidSideUnknownTokens",
-  },
-} as const;
-
-type CacheRepaidColumn =
-  (typeof CACHE_REPAID_COLUMNS)[keyof typeof CACHE_REPAID_COLUMNS][PromptCacheMissGroup];
-
-export const CACHE_REPAID_GROUP_COLUMNS = [
-  ...Object.values(CACHE_REPAID_COLUMNS.main),
-  ...Object.values(CACHE_REPAID_COLUMNS.side),
-] as const;
 
 const cacheRepaidColumns = (
   miss: TokenUsage["cacheMiss"]
@@ -294,39 +269,10 @@ type ApiKeyUsageSummary = AveragedUsageTotals & {
 export const listApiKeyUsageSummaries = async (
   database: Database,
   sinceMs: number
-): Promise<ApiKeyUsageSummary[]> => {
-  const sinceBucket = toUsageBucketStart(toNonNegativeInteger(sinceMs));
-
-  const [totalsRows, providerRows] = await database.batch([
-    database
-      .select({
-        groupKey: requestUsageBuckets.apiKeyId,
-        ...selectUsageTotals(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(gte(requestUsageBuckets.bucketStart, sinceBucket))
-      .groupBy(requestUsageBuckets.apiKeyId),
-    database
-      .select({
-        groupKey: requestUsageBuckets.apiKeyId,
-        provider: requestUsageBuckets.provider,
-        ...selectUsageCounterSums(requestUsageBuckets),
-        ...selectUsageTokenSums(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(gte(requestUsageBuckets.bucketStart, sinceBucket))
-      .groupBy(requestUsageBuckets.apiKeyId, requestUsageBuckets.provider),
-  ]);
-
-  return summarizeGroupedUsageRows({
-    totalsRows,
-    providerRows,
-  }).map((summary) => ({
-    apiKeyId: summary.groupKey,
-    ...summary.totals,
-    providers: summary.providers,
-  }));
-};
+): Promise<ApiKeyUsageSummary[]> =>
+  summarizeUsageBy(await listUsageGroups(database, sinceMs), "apiKeyId").map(
+    ({ groupKey, ...usage }) => ({ apiKeyId: groupKey, ...usage })
+  );
 
 type ApiKeyUsageDetail = {
   apiKeyId: string;
@@ -337,7 +283,6 @@ type ApiKeyUsageDetail = {
   })[];
   endpoints: UsageEndpointBreakdown[];
   models: UsageModelBreakdown[];
-  buckets: UsageBucketRow[];
 };
 
 export const getApiKeyUsageDetail = async (
@@ -345,66 +290,42 @@ export const getApiKeyUsageDetail = async (
   apiKeyId: string,
   sinceMs: number
 ): Promise<ApiKeyUsageDetail | null> => {
-  const sinceBucket = toUsageBucketStart(toNonNegativeInteger(sinceMs));
-  const windowFilter = and(
-    eq(requestUsageBuckets.apiKeyId, apiKeyId),
-    gte(requestUsageBuckets.bucketStart, sinceBucket)
-  );
-
-  const [
-    keyRows,
-    totalsRows,
-    accountRows,
-    endpointRows,
-    modelRows,
-    bucketRows,
-  ] = await database.batch([
+  const [keyRows, groups] = await database.batch([
     database
       .select({ id: apiKeys.id })
       .from(apiKeys)
       .where(eq(apiKeys.id, apiKeyId))
       .limit(1),
-    database
-      .select(selectUsageTotals(requestUsageBuckets))
-      .from(requestUsageBuckets)
-      .where(windowFilter),
-    database
-      .select({
-        providerAccountId: requestUsageBuckets.providerAccountId,
-        provider: requestUsageBuckets.provider,
-        ...selectUsageTotals(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(windowFilter)
-      .groupBy(
-        requestUsageBuckets.providerAccountId,
-        requestUsageBuckets.provider
-      ),
-    ...usageDetailQueries(database, windowFilter),
+    usageGroupsQuery(
+      database,
+      and(
+        eq(requestUsageBuckets.apiKeyId, apiKeyId),
+        gte(
+          requestUsageBuckets.bucketStart,
+          toUsageBucketStart(toNonNegativeInteger(sinceMs))
+        )
+      )
+    ),
   ]);
 
   if (!keyRows.length) {
     return null;
   }
 
-  const accounts = accountRows
-    .map((row) => ({
-      providerAccountId: row.providerAccountId,
-      provider: row.provider,
-      ...averageUsageRow(row),
-    }))
-    .sort(
-      (left, right) =>
-        right.requestCount - left.requestCount ||
-        (right.lastRequestAt ?? 0) - (left.lastRequestAt ?? 0)
-    );
-
   return {
     apiKeyId,
-    totals: averageUsageRow(totalsRows[0]),
-    accounts,
-    endpoints: mapEndpointUsageRows(endpointRows),
-    models: mapModelUsageRows(modelRows),
-    buckets: mapUsageBucketRows(bucketRows),
+    totals: sumUsage(groups),
+    accounts: groupUsageBy(groups, (row) => [
+      row.providerAccountId,
+      row.provider,
+    ])
+      .map((rows) => ({
+        providerAccountId: rows[0].providerAccountId,
+        provider: rows[0].provider,
+        ...sumUsage(rows),
+      }))
+      .sort(byRequestsThenRecency),
+    endpoints: summarizeEndpoints(groups),
+    models: summarizeModels(groups),
   };
 };
