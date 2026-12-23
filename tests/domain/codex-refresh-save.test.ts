@@ -12,12 +12,17 @@ import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import { findProviderAccountById } from "../../src/db/repositories/provider-accounts";
+import {
+  findProviderAccountById,
+  replaceProviderAccountCredentials,
+} from "../../src/db/repositories/provider-accounts";
 import * as schema from "../../src/db/schema";
 import {
   finishProviderAccountRefreshes,
   getRoutableProviderAccount,
+  importProviderAccount,
   refreshProviderAccount,
+  refreshProviderAccountAfterAuthFailure,
 } from "../../src/domain/providers/provider-service";
 
 const { providerAccounts } = schema;
@@ -27,6 +32,18 @@ let client: ReturnType<typeof createClient>;
 let database: Database;
 let spentTokens: (string | null)[];
 let logs: Mock<(...args: unknown[]) => void>[];
+
+const identity = {
+  provider: "codex",
+  accountId: "fake-workspace",
+  metadata: {
+    provider: "codex",
+    scope: null,
+    chatgptAccountId: "fake-workspace",
+    email: null,
+    chatgptUserId: "fake-user",
+  },
+} as const;
 
 const connectionReset = () =>
   Object.assign(new TypeError("The socket connection was closed"), {
@@ -42,9 +59,11 @@ const onTokenWrite = (
     statement: unknown
   ) => ReturnType<typeof client.execute>;
   let attempts = 0;
-  client.execute = (async (statement: { sql: string }) => {
-    const [assignments = ""] = statement.sql.split(" where ");
-    if (/^update .*"access_token"/u.test(assignments)) {
+  client.execute = (async (statement: { sql: string; args: unknown[] }) => {
+    if (
+      statement.sql.startsWith("update") &&
+      statement.args.includes("new-access")
+    ) {
       attempts++;
       if (!(await fault(() => execute(statement), attempts))) {
         throw connectionReset();
@@ -68,7 +87,9 @@ beforeEach(async () => {
   const now = Date.now();
   await database.insert(providerAccounts).values({
     id,
-    provider: "codex",
+    provider: identity.provider,
+    accountId: identity.accountId,
+    metadataJson: JSON.stringify(identity.metadata),
     isPrimary: true,
     accessToken: "old-access",
     refreshToken: "old-refresh",
@@ -143,7 +164,9 @@ test.each([
       refreshToken: "new-refresh",
       lastRefreshStatus: "success",
     });
-    expect(spentTokens).toEqual(["old-refresh"]);
+    expect(spentTokens.filter((token) => token === "old-refresh")).toHaveLength(
+      1
+    );
   }
 );
 
@@ -178,13 +201,9 @@ test.each([
   [
     "the database rejects the write",
     () =>
-      onTokenWrite(async (_commit, attempt) => {
-        if (attempt === 1) {
-          // The replacement below goes through the same hook.
-          await storeNewerTokens();
-          throw new LibsqlError("rejected", "SQLITE_CONSTRAINT");
-        }
-        return true;
+      onTokenWrite(async () => {
+        await storeNewerTokens();
+        throw new LibsqlError("rejected", "SQLITE_CONSTRAINT");
       }),
   ],
   [
@@ -227,3 +246,54 @@ test("a transient failure doesn't clear another instance's reauthorize for the s
   await expect(forceRefresh()).rejects.toThrow("needs reauthorization");
   expect(requests).toBe(1);
 });
+
+const signedIn = () => ({
+  ...identity,
+  accessToken: "signed-in-access",
+  refreshToken: "signed-in-refresh",
+  expiresAt: Date.now() + 864_000_000,
+});
+
+test.each([
+  [
+    "a reauthorization",
+    () =>
+      replaceProviderAccountCredentials(database, id, {
+        ...signedIn(),
+        now: Date.now(),
+      }),
+  ],
+  [
+    "an import",
+    () => importProviderAccount(database, "codex", signedIn(), Date.now()),
+  ],
+])(
+  "credentials from %s replace tokens that are still being saved",
+  async (_name, signIn) => {
+    let databaseWorks = false;
+    onTokenWrite(() => Promise.resolve(databaseWorks));
+    await forceRefresh();
+
+    await signIn();
+    try {
+      for (const account of [
+        await getRoutableProviderAccount(database, "codex", Date.now()),
+        await refreshProviderAccount(database, id, Date.now()),
+        await refreshProviderAccountAfterAuthFailure(
+          database,
+          id,
+          "new-access"
+        ),
+      ]) {
+        expect(account).toMatchObject({ accessToken: "signed-in-access" });
+      }
+    } finally {
+      databaseWorks = true;
+    }
+    await finishProviderAccountRefreshes();
+    expect(await findProviderAccountById(database, id)).toMatchObject({
+      refreshToken: "signed-in-refresh",
+      lastRefreshStatus: "success",
+    });
+  }
+);

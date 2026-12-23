@@ -172,9 +172,30 @@ const unlessAborted = <T>(
   });
 };
 
-// Refreshed accounts whose new tokens the database hasn't confirmed yet. Their
-// old refresh token is spent, so requests use these until the save lands.
-const unsavedRefreshes = new Map<string, ProviderAccountRecord>();
+type RefreshedTokens = Pick<
+  ProviderAccountRecord,
+  | "accessToken"
+  | "refreshToken"
+  | "expiresAt"
+  | "accountId"
+  | "metadata"
+  | "lastRefreshAt"
+  | "lastRefreshStatus"
+  | "refreshRetryAt"
+>;
+
+// Tokens the database hasn't confirmed yet, by the spent refresh token they
+// replace. They stop applying once the account is stored with another one.
+const unsavedTokens = new Map<string, RefreshedTokens>();
+
+const withUnsavedTokens = (
+  account: ProviderAccountRecord
+): ProviderAccountRecord | null => {
+  const tokens =
+    account.refreshToken && unsavedTokens.get(account.refreshToken);
+  return tokens ? { ...account, ...tokens } : null;
+};
+
 const runningRefreshes = new Set<Promise<void>>();
 
 // Exiting earlier would lose tokens that are only in memory.
@@ -190,13 +211,20 @@ const isRejectedWrite = (error: unknown): boolean =>
 
 // A failed write may still have landed, or land later. It only applies to the
 // refresh token it replaces, so it is repeated until the row holds a new one.
+// Requests use the tokens from memory meanwhile.
 const saveUntilConfirmed = async (
   database: Database,
   account: ProviderAccountRecord,
+  tokens: RefreshedTokens,
   write: (rowUser: string) => Promise<ProviderAccountRecord | null>,
-  onUnconfirmed: (error: unknown) => void
+  onUsable: (account: ProviderAccountRecord) => void
 ): Promise<ProviderAccountRecord | null> => {
-  const giveUpAt = Date.now() + TOKEN_SAVE_GIVE_UP_MS;
+  const startedAt = Date.now();
+  const spentToken = account.refreshToken ?? "";
+  const logFields = {
+    provider: account.provider,
+    providerAccountId: account.id,
+  };
   let rowUser = account.accountUserId;
   const attempt = async (): Promise<ProviderAccountRecord | null> => {
     const written = await write(rowUser);
@@ -214,21 +242,49 @@ const saveUntilConfirmed = async (
     throw new Error("Provider account changed while saving its tokens");
   };
 
-  let delay = TOKEN_SAVE_RETRY_MIN_MS;
-  while (true) {
-    try {
-      return await unlessAborted(
-        attempt(),
-        AbortSignal.timeout(TOKEN_SAVE_ATTEMPT_TIMEOUT_MS)
-      );
-    } catch (error) {
-      if (isRejectedWrite(error) || Date.now() >= giveUpAt) {
-        throw error;
-      }
-      onUnconfirmed(error);
+  const attemptInTime = () =>
+    unlessAborted(
+      attempt(),
+      AbortSignal.timeout(TOKEN_SAVE_ATTEMPT_TIMEOUT_MS)
+    );
+
+  try {
+    return await attemptInTime();
+  } catch (error) {
+    if (isRejectedWrite(error)) {
+      throw error;
     }
-    await sleep(delay);
-    delay = Math.min(delay * 2, TOKEN_SAVE_RETRY_MAX_MS);
+    logWarn("provider_token_save_retrying", {
+      ...logFields,
+      ...errorLogFields(error),
+    });
+  }
+
+  unsavedTokens.set(spentToken, tokens);
+  onUsable({ ...account, ...tokens });
+  try {
+    let delay = TOKEN_SAVE_RETRY_MIN_MS;
+    while (true) {
+      await sleep(delay);
+      delay = Math.min(delay * 2, TOKEN_SAVE_RETRY_MAX_MS);
+      try {
+        const saved = await attemptInTime();
+        logInfo("provider_token_save_recovered", {
+          ...logFields,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return saved;
+      } catch (error) {
+        if (
+          isRejectedWrite(error) ||
+          Date.now() - startedAt >= TOKEN_SAVE_GIVE_UP_MS
+        ) {
+          throw error;
+        }
+      }
+    }
+  } finally {
+    unsavedTokens.delete(spentToken);
   }
 };
 
@@ -354,13 +410,13 @@ const runRefreshWithLock = async (
   onUsable: (account: ProviderAccountRecord) => void
 ): Promise<ProviderAccountRecord | null> => {
   try {
-    const unsaved = unsavedRefreshes.get(accountId);
-    if (unsaved) {
-      return unsaved;
-    }
     const account = await findProviderAccountById(database, accountId);
     if (!account) {
       return null;
+    }
+    const unsaved = withUnsavedTokens(account);
+    if (unsaved) {
+      return unsaved;
     }
 
     assertProviderRefreshAllowed(account);
@@ -459,45 +515,23 @@ const runRefreshWithLock = async (
         }
       };
 
-      const onUnconfirmed = (error: unknown) => {
-        if (unsavedRefreshes.has(account.id)) {
-          return;
-        }
-        logWarn("provider_token_save_retrying", {
-          provider: account.provider,
-          providerAccountId: account.id,
-          ...errorLogFields(error),
-        });
-        const refreshed: ProviderAccountRecord = {
-          ...account,
-          accessToken,
-          refreshToken,
-          expiresAt: updateInput.expiresAt,
-          accountId: tokens.accountId,
-          metadata: metadataFor(account.accountUserId),
-          lastRefreshAt: refreshNow,
-          lastRefreshStatus: "success",
-          refreshRetryAt: null,
-        };
-        unsavedRefreshes.set(account.id, refreshed);
-        onUsable(refreshed);
-      };
-
       try {
-        const saved = await saveUntilConfirmed(
+        return await saveUntilConfirmed(
           database,
           account,
+          {
+            accessToken,
+            refreshToken,
+            expiresAt: updateInput.expiresAt,
+            accountId: tokens.accountId,
+            metadata: metadataFor(account.accountUserId),
+            lastRefreshAt: refreshNow,
+            lastRefreshStatus: "success",
+            refreshRetryAt: null,
+          },
           writeTokens,
-          onUnconfirmed
+          onUsable
         );
-        if (unsavedRefreshes.has(account.id)) {
-          logInfo("provider_token_save_recovered", {
-            provider: account.provider,
-            providerAccountId: account.id,
-            elapsedMs: Date.now() - refreshNow,
-          });
-        }
-        return saved;
       } catch (error) {
         if (
           error instanceof ProviderAccountNeedsReauthorizationError ||
@@ -547,7 +581,6 @@ const runRefreshWithLock = async (
       }
       throw error;
     } finally {
-      unsavedRefreshes.delete(account.id);
       stopRefreshLockHeartbeat();
     }
   } finally {
@@ -569,10 +602,6 @@ export const refreshProviderAccountAfterAuthFailure = async (
   signal?: AbortSignal
 ): Promise<ProviderAccountRecord | null> => {
   signal?.throwIfAborted();
-  const unsaved = unsavedRefreshes.get(accountId);
-  if (unsaved) {
-    return unsaved;
-  }
   const pending = inFlightRefreshes.get(accountId);
   if (pending) {
     const shared = await unlessAborted(pending, signal);
@@ -595,6 +624,10 @@ const refreshRejectedProviderAccount = async (
   failedAccessToken: string
 ): Promise<ProviderAccountRecord | null> => {
   const account = await findProviderAccountById(database, accountId);
+  const unsaved = account && withUnsavedTokens(account);
+  if (unsaved) {
+    return unsaved;
+  }
   if (!account || account.accessToken !== failedAccessToken) {
     return account;
   }
@@ -891,10 +924,6 @@ export const refreshProviderAccount = (
     ifRefreshedBefore?: number;
   }
 ): Promise<ProviderAccountRecord | null> => {
-  const unsaved = unsavedRefreshes.get(accountId);
-  if (unsaved) {
-    return Promise.resolve(unsaved);
-  }
   const force = input?.force ?? false;
   const ifRefreshedBefore = input?.ifRefreshedBefore;
   if (ifRefreshedBefore === undefined) {
@@ -931,6 +960,10 @@ const refreshProviderAccountOnce = async (
     throw new ProviderAccountNeedsReauthorizationError(
       "Claude sign-in has expired; reauthorize the account in Kleis"
     );
+  }
+  const unsaved = withUnsavedTokens(account);
+  if (unsaved) {
+    return unsaved;
   }
   assertProviderRefreshAllowed(account);
   if (!forceRefresh && !isRefreshDue(account, Date.now())) {
@@ -1067,7 +1100,7 @@ export const getRoutableProviderAccount = async (
     return null;
   }
 
-  const unsaved = unsavedRefreshes.get(account.id);
+  const unsaved = withUnsavedTokens(account);
   if (unsaved) {
     return unsaved;
   }
