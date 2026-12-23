@@ -176,6 +176,34 @@ describe("request usage token accounting", () => {
     expect(dashboard.previousTotals.requestCount).toBe(3);
   });
 
+  test("limits the dashboard to the most recent of equally used models", async () => {
+    const anchor = Date.parse("2026-09-25T12:00:00Z");
+    await database.insert(requestUsageBuckets).values(
+      Array.from({ length: 121 }, (_, minutesAgo) => ({
+        bucketStart: anchor - minutesAgo * 60_000,
+        apiKeyId: "key",
+        providerAccountId: "codex-account",
+        provider: "codex" as const,
+        endpoint: "responses",
+        model: `model-${minutesAgo}`,
+        requestCount: 1,
+        successCount: 1,
+        outputTokens: minutesAgo,
+        lastRequestAt: anchor - minutesAgo * 60_000,
+      }))
+    );
+
+    const { byModel } = await getDashboardUsage(
+      database,
+      anchor - 86_400_000,
+      86_400_000
+    );
+
+    expect(byModel).toHaveLength(120);
+    expect(byModel[0]?.model).toBe("model-119");
+    expect(byModel.at(-1)?.model).toBe("model-0");
+  });
+
   test("breaks a key's usage down by the account that served it", async () => {
     const now = Date.now();
     const key = await createApiKey(database, { label: "laptop" }, now);

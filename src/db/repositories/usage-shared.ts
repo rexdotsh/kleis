@@ -366,8 +366,10 @@ export type UsageModelBreakdown = UsageEndpointBreakdown & {
 const modelQuality = (row: UsageModelBreakdown): number =>
   (row.model.trim().length > 0 ? 2 : 0) + (row.successCount > 0 ? 1 : 0);
 
+// A limit keeps the most used and most recent models, whatever their tokens.
 export const summarizeModels = (
-  groups: readonly UsageGroup[]
+  groups: readonly UsageGroup[],
+  limit = Number.POSITIVE_INFINITY
 ): UsageModelBreakdown[] =>
   groupUsageBy(groups, (row) => [row.provider, row.endpoint, row.model])
     .flatMap((rows) => {
@@ -377,6 +379,12 @@ export const summarizeModels = (
         ? [{ provider, endpoint, model, ...breakdownTotals(rows) }]
         : [];
     })
+    .sort(
+      (left, right) =>
+        modelQuality(right) - modelQuality(left) ||
+        byRequestsThenRecency(left, right)
+    )
+    .slice(0, limit)
     .sort(
       (left, right) =>
         modelQuality(right) - modelQuality(left) ||

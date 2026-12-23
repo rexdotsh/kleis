@@ -93,7 +93,7 @@ export const getDashboardUsage = async (
     byEndpoint: summarizeEndpoints(groups)
       .sort(byRequestsThenRecency)
       .slice(0, DASHBOARD_BREAKDOWN_LIMIT),
-    byModel: summarizeModels(groups).slice(0, DASHBOARD_BREAKDOWN_LIMIT),
+    byModel: summarizeModels(groups, DASHBOARD_BREAKDOWN_LIMIT),
     byKey: groupUsageBy(groups, (row) => [row.apiKeyId])
       .map((rows) => ({ apiKeyId: rows[0].apiKeyId, ...sumUsage(rows) }))
       .sort(byRequestsThenRecency)
