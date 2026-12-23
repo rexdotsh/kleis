@@ -209,8 +209,8 @@ const startRefreshLockHeartbeat = (
   };
 };
 
-// A failed save may still have committed. It only replaces the refresh token
-// that was spent, so it is safe to repeat.
+// A failed save may still have committed. It only replaces the credentials the
+// refresh started from, so it is safe to repeat.
 const retryTokenSave = async <T>(
   account: ProviderAccountRecord,
   save: () => Promise<T>
@@ -344,9 +344,7 @@ const refreshProviderAccountWithLock = async (
         refreshToken,
         expiresAt: assertExpiresAt(tokens.expiresAt, refreshNow),
         accountId: tokens.accountId,
-        ...(account.refreshToken
-          ? { expectedRefreshToken: account.refreshToken }
-          : {}),
+        replaces: account,
         lastRefreshStatus: "success" as const,
         now: refreshNow,
       };
@@ -397,9 +395,13 @@ const refreshProviderAccountWithLock = async (
             return updated;
           }
           // Either an earlier attempt landed after all, or a reauthorization
-          // or another refresh replaced the spent token first.
+          // or another refresh replaced the old credentials first.
           const current = await findProviderAccountById(database, account.id);
-          if (!current || current.refreshToken !== account.refreshToken) {
+          if (
+            !current ||
+            current.accessToken !== account.accessToken ||
+            current.refreshToken !== account.refreshToken
+          ) {
             return current;
           }
           rowUser = current.accountUserId;

@@ -85,14 +85,18 @@ describe("provider account enablement", () => {
     anchor.close();
   });
 
-  test("rejects a credential write once the refresh token it replaces has changed", async () => {
+  test("rejects a credential write once the credentials it replaces have changed", async () => {
     const now = Date.now();
     expect(
       await updateProviderAccountTokens(database, "codex-primary", {
         accessToken: "stale-access",
         refreshToken: "stale-refresh",
         expiresAt: now + 3_600_000,
-        expectedRefreshToken: "older-refresh",
+        replaces: {
+          id: "codex-primary",
+          accessToken: "access-codex",
+          refreshToken: "older-refresh",
+        },
         lastRefreshStatus: "success",
         now,
       })

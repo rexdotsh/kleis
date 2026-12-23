@@ -16,7 +16,10 @@ import {
   replaceProviderAccountCredentials,
 } from "../../src/db/repositories/provider-accounts";
 import * as schema from "../../src/db/schema";
-import { refreshProviderAccount } from "../../src/domain/providers/provider-service";
+import {
+  importProviderAccount,
+  refreshProviderAccount,
+} from "../../src/domain/providers/provider-service";
 
 const id = "codex-account";
 const metadata = {
@@ -149,6 +152,38 @@ test("a repeated save doesn't overwrite a reauthorization that landed first", as
     lastRefreshStatus: "success",
   });
   expect(spentTokens).toEqual(["old-refresh"]);
+});
+
+test("a repeated save doesn't overwrite an import that kept the same refresh token", async () => {
+  globalThis.fetch = (() =>
+    Promise.resolve(
+      Response.json({
+        access_token: "new-access",
+        refresh_token: "old-refresh",
+        expires_in: 864_000,
+      })
+    )) as unknown as typeof fetch;
+  dropTokenWrites(1, async (commit) => {
+    await commit();
+    await importProviderAccount(
+      database,
+      "codex",
+      {
+        accountId: "fake-workspace",
+        accessToken: "imported-access",
+        refreshToken: "old-refresh",
+        expiresAt: Date.now() + 864_000_000,
+        metadata,
+      },
+      Date.now()
+    );
+  });
+
+  expect(await refresh()).toMatchObject({ accessToken: "imported-access" });
+  expect(await findProviderAccountById(database, id)).toMatchObject({
+    accessToken: "imported-access",
+    lastRefreshStatus: "success",
+  });
 });
 
 test("tokens that can't be saved flag the account and the spent token isn't sent again", async () => {

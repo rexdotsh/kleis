@@ -584,20 +584,35 @@ export const replaceProviderAccountCredentials = withInvalidation(
   }
 );
 
+type AccountCredentials = Pick<
+  ProviderAccountRecord,
+  "id" | "accessToken" | "refreshToken"
+>;
+
+// Matches the account only while it still holds exactly these credentials.
+const holdsCredentials = (account: AccountCredentials) =>
+  and(
+    eq(providerAccounts.id, account.id),
+    eq(providerAccounts.accessToken, account.accessToken),
+    account.refreshToken === null
+      ? isNull(providerAccounts.refreshToken)
+      : eq(providerAccounts.refreshToken, account.refreshToken)
+  );
+
 type UpdateProviderAccountTokensInput = {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
   accountId?: string | null;
   metadata?: ProviderAccountMetadata | null;
-  expectedRefreshToken?: string;
+  replaces?: AccountCredentials;
   expectedAccountUserId?: string;
   lastRefreshStatus: "success" | "failed";
   now: number;
 };
 
-// With expectedRefreshToken, the write only lands while the account still holds
-// the refresh token these tokens replace, whoever holds the refresh lock.
+// With `replaces`, the write only lands while the account still holds those
+// credentials, whoever holds the refresh lock.
 export const updateProviderAccountTokens = withInvalidation(
   async (
     database: Database,
@@ -626,9 +641,7 @@ export const updateProviderAccountTokens = withInvalidation(
 
     const whereClause = and(
       eq(providerAccounts.id, id),
-      ...(input.expectedRefreshToken
-        ? [eq(providerAccounts.refreshToken, input.expectedRefreshToken)]
-        : []),
+      ...(input.replaces ? [holdsCredentials(input.replaces)] : []),
       ...(input.expectedAccountUserId === undefined
         ? []
         : [eq(providerAccounts.accountUserId, input.expectedAccountUserId)])
@@ -646,12 +659,12 @@ export const updateProviderAccountTokens = withInvalidation(
   }
 );
 
-// A failure is about the refresh token that was sent, so an account that holds
-// another one by now stays healthy.
+// A failure is about the credentials the refresh started from, so an account
+// that holds others by now stays healthy.
 export const recordProviderAccountRefreshFailure = withInvalidation(
   async (
     database: Database,
-    account: Pick<ProviderAccountRecord, "id" | "refreshToken">,
+    account: AccountCredentials,
     now: number,
     refreshLockToken: string,
     status: string,
@@ -667,10 +680,7 @@ export const recordProviderAccountRefreshFailure = withInvalidation(
       })
       .where(
         and(
-          eq(providerAccounts.id, account.id),
-          account.refreshToken === null
-            ? isNull(providerAccounts.refreshToken)
-            : eq(providerAccounts.refreshToken, account.refreshToken),
+          holdsCredentials(account),
           eq(providerAccounts.refreshLockToken, refreshLockToken),
           gt(providerAccounts.refreshLockExpiresAt, Date.now())
         )
