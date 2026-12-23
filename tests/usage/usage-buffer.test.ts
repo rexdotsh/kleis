@@ -1,5 +1,5 @@
 import { createClient } from "@libsql/client";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
@@ -82,7 +82,7 @@ describe("usage buffer", () => {
     const database = drizzle(client, { schema });
     await migrate(database, { migrationsFolder: "./drizzle/migrations" });
     const { id: apiKeyId } = await createApiKey(database, {}, anchor);
-    return { database, apiKeyId };
+    return { client, database, apiKeyId };
   };
 
   const readBuckets = (database: Database) =>
@@ -98,6 +98,7 @@ describe("usage buffer", () => {
       .orderBy(usageQuarterHours.bucketStart);
 
   afterEach(() => {
+    setSystemTime();
     for (const client of clients.splice(0)) client.close();
   });
 
@@ -204,6 +205,90 @@ describe("usage buffer", () => {
     expect(rows).toHaveLength(101);
     expect(rows.every((row) => row.requestCount === 1)).toBe(true);
     expect(await readQuarterHours(database)).toHaveLength(101);
+  });
+
+  const loseResponses = (client: ReturnType<typeof createClient>) => {
+    const batch = client.batch.bind(client);
+    const lost = { remaining: 0 };
+    client.batch = async (statements, mode) => {
+      const results = await batch(statements, mode);
+      if (lost.remaining > 0) {
+        lost.remaining -= 1;
+        throw new Error("read ECONNRESET");
+      }
+      return results;
+    };
+    return lost;
+  };
+
+  test("counts a batch once when its response is lost", async () => {
+    const { client, database, apiKeyId } = await openDatabase();
+    const lost = loseResponses(client);
+    const buffers = [0, 1].map(() =>
+      createUsageBuffer(database, { flushIntervalMs: 60_000 })
+    );
+    const addToEach = () => {
+      for (const buffer of buffers) {
+        buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+      }
+    };
+    const flushEach = async () => {
+      for (const buffer of buffers) await buffer.flush();
+    };
+
+    addToEach();
+    await flushEach();
+    addToEach();
+    lost.remaining = 4;
+    await flushEach();
+    addToEach();
+    await flushEach();
+    await flushEach();
+
+    expect(buffers.map((buffer) => buffer.pendingRows())).toEqual([0, 0]);
+    expect(await readBuckets(database)).toMatchObject([{ requestCount: 6 }]);
+    expect(await readQuarterHours(database)).toMatchObject([
+      { requestCount: 6 },
+    ]);
+  });
+
+  test("never resends a batch whose writer has been cleared out", async () => {
+    const { client, database, apiKeyId } = await openDatabase();
+    const [disconnected, other] = [0, 1].map(() =>
+      createUsageBuffer(database, { flushIntervalMs: 60_000 })
+    );
+    setSystemTime(anchor);
+    disconnected?.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    loseResponses(client).remaining = 1;
+    await disconnected?.flush();
+
+    setSystemTime(anchor + 8 * 86_400_000);
+    other?.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    await other?.flush();
+    expect(await database.select().from(schema.usageWriters)).toHaveLength(1);
+
+    disconnected?.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    await disconnected?.flush();
+    expect(disconnected?.pendingRows()).toBe(0);
+    expect(await readBuckets(database)).toMatchObject([{ requestCount: 3 }]);
+  });
+
+  test("keeps writing after an expired batch was all there was", async () => {
+    const { client, database, apiKeyId } = await openDatabase();
+    const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
+    setSystemTime(anchor);
+    buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    loseResponses(client).remaining = 1;
+    await buffer.flush();
+
+    setSystemTime(anchor + 2 * 86_400_000);
+    await buffer.flush();
+    expect(buffer.pendingRows()).toBe(0);
+
+    buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    await buffer.flush();
+    expect(buffer.pendingRows()).toBe(0);
+    expect(await readBuckets(database)).toMatchObject([{ requestCount: 2 }]);
   });
 
   test("drops buffered requests and late stream tokens only for permanently deleted keys", async () => {
