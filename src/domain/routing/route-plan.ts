@@ -5,8 +5,7 @@ import type {
 } from "../../db/repositories/conversation-bindings";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
 import type { Provider } from "../../db/schema";
-import { limitAppliesToModel } from "../../providers/account-tracking/limit-scope";
-import { describeAccountLimits } from "../providers/account-limits";
+import { getCachedProviderAccountQuota } from "../providers/provider-account-tracking";
 import {
   eligibleAccounts,
   selectRoutedAccount,
@@ -14,6 +13,7 @@ import {
 } from "../providers/provider-service";
 import type { BindingState } from "./binding-store";
 import { codexModelAccessFor } from "./codex";
+import { quotaView } from "./placement";
 
 const IDLE_MS = 60 * 60_000;
 const DWELL_MS = 10 * 60_000;
@@ -23,13 +23,12 @@ const acceptsHandoff = (
   model: string,
   now: number
 ) => {
-  const { windows } = describeAccountLimits(account);
-  return windows.every(
-    (window) =>
-      !limitAppliesToModel(window.scope, model) ||
-      (window.resetsAt !== null && window.resetsAt <= now) ||
-      window.usedPercent < (window.label === "5h" ? 90 : 98)
+  const { tier } = quotaView(
+    getCachedProviderAccountQuota(account),
+    model,
+    now
   );
+  return tier === "a" || tier === "b";
 };
 
 export type Placement = {
