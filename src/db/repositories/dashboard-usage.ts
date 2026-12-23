@@ -1,19 +1,24 @@
-import { and, gte, lt, sql, type SQL } from "drizzle-orm";
-
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
-import { requestUsageBuckets } from "../schema";
+import {
+  planUsageRanges,
+  QUARTER_HOUR_MS,
+  toUsageBucketStart,
+  usageBucketOf,
+  usageRows,
+  type UsageRange,
+} from "./usage-ranges";
+import { hasQuarterHours } from "./usage-rollups";
 import {
   byRequestsThenRecency,
   CACHE_REPAID_COLUMNS,
   countUsage,
   groupUsageBy,
-  selectUsageTotals,
   summarizeEndpoints,
   summarizeModels,
   sumUsage,
-  toUsageBucketStart,
   usageGroupsQuery,
+  usageTotals,
   type CacheRepaidColumn,
   type UsageGroup,
 } from "./usage-shared";
@@ -50,36 +55,31 @@ export const getDashboardUsage = async (
   sinceMs: number,
   windowMs: number
 ) => {
-  const sinceBucket = toUsageBucketStart(toNonNegativeInteger(sinceMs));
-  const previousSinceBucket = toUsageBucketStart(
-    toNonNegativeInteger(sinceMs - windowMs)
-  );
+  const since = toUsageBucketStart(toNonNegativeInteger(sinceMs));
   const bucketSizeMs = computeBucketSizeMs(windowMs);
-  // libSQL binds the bucket size as a REAL, so division needs an explicit
-  // integer truncation before multiplying back to a bucket boundary.
-  const aggregatedBucket = sql<number>`cast(${requestUsageBuckets.bucketStart} / ${bucketSizeMs} as integer) * ${bucketSizeMs}`;
+  const bucket = usageBucketOf(bucketSizeMs);
+  const previousSince = sinceMs - windowMs;
+  // Charts with bars shorter than a quarter hour need the minutes.
+  const useQuarterHours =
+    bucketSizeMs >= QUARTER_HOUR_MS &&
+    (await hasQuarterHours(database, { from: previousSince }));
+  const current = planUsageRanges({ from: since }, useQuarterHours);
+  const previous = planUsageRanges(
+    { from: previousSince, until: since },
+    useQuarterHours
+  );
 
-  const bucketTotals = (filter: SQL | undefined) =>
+  const bucketTotals = (ranges: readonly UsageRange[]) =>
     database
-      .select({
-        bucketStart: aggregatedBucket,
-        ...selectUsageTotals(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(filter)
-      .groupBy(aggregatedBucket)
-      .orderBy(aggregatedBucket);
-  const currentFilter = gte(requestUsageBuckets.bucketStart, sinceBucket);
+      .select({ bucketStart: bucket, ...usageTotals })
+      .from(usageRows(ranges))
+      .groupBy(bucket)
+      .orderBy(bucket);
 
   const [groups, bucketRows, previousBucketRows] = await database.batch([
-    usageGroupsQuery(database, currentFilter),
-    bucketTotals(currentFilter),
-    bucketTotals(
-      and(
-        gte(requestUsageBuckets.bucketStart, previousSinceBucket),
-        lt(requestUsageBuckets.bucketStart, sinceBucket)
-      )
-    ),
+    usageGroupsQuery(database, current),
+    bucketTotals(current),
+    bucketTotals(previous),
   ]);
 
   const providerGroups = groupUsageBy(groups, (row) => [row.provider]);

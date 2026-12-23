@@ -11,14 +11,17 @@ Single OAuth account proxy for coding agents. One base URL that stores OAuth cre
 - **Tests**: `bun test`
 - **Type check**: `bun typecheck`
 
-## Database Schema (4 tables)
+## Database Schema (main tables)
 
 - **`provider_accounts`**: OAuth credentials per provider (codex/claude). Includes access/refresh tokens, expiry, primary flag, metadata JSON, distributed refresh lock fields.
 - **`api_keys`**: Proxy auth keys (`kleis_*` format). Provider and model scope arrays. Each key gets a `modelsDiscoveryToken` for scoped model URLs.
 - **`oauth_states`**: Ephemeral records for in-flight OAuth flows.
 - **`request_usage_buckets`**: Minute-bucketed analytics. Tracks request/success/error counts and latency per key+account+provider+endpoint.
+- **`usage_quarter_hours`**: The same usage summed into UTC quarter hours, which most views read.
 
 **Proxy hot path**: Turso is ~40ms away, so the proxy keeps API-key and routable-account lookups in memory (`src/db/lookup-cache.ts`). Every write to `api_keys` or `provider_accounts` must go through the repositories so it invalidates them. Usage counters are buffered in memory and flushed every 2s and on shutdown (`src/usage/usage-buffer.ts`).
+
+**Usage tables**: write usage only through `upsertUsageRows`, which adds each batch to both usage tables once. Read it with `resolveUsageRanges` and `usageRows`, which never count a quarter hour and its minutes together and fall back to minutes while quarter hours miss usage.
 
 **Multi-query endpoints**: send the queries as one `database.batch([...])` instead of `Promise.all`. Parallel Turso requests over HTTP occasionally stall for about a second each, and a batch is a single round trip.
 

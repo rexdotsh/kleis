@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, gte, lt, sql } from "drizzle-orm";
+import { eq, getTableColumns, lt, sql } from "drizzle-orm";
 
 import type { ProxyEndpoint } from "../../providers/proxy-endpoints";
 import {
@@ -17,6 +17,12 @@ import {
   type Provider,
 } from "../schema";
 import {
+  toQuarterHourStart,
+  toUsageBucketStart,
+  type UsageTable,
+} from "./usage-ranges";
+import { resolveUsageRanges } from "./usage-rollups";
+import {
   byRequestsThenRecency,
   CACHE_REPAID_COLUMNS,
   CACHE_REPAID_GROUP_COLUMNS,
@@ -25,8 +31,6 @@ import {
   summarizeModels,
   summarizeUsageBy,
   sumUsage,
-  toQuarterHourStart,
-  toUsageBucketStart,
   usageGroupsQuery,
   type AveragedUsageTotals,
   type CacheRepaidColumn,
@@ -172,8 +176,6 @@ export const buildTokenUsageRow = (
     lastRequestAt: occurredAt,
   };
 };
-
-type UsageTable = typeof requestUsageBuckets | typeof usageQuarterHours;
 
 // Names one batch of one writer. A batch must keep its rows and sequence every
 // time it is sent, and later batches need higher sequences.
@@ -380,22 +382,14 @@ export const getApiKeyUsageDetail = async (
   apiKeyId: string,
   sinceMs: number
 ): Promise<ApiKeyUsageDetail | null> => {
+  const ranges = await resolveUsageRanges(database, { from: sinceMs });
   const [keyRows, groups] = await database.batch([
     database
       .select({ id: apiKeys.id })
       .from(apiKeys)
       .where(eq(apiKeys.id, apiKeyId))
       .limit(1),
-    usageGroupsQuery(
-      database,
-      and(
-        eq(requestUsageBuckets.apiKeyId, apiKeyId),
-        gte(
-          requestUsageBuckets.bucketStart,
-          toUsageBucketStart(toNonNegativeInteger(sinceMs))
-        )
-      )
-    ),
+    usageGroupsQuery(database, ranges, (table) => eq(table.apiKeyId, apiKeyId)),
   ]);
 
   if (!keyRows.length) {

@@ -7,12 +7,10 @@ import {
 import { getProviderAccountUsageDetail } from "../db/repositories/account-usage";
 import { getDashboardUsage } from "../db/repositories/dashboard-usage";
 import { getApiKeyUsageDetail } from "../db/repositories/request-usage";
-import {
-  listUsageGroups,
-  toUsageBucketStart,
-} from "../db/repositories/usage-shared";
+import { toUsageBucketStart } from "../db/repositories/usage-ranges";
+import { listUsageGroups } from "../db/repositories/usage-rollups";
 
-// A usage read costs a row per minute bucket in its window, so views opened
+// A usage read costs a row per bucket in its window, so views opened
 // or refreshed together share one. Key and account writes clear the cache at
 // once; new traffic shows up when an entry expires.
 const USAGE_CACHE_TTL_MS = 15_000;

@@ -1,14 +1,17 @@
-import { gte, sql, type SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 
 import type { PromptCacheMissGroup } from "../../usage/prompt-cache";
 import { calculateSuccessRate } from "../../usage/request-outcome";
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
-import { providers, requestUsageBuckets, type Provider } from "../schema";
-
-const USAGE_BUCKET_MS = 60_000;
-export const QUARTER_HOUR_MS = 15 * USAGE_BUCKET_MS;
+import { providers, type Provider } from "../schema";
+import {
+  usage,
+  usageRows,
+  type UsageRange,
+  type UsageTable,
+} from "./usage-ranges";
 
 export const CACHE_REPAID_COLUMNS = {
   main: {
@@ -33,17 +36,6 @@ export const CACHE_REPAID_GROUP_COLUMNS = [
   ...Object.values(CACHE_REPAID_COLUMNS.side),
 ] as const;
 
-export const DAY_MS = 86_400_000;
-
-export const toUtcDayStart = (timestampMs: number): number =>
-  timestampMs - (timestampMs % DAY_MS);
-
-export const toUsageBucketStart = (timestampMs: number): number =>
-  timestampMs - (timestampMs % USAGE_BUCKET_MS);
-
-export const toQuarterHourStart = (timestampMs: number): number =>
-  timestampMs - (timestampMs % QUARTER_HOUR_MS);
-
 const maxTimestamp = (left: number | null, right: unknown): number | null => {
   if (right === null || right === undefined) {
     return left;
@@ -61,49 +53,35 @@ const parseProvider = (value: string): Provider | null => {
   return providers.find((provider) => provider === value) ?? null;
 };
 
-type UsageBucketsTable = typeof requestUsageBuckets;
+export const usageTokenSums = {
+  inputTokens: sql<number>`sum(${usage.inputTokens})`,
+  inputTotalTokens: sql<number>`sum(${usage.inputTotalTokens})`,
+  outputTokens: sql<number>`sum(${usage.outputTokens})`,
+  reasoningTokens: sql<number>`sum(${usage.reasoningTokens})`,
+  totalTokens: sql<number>`sum(${usage.totalTokens})`,
+  cacheReadTokens: sql<number>`sum(${usage.cacheReadTokens})`,
+  cacheWriteTokens: sql<number>`sum(${usage.cacheWriteTokens})`,
+};
 
-const selectUsageCounterSums = (table: UsageBucketsTable) => ({
-  requestCount: sql<number>`sum(${table.requestCount})`,
-  successCount: sql<number>`sum(${table.successCount})`,
-  clientErrorCount: sql<number>`sum(${table.clientErrorCount})`,
-  serverErrorCount: sql<number>`sum(${table.serverErrorCount})`,
-  authErrorCount: sql<number>`sum(${table.authErrorCount})`,
-  rateLimitCount: sql<number>`sum(${table.rateLimitCount})`,
-  proxyErrorCount: sql<number>`sum(${table.proxyErrorCount})`,
-  upstreamErrorCount: sql<number>`sum(${table.upstreamErrorCount})`,
-});
+export const usageTotals = {
+  requestCount: sql<number>`sum(${usage.requestCount})`,
+  successCount: sql<number>`sum(${usage.successCount})`,
+  clientErrorCount: sql<number>`sum(${usage.clientErrorCount})`,
+  serverErrorCount: sql<number>`sum(${usage.serverErrorCount})`,
+  authErrorCount: sql<number>`sum(${usage.authErrorCount})`,
+  rateLimitCount: sql<number>`sum(${usage.rateLimitCount})`,
+  proxyErrorCount: sql<number>`sum(${usage.proxyErrorCount})`,
+  upstreamErrorCount: sql<number>`sum(${usage.upstreamErrorCount})`,
+  totalLatencyMs: sql<number>`sum(${usage.totalLatencyMs})`,
+  maxLatencyMs: sql<number>`max(${usage.maxLatencyMs})`,
+  ...usageTokenSums,
+  lastRequestAt: sql<number>`max(${usage.lastRequestAt})`,
+};
 
-const selectUsageLatencySums = (table: UsageBucketsTable) => ({
-  totalLatencyMs: sql<number>`sum(${table.totalLatencyMs})`,
-  maxLatencyMs: sql<number>`max(${table.maxLatencyMs})`,
-});
-
-export const selectUsageTokenSums = (table: UsageBucketsTable) => ({
-  inputTokens: sql<number>`sum(${table.inputTokens})`,
-  inputTotalTokens: sql<number>`sum(coalesce(${table.inputTotalTokens}, ${table.inputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens}))`,
-  outputTokens: sql<number>`sum(${table.outputTokens})`,
-  reasoningTokens: sql<number>`sum(coalesce(${table.reasoningTokens}, 0))`,
-  totalTokens: sql<number>`sum(coalesce(${table.totalTokens}, coalesce(${table.inputTotalTokens}, ${table.inputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens}) + ${table.outputTokens}))`,
-  cacheReadTokens: sql<number>`sum(${table.cacheReadTokens})`,
-  cacheWriteTokens: sql<number>`sum(${table.cacheWriteTokens})`,
-});
-
-const selectUsageLastRequestAtMax = (table: UsageBucketsTable) => ({
-  lastRequestAt: sql<number>`max(${table.lastRequestAt})`,
-});
-
-export const selectUsageTotals = (table: UsageBucketsTable) => ({
-  ...selectUsageCounterSums(table),
-  ...selectUsageLatencySums(table),
-  ...selectUsageTokenSums(table),
-  ...selectUsageLastRequestAtMax(table),
-});
-
-export const selectCacheRepaidSums = Object.fromEntries(
+export const cacheRepaidSums = Object.fromEntries(
   CACHE_REPAID_GROUP_COLUMNS.map((column) => [
     column,
-    sql<number>`sum(${requestUsageBuckets[column]})`,
+    sql<number>`sum(${usage[column]})`,
   ])
 ) as Record<CacheRepaidColumn, SQL<number>>;
 
@@ -113,40 +91,31 @@ export const groupByUnindexed = (column: SQLiteColumn): SQL => sql`+${column}`;
 
 // Every usage breakdown is folded from these rows, so a view reads its time
 // range once however many breakdowns it shows.
-export const usageGroupsQuery = (database: Database, filter: SQL | undefined) =>
+export const usageGroupsQuery = (
+  database: Database,
+  ranges: readonly UsageRange[],
+  filter?: (table: UsageTable) => SQL | undefined
+) =>
   database
     .select({
-      apiKeyId: requestUsageBuckets.apiKeyId,
-      providerAccountId: requestUsageBuckets.providerAccountId,
-      provider: requestUsageBuckets.provider,
-      endpoint: requestUsageBuckets.endpoint,
-      model: requestUsageBuckets.model,
-      ...selectUsageTotals(requestUsageBuckets),
-      ...selectCacheRepaidSums,
+      apiKeyId: usage.apiKeyId,
+      providerAccountId: usage.providerAccountId,
+      provider: usage.provider,
+      endpoint: usage.endpoint,
+      model: usage.model,
+      ...usageTotals,
+      ...cacheRepaidSums,
     })
-    .from(requestUsageBuckets)
-    .where(filter)
+    .from(usageRows(ranges, filter))
     .groupBy(
-      groupByUnindexed(requestUsageBuckets.apiKeyId),
-      groupByUnindexed(requestUsageBuckets.providerAccountId),
-      requestUsageBuckets.provider,
-      requestUsageBuckets.endpoint,
-      requestUsageBuckets.model
+      groupByUnindexed(usage.apiKeyId),
+      groupByUnindexed(usage.providerAccountId),
+      usage.provider,
+      usage.endpoint,
+      usage.model
     );
 
 export type UsageGroup = Awaited<ReturnType<typeof usageGroupsQuery>>[number];
-
-export const listUsageGroups = (
-  database: Database,
-  sinceMs: number
-): Promise<UsageGroup[]> =>
-  usageGroupsQuery(
-    database,
-    gte(
-      requestUsageBuckets.bucketStart,
-      toUsageBucketStart(toNonNegativeInteger(sinceMs))
-    )
-  );
 
 export type UsageTotals = {
   requestCount: number;
@@ -240,7 +209,7 @@ const applyTotalsRow = (target: UsageTotals, row: UsageTotalsRow): void => {
   target.lastRequestAt = maxTimestamp(target.lastRequestAt, row.lastRequestAt);
 };
 
-export const toAveragedTotals = (totals: UsageTotals): AveragedUsageTotals => ({
+const toAveragedTotals = (totals: UsageTotals): AveragedUsageTotals => ({
   requestCount: totals.requestCount,
   successCount: totals.successCount,
   successRate: calculateSuccessRate(totals),
