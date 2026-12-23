@@ -1,46 +1,41 @@
 import type { Database } from "../db";
-import { recomputeQuarterHours } from "../db/repositories/usage-rollups";
+import { repairQuarterHours } from "../db/repositories/usage-rollups";
 import { errorLogFields, logInfo, logWarn } from "../utils/log";
 
-// Longer than a replaced server can keep draining (DRAIN_TIMEOUT_MS), so an
-// older version has written its last usage before the recompute.
-const RECOMPUTE_DELAY_MS = 20 * 60 * 1000;
+const FIRST_REPAIR_DELAY_MS = 60_000;
+const REPAIR_INTERVAL_MS = 5 * 60_000;
 
-// The returned stop waits for the day being recomputed.
+// Keeps repairing because a server from an older version can write usage at any
+// time: while it drains after a deploy, or after a rollback. Finding nothing to
+// repair costs one lookup. The returned stop waits for the day being repaired.
 export const scheduleUsageRollups = (
   database: Database
 ): (() => Promise<void>) => {
   const controller = new AbortController();
   let running: Promise<void> | null = null;
-  let timer: ReturnType<typeof setTimeout>;
-
-  const recompute = async (): Promise<void> => {
-    try {
-      const result = await recomputeQuarterHours(
-        database,
-        Date.now(),
-        controller.signal
-      );
-      logInfo("usage_rollup_recomputed", result);
-    } catch (error) {
-      logWarn("usage_rollup_failed", errorLogFields(error));
-      schedule();
-    }
+  const repair = (): void => {
+    running ??= repairQuarterHours(database, controller.signal)
+      .then(({ days }) => {
+        if (days > 0) {
+          logInfo("usage_rollup_repaired", { days });
+        }
+      })
+      .catch((error: unknown) => {
+        logWarn("usage_rollup_failed", errorLogFields(error));
+      })
+      .finally(() => {
+        running = null;
+      });
   };
-  const schedule = (): void => {
-    if (controller.signal.aborted) {
-      return;
-    }
-    timer = setTimeout(() => {
-      running = recompute();
-    }, RECOMPUTE_DELAY_MS);
-    timer.unref();
-  };
-  schedule();
+  const firstRepair = setTimeout(repair, FIRST_REPAIR_DELAY_MS);
+  firstRepair.unref();
+  const repairs = setInterval(repair, REPAIR_INTERVAL_MS);
+  repairs.unref();
 
   return async () => {
     controller.abort();
-    clearTimeout(timer);
+    clearTimeout(firstRepair);
+    clearInterval(repairs);
     await running;
   };
 };

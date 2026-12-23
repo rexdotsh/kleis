@@ -9,7 +9,7 @@ import { getProviderAccountUsageDetail } from "../../src/db/repositories/account
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
 import { getApiKeyUsageDetail } from "../../src/db/repositories/request-usage";
 import { listUsageGroups } from "../../src/db/repositories/usage-shared";
-import { recomputeQuarterHours } from "../../src/db/repositories/usage-rollups";
+import { repairQuarterHours } from "../../src/db/repositories/usage-rollups";
 import * as schema from "../../src/db/schema";
 
 const NOW = Date.UTC(2026, 9, 14, 15, 30);
@@ -36,7 +36,18 @@ const views: Record<string, (database: Database) => Promise<unknown>> = {
       now: NOW,
       accountIds: ["account", "other"],
     }),
-  "quarter-hour recompute": (database) => recomputeQuarterHours(database, NOW),
+  "quarter-hour repair": async (database) => {
+    await database.insert(schema.requestUsageBuckets).values({
+      bucketStart: NOW,
+      apiKeyId: "key",
+      providerAccountId: "account",
+      provider: "claude",
+      endpoint: "messages",
+      requestCount: 1,
+      lastRequestAt: NOW,
+    });
+    await repairQuarterHours(database);
+  },
 };
 
 const USAGE_TABLE = /request_usage_buckets|usage_quarter_hours/u;
@@ -69,7 +80,9 @@ describe("usage views read only their time range", () => {
   test.each(Object.entries(views))("%s", async (_name, read) => {
     statements.length = 0;
     await read(database);
-    const usageQueries = statements.filter(({ sql }) => USAGE_TABLE.test(sql));
+    const usageQueries = statements.filter(
+      ({ sql }) => USAGE_TABLE.test(sql) && !sql.includes("values")
+    );
     expect(usageQueries).not.toBeEmpty();
 
     for (const { sql, args } of usageQueries) {

@@ -1,15 +1,20 @@
 import { createClient } from "@libsql/client";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import { recomputeQuarterHours } from "../../src/db/repositories/usage-rollups";
+import {
+  buildRequestUsageRow,
+  recordRequestUsage,
+} from "../../src/db/repositories/request-usage";
+import { repairQuarterHours } from "../../src/db/repositories/usage-rollups";
 import * as schema from "../../src/db/schema";
 import {
+  apiKeys,
   requestUsageBuckets,
   usageQuarterHours,
-  usageRollupState,
 } from "../../src/db/schema";
 
 const MINUTE_MS = 60_000;
@@ -39,7 +44,7 @@ const minute = (
   lastRequestAt: bucketStart,
 });
 
-describe("quarter-hour recompute", () => {
+describe("quarter-hour repair", () => {
   let client: ReturnType<typeof createClient>;
   let database: Database;
 
@@ -47,6 +52,9 @@ describe("quarter-hour recompute", () => {
     client = createClient({ url: ":memory:" });
     database = drizzle(client, { schema });
     await migrate(database, { migrationsFolder: "./drizzle/migrations" });
+    await database
+      .insert(apiKeys)
+      .values({ id: "key", key: "k", createdAt: 1 });
   });
 
   afterEach(() => {
@@ -58,9 +66,6 @@ describe("quarter-hour recompute", () => {
       .select()
       .from(usageQuarterHours)
       .orderBy(usageQuarterHours.bucketStart, usageQuarterHours.model);
-
-  const readState = async () =>
-    (await database.select().from(usageRollupState))[0];
 
   test("replaces partly written quarter hours with the sum of their minutes", async () => {
     const start = TODAY - 3 * DAY_MS + 15 * MINUTE_MS;
@@ -75,12 +80,14 @@ describe("quarter-hour recompute", () => {
       minute(start + 14 * MINUTE_MS, 1, "claude-sonnet"),
       minute(start + 15 * MINUTE_MS, 2),
       minute(NOW, 3),
+      { ...minute(NOW, 3), apiKeyId: "deleted-key" },
     ]);
     await database
       .insert(usageQuarterHours)
       .values([minute(start, 7), minute(NOW, 3)]);
 
-    const expected = [
+    expect(await repairQuarterHours(database)).toEqual({ days: 2 });
+    expect(await readQuarterHours()).toMatchObject([
       {
         bucketStart: start,
         model: "claude-opus",
@@ -94,18 +101,11 @@ describe("quarter-hour recompute", () => {
       { bucketStart: start, model: "claude-sonnet", requestCount: 1 },
       { bucketStart: start + 15 * MINUTE_MS, totalTokens: 13 },
       { bucketStart: NOW, requestCount: 1, totalTokens: 14 },
-    ];
-    for (const days of [4, 2]) {
-      expect(await recomputeQuarterHours(database, NOW)).toEqual({
-        days,
-        completed: true,
-      });
-      expect(await readQuarterHours()).toMatchObject(expected);
-    }
-    expect(await readState()).toMatchObject({ completedAt: NOW });
+    ]);
+    expect(await repairQuarterHours(database)).toEqual({ days: 0 });
   });
 
-  test("continues after an interruption and is only complete at the end", async () => {
+  test("continues after an interruption", async () => {
     await database
       .insert(requestUsageBuckets)
       .values([minute(TODAY - 2 * DAY_MS, 1), minute(NOW, 1)]);
@@ -116,22 +116,49 @@ describe("quarter-hour recompute", () => {
       return batch(statements, mode);
     };
 
-    await recomputeQuarterHours(database, NOW, controller.signal);
+    await repairQuarterHours(database, controller.signal);
     expect(await readQuarterHours()).toHaveLength(1);
-    expect(await readState()).toMatchObject({ completedAt: null });
-
-    await recomputeQuarterHours(database, NOW);
+    await repairQuarterHours(database);
     expect(await readQuarterHours()).toHaveLength(2);
-    expect(await readState()).toMatchObject({ completedAt: NOW });
   });
 
-  test("picks up minutes a rolled-back server wrote after the last run", async () => {
-    await recomputeQuarterHours(database, NOW);
-    await database
-      .insert(requestUsageBuckets)
-      .values([minute(NOW - DAY_MS, 1), minute(NOW + 2 * DAY_MS, 1)]);
+  test("repairs usage that an older server adds between flushes of a newer one", async () => {
+    const request = {
+      apiKeyId: "key",
+      providerAccountId: "account",
+      provider: "claude" as const,
+      endpoint: "messages" as const,
+      model: "claude-opus",
+      source: "upstream" as const,
+      statusCode: 200,
+      durationMs: 1,
+      occurredAt: NOW,
+    };
+    // The upsert of servers that only know the minute table.
+    const recordOnOlderServer = () =>
+      database
+        .insert(requestUsageBuckets)
+        .values(buildRequestUsageRow(request))
+        .onConflictDoUpdate({
+          target: [
+            requestUsageBuckets.bucketStart,
+            requestUsageBuckets.apiKeyId,
+            requestUsageBuckets.providerAccountId,
+            requestUsageBuckets.provider,
+            requestUsageBuckets.endpoint,
+            requestUsageBuckets.model,
+          ],
+          set: { requestCount: sql`${requestUsageBuckets.requestCount} + 1` },
+        });
 
-    await recomputeQuarterHours(database, NOW + 3 * DAY_MS);
-    expect(await readQuarterHours()).toHaveLength(2);
+    await recordRequestUsage(database, request);
+    expect(await repairQuarterHours(database)).toEqual({ days: 0 });
+    for (const total of [3, 6]) {
+      await recordOnOlderServer();
+      await recordRequestUsage(database, request);
+      if (total === 6) await recordOnOlderServer();
+      expect(await repairQuarterHours(database)).toEqual({ days: 1 });
+      expect(await readQuarterHours()).toMatchObject([{ requestCount: total }]);
+    }
   });
 });

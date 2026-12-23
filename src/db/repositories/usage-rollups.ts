@@ -1,11 +1,13 @@
-import { and, eq, getTableColumns, gte, lt, sql, type SQL } from "drizzle-orm";
+import { and, getTableColumns, gte, lt, sql, type SQL } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 
 import type { Database } from "../index";
 import {
+  apiKeys,
+  isMissingFromQuarterHours,
   requestUsageBuckets,
+  usageAmount,
   usageQuarterHours,
-  usageRollupState,
 } from "../schema";
 import {
   DAY_MS,
@@ -13,32 +15,31 @@ import {
   QUARTER_HOUR_MS,
   selectCacheRepaidSums,
   selectUsageTotals,
+  toQuarterHourStart,
   toUtcDayStart,
 } from "./usage-shared";
 
-const STATE_ID = "quarter_hours";
-
-const readRollupState = async (database: Database) => {
-  const [state] = await database
-    .select()
-    .from(usageRollupState)
-    .where(eq(usageRollupState.id, STATE_ID));
-  return state;
-};
-
-const findFirstUsageDay = async (
-  database: Database
+// The first minute since `from` whose usage isn't all in its quarter hour.
+const findMissingMinute = async (
+  database: Database,
+  from: number
 ): Promise<number | null> => {
-  const [first] = await database
+  const [missing] = await database
     .select({ bucketStart: requestUsageBuckets.bucketStart })
     .from(requestUsageBuckets)
-    .where(gte(requestUsageBuckets.bucketStart, 0))
+    .where(
+      and(
+        gte(requestUsageBuckets.bucketStart, from),
+        isMissingFromQuarterHours(requestUsageBuckets)
+      )
+    )
     .orderBy(requestUsageBuckets.bucketStart)
     .limit(1);
-  return first ? toUtcDayStart(first.bucketStart) : null;
+  return missing?.bucketStart ?? null;
 };
 
-const minutesByQuarterHour = (dayStart: number, dayEnd: number): SQL => {
+// Usage left behind by permanently deleted keys has no quarter hours.
+const minutesByQuarterHour = (start: number, end: number): SQL => {
   const minutes = requestUsageBuckets;
   // libSQL binds the bucket size as a REAL, so division needs an explicit
   // integer truncation before multiplying back to a bucket boundary.
@@ -66,57 +67,59 @@ const minutesByQuarterHour = (dayStart: number, dayEnd: number): SQL => {
       sql`, `
     )}
     from ${minutes}
-    where ${minutes.bucketStart} >= ${dayStart} and ${minutes.bucketStart} < ${dayEnd}
+    where ${minutes.bucketStart} >= ${start} and ${minutes.bucketStart} < ${end}
+      and ${minutes.apiKeyId} in (select ${apiKeys.id} from ${apiKeys})
     group by ${quarterHour}, ${groupByUnindexed(minutes.apiKeyId)},
       ${groupByUnindexed(minutes.providerAccountId)},
       ${minutes.provider}, ${minutes.endpoint}, ${minutes.model}
   `;
 };
 
-// Makes every quarter hour the sum of its minutes, including usage written by
-// servers that only knew the minute table. Correct once those have stopped:
-// each day is replaced in one transaction, and later usage adds to both tables.
+// Recomputes the quarter hours that miss usage, a UTC day at a time: usage from
+// before the table existed, and usage from servers that don't write to it.
 //
-// Every run starts a day before the last one ended, which repairs the gap left
-// by rolling back to such a server for a while.
-export const recomputeQuarterHours = async (
+// A quarter hour equals the sum of its minutes unless one of them is marked as
+// missing. Flushes add the same usage to the quarter hour and to the marked
+// amount, and a repair makes both match the minutes in one transaction. Any
+// other write leaves its minute marked, whenever it happens.
+export const repairQuarterHours = async (
   database: Database,
-  now: number,
   signal?: AbortSignal
-): Promise<{ days: number; completed: boolean }> => {
-  const today = toUtcDayStart(now);
-  const state = await readRollupState(database);
-  const firstDay = state
-    ? state.recomputedThrough - DAY_MS
-    : ((await findFirstUsageDay(database)) ?? today);
-
+): Promise<{ days: number }> => {
   let days = 0;
-  for (let day = Math.min(firstDay, today); day <= today; day += DAY_MS) {
-    if (signal?.aborted) {
-      return { days, completed: false };
+  let from = 0;
+  while (!signal?.aborted) {
+    const missing = await findMissingMinute(database, from);
+    if (missing === null) {
+      break;
     }
-    const progress = {
-      recomputedThrough: day,
-      ...(day === today ? { completedAt: now } : {}),
-    };
+    const start = toQuarterHourStart(missing);
+    const end = toUtcDayStart(missing) + DAY_MS;
     await database.batch([
       database
         .delete(usageQuarterHours)
         .where(
           and(
-            gte(usageQuarterHours.bucketStart, day),
-            lt(usageQuarterHours.bucketStart, day + DAY_MS)
+            gte(usageQuarterHours.bucketStart, start),
+            lt(usageQuarterHours.bucketStart, end)
           )
         ),
       database
         .insert(usageQuarterHours)
-        .select(minutesByQuarterHour(day, day + DAY_MS)),
+        .select(minutesByQuarterHour(start, end)),
       database
-        .insert(usageRollupState)
-        .values({ id: STATE_ID, ...progress })
-        .onConflictDoUpdate({ target: usageRollupState.id, set: progress }),
+        .update(requestUsageBuckets)
+        .set({ rolledUpAmount: usageAmount(requestUsageBuckets) })
+        .where(
+          and(
+            gte(requestUsageBuckets.bucketStart, start),
+            lt(requestUsageBuckets.bucketStart, end),
+            isMissingFromQuarterHours(requestUsageBuckets)
+          )
+        ),
     ]);
     days += 1;
+    from = end;
   }
-  return { days, completed: true };
+  return { days };
 };
