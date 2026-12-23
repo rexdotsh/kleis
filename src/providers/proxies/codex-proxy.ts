@@ -1,8 +1,3 @@
-import {
-  constants as zlibConstants,
-  gzipSync,
-  zstdCompressSync,
-} from "node:zlib";
 import type { CodexAccountMetadata } from "../metadata";
 import {
   type JsonObject,
@@ -247,39 +242,6 @@ const transformCodexResponse = async (
   });
 };
 
-const CODEX_ZSTD_MIN_BODY_LENGTH = 256 * 1024;
-// Uncompressed bodies over 1 MiB have been answered with an Envoy 503.
-// https://github.com/anomalyco/opencode/issues/52269
-const CODEX_UNCOMPRESSED_MAX_BODY_BYTES = 1024 * 1024;
-
-export const encodeCodexRequestBody = (
-  headers: Headers,
-  bodyText: string
-): string | Uint8Array<ArrayBuffer> => {
-  if (bodyText.length < CODEX_ZSTD_MIN_BODY_LENGTH) {
-    return bodyText;
-  }
-  headers.set("content-encoding", "zstd");
-  // ChatGPT answers some frames with a window over 512 KiB with a bare
-  // {"detail":"Bad Request"}. https://github.com/openai/codex/issues/58569
-  return zstdCompressSync(bodyText, {
-    params: { [zlibConstants.ZSTD_c_windowLog]: 19 },
-  }) as Uint8Array<ArrayBuffer>;
-};
-
-export const encodeCodexFallbackRequestBody = (
-  headers: Headers,
-  bodyText: string
-): Uint8Array<ArrayBuffer> => {
-  const bytes = new TextEncoder().encode(bodyText);
-  if (bytes.byteLength <= CODEX_UNCOMPRESSED_MAX_BODY_BYTES) {
-    headers.delete("content-encoding");
-    return bytes;
-  }
-  headers.set("content-encoding", "gzip");
-  return gzipSync(bytes) as Uint8Array<ArrayBuffer>;
-};
-
 // ChatGPT rejects some zstd frames with a bare 400 that uncompressed and gzip
 // bodies don't get. https://github.com/openai/codex/issues/60594
 export const isCodexCompressedBodyRejection = async (
@@ -369,13 +331,18 @@ export const prepareCodexProxyRequest = (
     clearCodexSessionHeaders(input.headers);
   }
 
+  let bodyText: string | null = null;
   return {
     upstreamUrl:
       input.operation === "compact"
         ? CODEX_COMPACTION_ENDPOINT
         : CODEX_RESPONSE_ENDPOINT,
     bodyJson,
-    bodyText: bodyJson ? JSON.stringify(bodyJson) : input.bodyText,
+    // Requests sent over WebSocket never read this.
+    get bodyText(): string {
+      bodyText ??= bodyJson ? JSON.stringify(bodyJson) : input.bodyText;
+      return bodyText;
+    },
     transformResponse: (response: Response): Promise<Response> =>
       transformCodexResponse(
         response,

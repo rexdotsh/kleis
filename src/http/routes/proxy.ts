@@ -21,14 +21,16 @@ import {
 import { prepareClaudeProxyRequest } from "../../providers/proxies/claude-proxy";
 import { isEventStreamResponse } from "../../providers/proxies/response";
 import {
-  encodeCodexFallbackRequestBody,
-  encodeCodexRequestBody,
   isCodexCompressedBodyRejection,
   namespaceCodexKey,
   prepareCodexProxyRequest,
   readCodexPromptCacheKey,
   readCodexSessionId,
 } from "../../providers/proxies/codex-proxy";
+import {
+  encodeCodexFallbackRequestBody,
+  encodeCodexRequestBody,
+} from "../../providers/proxies/codex-request-compression";
 import { tryProxyCodexWebSocket } from "../../providers/proxies/codex-websocket";
 import {
   readUpstreamErrorFields,
@@ -423,7 +425,11 @@ const proxyRequest = async (
               readBooleanField(codexProxy.bodyJson, "stream") === true,
           });
         let body: string | Uint8Array<ArrayBuffer> | null =
-          encodeCodexRequestBody(attemptHeaders, codexProxy.bodyText);
+          await encodeCodexRequestBody(
+            attemptHeaders,
+            codexProxy.bodyText,
+            context.req.raw.signal
+          );
         const response = await send(body);
         if (
           typeof body === "string" ||
@@ -436,9 +442,10 @@ const proxyRequest = async (
         // Large bodies: don't keep the rejected frame alive during the retry.
         body = null;
         await response.body?.cancel().catch(() => undefined);
-        const fallbackBody = encodeCodexFallbackRequestBody(
+        const fallbackBody = await encodeCodexFallbackRequestBody(
           attemptHeaders,
-          codexProxy.bodyText
+          codexProxy.bodyText,
+          context.req.raw.signal
         );
         const retryResponse = await send(fallbackBody);
         logWarn("codex_compressed_bad_request_retry", {
