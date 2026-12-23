@@ -189,18 +189,23 @@ const usageCounterColumns = {
   lastRequestAt: integer("last_request_at", { mode: "number" }).notNull(),
 };
 
+type UsageAmountColumns = Record<
+  | "requestCount"
+  | "inputTokens"
+  | "outputTokens"
+  | "cacheReadTokens"
+  | "cacheWriteTokens",
+  AnySQLiteColumn
+>;
+
 // Grows with everything that is added to a usage row.
-export const usageAmount = (
-  table: Record<
-    | "requestCount"
-    | "inputTokens"
-    | "outputTokens"
-    | "cacheReadTokens"
-    | "cacheWriteTokens",
-    AnySQLiteColumn
-  >
-) =>
+export const usageAmount = (table: UsageAmountColumns) =>
   sql`${table.requestCount} + ${table.inputTokens} + ${table.outputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens}`;
+
+// SQLite only uses the index on these minutes for this exact condition.
+export const isMissingFromQuarterHours = (
+  table: UsageAmountColumns & { rolledUpAmount: AnySQLiteColumn }
+) => sql`${table.rolledUpAmount} <> ${usageAmount(table)}`;
 
 export const requestUsageBuckets = sqliteTable(
   "request_usage_buckets",
@@ -240,7 +245,7 @@ export const requestUsageBuckets = sqliteTable(
     // Holds only the minutes missing from usage_quarter_hours.
     index("request_usage_buckets_not_rolled_up_idx")
       .on(table.bucketStart)
-      .where(sql`${table.rolledUpAmount} <> ${usageAmount(table)}`),
+      .where(isMissingFromQuarterHours(table)),
   ]
 );
 

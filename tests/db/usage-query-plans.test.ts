@@ -9,6 +9,7 @@ import { getProviderAccountUsageDetail } from "../../src/db/repositories/account
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
 import { getApiKeyUsageDetail } from "../../src/db/repositories/request-usage";
 import { listUsageGroups } from "../../src/db/repositories/usage-shared";
+import { repairQuarterHours } from "../../src/db/repositories/usage-rollups";
 import * as schema from "../../src/db/schema";
 
 const NOW = Date.UTC(2026, 9, 14, 15, 30);
@@ -35,7 +36,21 @@ const views: Record<string, (database: Database) => Promise<unknown>> = {
       now: NOW,
       accountIds: ["account", "other"],
     }),
+  "quarter-hour repair": async (database) => {
+    await database.insert(schema.requestUsageBuckets).values({
+      bucketStart: NOW,
+      apiKeyId: "key",
+      providerAccountId: "account",
+      provider: "claude",
+      endpoint: "messages",
+      requestCount: 1,
+      lastRequestAt: NOW,
+    });
+    await repairQuarterHours(database);
+  },
 };
+
+const USAGE_TABLE = /request_usage_buckets|usage_quarter_hours/u;
 
 // Turso bills every row a query walks, so a usage view that ignores its time
 // range costs the whole usage history each time it opens.
@@ -65,8 +80,8 @@ describe("usage views read only their time range", () => {
   test.each(Object.entries(views))("%s", async (_name, read) => {
     statements.length = 0;
     await read(database);
-    const usageQueries = statements.filter(({ sql }) =>
-      sql.includes('from "request_usage_buckets"')
+    const usageQueries = statements.filter(
+      ({ sql }) => USAGE_TABLE.test(sql) && !sql.includes("values")
     );
     expect(usageQueries).not.toBeEmpty();
 
@@ -77,7 +92,7 @@ describe("usage views read only their time range", () => {
       });
       const reads = plan.rows
         .map((row) => String(row.detail))
-        .filter((detail) => detail.includes("request_usage_buckets"));
+        .filter((detail) => USAGE_TABLE.test(detail));
       expect(reads).toEqual([
         expect.stringMatching(/^SEARCH .*bucket_start>\?/u),
       ]);

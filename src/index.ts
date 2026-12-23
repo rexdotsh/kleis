@@ -28,6 +28,7 @@ import {
 import { scheduleProviderAccountRefresh } from "./domain/providers/scheduled-refresh";
 import { gracefulShutdown } from "./http/graceful-shutdown";
 import { resolveRequestIdleTimeout } from "./http/utils/request-timeout";
+import { scheduleUsageRollups } from "./usage/usage-rollup-schedule";
 import { errorLogFields, logWarn } from "./utils/log";
 
 const QUOTA_WARMUP_DELAY_MS = 3000;
@@ -61,11 +62,13 @@ app.route("/", proxyRoutes);
 const accountSnapshots = createAccountSnapshotStore(db);
 const restoredAccounts = restoreProviderAccountSnapshots(db, accountSnapshots);
 const stopProviderAccountRefresh = scheduleProviderAccountRefresh(db);
+const stopUsageRollups = scheduleUsageRollups(db);
 
 gracefulShutdown.beforeExit(flushProxyUsage);
 gracefulShutdown.beforeExit(accountSnapshots.flush);
 gracefulShutdown.beforeExit(flushProxyFailureLogs);
 gracefulShutdown.beforeExit(stopProviderAccountRefresh);
+gracefulShutdown.beforeExit(stopUsageRollups);
 gracefulShutdown.install();
 
 setTimeout(() => {

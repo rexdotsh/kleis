@@ -33,6 +33,11 @@ export const CACHE_REPAID_GROUP_COLUMNS = [
   ...Object.values(CACHE_REPAID_COLUMNS.side),
 ] as const;
 
+export const DAY_MS = 86_400_000;
+
+export const toUtcDayStart = (timestampMs: number): number =>
+  timestampMs - (timestampMs % DAY_MS);
+
 export const toUsageBucketStart = (timestampMs: number): number =>
   timestampMs - (timestampMs % USAGE_BUCKET_MS);
 
@@ -95,7 +100,7 @@ export const selectUsageTotals = (table: UsageBucketsTable) => ({
   ...selectUsageLastRequestAtMax(table),
 });
 
-const selectCacheRepaidSums = Object.fromEntries(
+export const selectCacheRepaidSums = Object.fromEntries(
   CACHE_REPAID_GROUP_COLUMNS.map((column) => [
     column,
     sql<number>`sum(${requestUsageBuckets[column]})`,
