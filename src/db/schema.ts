@@ -289,6 +289,14 @@ export const usageQuarterHours = sqliteTable(
   ]
 );
 
+// The last usage batch each server process committed, so a batch sent again
+// after a lost response isn't counted twice.
+export const usageWriters = sqliteTable("usage_writers", {
+  id: text("id").primaryKey(),
+  sequence: integer("sequence", { mode: "number" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "number" }).notNull(),
+});
+
 const resetSpendStatuses = [
   "pending",
   "completed",

@@ -206,6 +206,48 @@ describe("usage buffer", () => {
     expect(await readQuarterHours(database)).toHaveLength(101);
   });
 
+  test("counts a batch once when its response is lost", async () => {
+    const { database, apiKeyId } = await openDatabase();
+    const client = clients[0];
+    if (!client) throw new Error("no client");
+    const batch = client.batch.bind(client);
+    let lostResponses = 0;
+    client.batch = async (statements, mode) => {
+      const results = await batch(statements, mode);
+      if (lostResponses > 0) {
+        lostResponses -= 1;
+        throw new Error("read ECONNRESET");
+      }
+      return results;
+    };
+    const buffers = [0, 1].map(() =>
+      createUsageBuffer(database, { flushIntervalMs: 60_000 })
+    );
+    const addToEach = () => {
+      for (const buffer of buffers) {
+        buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+      }
+    };
+    const flushEach = async () => {
+      for (const buffer of buffers) await buffer.flush();
+    };
+
+    addToEach();
+    await flushEach();
+    addToEach();
+    lostResponses = 4;
+    await flushEach();
+    addToEach();
+    await flushEach();
+    await flushEach();
+
+    expect(buffers.map((buffer) => buffer.pendingRows())).toEqual([0, 0]);
+    expect(await readBuckets(database)).toMatchObject([{ requestCount: 6 }]);
+    expect(await readQuarterHours(database)).toMatchObject([
+      { requestCount: 6 },
+    ]);
+  });
+
   test("drops buffered requests and late stream tokens only for permanently deleted keys", async () => {
     // Keep the in-memory database alive across the deletion transaction.
     const url = "file::memory:?cache=shared";

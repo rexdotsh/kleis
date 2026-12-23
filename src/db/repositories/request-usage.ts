@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, gte, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, gte, lt, sql } from "drizzle-orm";
 
 import type { ProxyEndpoint } from "../../providers/proxy-endpoints";
 import {
@@ -13,6 +13,7 @@ import {
   apiKeys,
   requestUsageBuckets,
   usageQuarterHours,
+  usageWriters,
   type Provider,
 } from "../schema";
 import {
@@ -174,7 +175,13 @@ export const buildTokenUsageRow = (
 
 type UsageTable = typeof requestUsageBuckets | typeof usageQuarterHours;
 
+// Names one batch of one writer. A batch must keep its rows and sequence every
+// time it is sent, and later batches need higher sequences.
+export type UsageBatchId = { writerId: string; sequence: number };
+
 const USAGE_UPSERT_BATCH_SIZE = 100;
+// Long after any writer would still be resending a batch.
+const WRITER_RETENTION_MS = 7 * 86_400_000;
 const excluded = (column: { name: string }) =>
   sql.raw(`excluded."${column.name}"`);
 const addExcluded = (column: { name: string }) =>
@@ -183,16 +190,23 @@ const addExcluded = (column: { name: string }) =>
 // Check existence inside the write: streams can finish after key deletion,
 // but rotated and revoked keys still own their usage. INSERT ... SELECT
 // expects values in table order, not the row builder's order.
-const rowsForExistingKeys = (
+const uncommittedRowsForExistingKeys = (
   table: UsageTable,
-  rows: readonly Record<string, unknown>[]
+  rows: readonly Record<string, unknown>[],
+  batch: UsageBatchId
 ) => {
   const fields = Object.entries(getTableColumns(table));
   const columns = fields.map(([, column]) => sql.identifier(column.name));
   const values = rows.map((row) => sql`${fields.map(([field]) => row[field])}`);
   return sql`
     with incoming ${columns} as (values ${sql.join(values, sql`, `)})
-    select * from incoming where api_key_id in (select ${apiKeys.id} from ${apiKeys})
+    select * from incoming
+    where api_key_id in (select ${apiKeys.id} from ${apiKeys})
+      and not exists (
+        select 1 from ${usageWriters}
+        where ${usageWriters.id} = ${batch.writerId}
+          and ${usageWriters.sequence} >= ${batch.sequence}
+      )
   `;
 };
 
@@ -201,12 +215,13 @@ const rowsForExistingKeys = (
 const upsertStatement = (
   database: Database,
   table: UsageTable,
-  rows: readonly Record<string, unknown>[]
+  rows: readonly Record<string, unknown>[],
+  batch: UsageBatchId
 ) => {
   const storedInputTotalTokens = sql`coalesce(${table.inputTotalTokens}, ${table.inputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens})`;
   return database
     .insert(table)
-    .select(rowsForExistingKeys(table, rows))
+    .select(uncommittedRowsForExistingKeys(table, rows, batch))
     .onConflictDoUpdate({
       target: [
         table.bucketStart,
@@ -249,9 +264,11 @@ const upsertStatement = (
     });
 };
 
+// Sending the same batch again adds nothing once it has been committed.
 export const upsertUsageRows = async (
   database: Database,
-  rows: readonly UsageBucketWrite[]
+  rows: readonly UsageBucketWrite[],
+  batch: UsageBatchId
 ): Promise<void> => {
   const minuteRows = rows.map((row) => ({
     ...row,
@@ -266,39 +283,71 @@ export const upsertUsageRows = async (
     ...row,
     bucketStart: toQuarterHourStart(row.bucketStart),
   }));
-  const statements = [];
+  const upserts = [];
   for (let start = 0; start < rows.length; start += USAGE_UPSERT_BATCH_SIZE) {
     const end = start + USAGE_UPSERT_BATCH_SIZE;
-    statements.push(
+    upserts.push(
       upsertStatement(
         database,
         requestUsageBuckets,
-        minuteRows.slice(start, end)
+        minuteRows.slice(start, end),
+        batch
       ),
       upsertStatement(
         database,
         usageQuarterHours,
-        quarterHourRows.slice(start, end)
+        quarterHourRows.slice(start, end),
+        batch
       )
     );
   }
-  // The buffer retries the whole flush, and the tables must never disagree,
-  // so every chunk commits together.
-  const [first, ...rest] = statements;
-  if (first) {
-    await database.batch([first, ...rest]);
+  const [first, ...rest] = upserts;
+  if (!first) {
+    return;
   }
+  const now = Date.now();
+  // Every chunk and the writer's sequence commit together: the tables must
+  // never disagree, and the sequence says whether all of it was written.
+  await database.batch([
+    first,
+    ...rest,
+    database
+      .insert(usageWriters)
+      .values({ id: batch.writerId, sequence: batch.sequence, updatedAt: now })
+      .onConflictDoUpdate({
+        target: usageWriters.id,
+        set: {
+          sequence: sql`max(${usageWriters.sequence}, excluded.sequence)`,
+          updatedAt: now,
+        },
+      }),
+    // A new writer clears out the ones that are gone.
+    ...(batch.sequence === 1
+      ? [
+          database
+            .delete(usageWriters)
+            .where(lt(usageWriters.updatedAt, now - WRITER_RETENTION_MS)),
+        ]
+      : []),
+  ]);
 };
+
+const singleBatch = (): UsageBatchId => ({
+  writerId: crypto.randomUUID(),
+  sequence: 1,
+});
 
 export const recordRequestUsage = (
   database: Database,
   input: RecordRequestUsageInput
-): Promise<void> => upsertUsageRows(database, [buildRequestUsageRow(input)]);
+): Promise<void> =>
+  upsertUsageRows(database, [buildRequestUsageRow(input)], singleBatch());
 
 export const recordTokenUsage = (
   database: Database,
   input: RecordTokenUsageInput
-): Promise<void> => upsertUsageRows(database, [buildTokenUsageRow(input)]);
+): Promise<void> =>
+  upsertUsageRows(database, [buildTokenUsageRow(input)], singleBatch());
 
 type ApiKeyUsageSummary = AveragedUsageTotals & {
   apiKeyId: string;
