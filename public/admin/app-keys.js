@@ -14,11 +14,9 @@ import {
   usageMapFromList,
 } from "./app-core.js";
 import {
-  renderKeyAccess,
   renderKeys,
   selectedAccountScopes,
   selectedProviderScopes,
-  syncScopedAccountAvailability,
 } from "./app-keys-render.js";
 import {
   dateInputValue,
@@ -154,8 +152,6 @@ function startEditKey(id) {
   state.expandedKeyId = id;
   state.editingKeyId = id;
   renderKeys();
-  renderKeyAccess("edit", key);
-  syncScopedAccountAvailability("edit");
   $("#edit-key-label")?.focus?.();
 }
 

@@ -74,11 +74,6 @@ const invalidScopedAccountProvidersBody = {
   message: "accountScopes must belong to providers allowed by providerScopes",
 } as const;
 
-const duplicateScopedAccountProvidersBody = {
-  error: "bad_request",
-  message: "accountScopes can include at most one account per provider",
-} as const;
-
 const normalizeProviderScopeList = (
   scopes: readonly Provider[] | null | undefined
 ): Provider[] | null => (scopes?.length ? Array.from(new Set(scopes)) : null);
@@ -94,14 +89,6 @@ const validateAccountScopes = async (input: {
   const accounts = await findProviderAccountsByIds(db, input.accountScopes);
   if (accounts.length !== input.accountScopes.length) {
     return invalidAccountScopesBody;
-  }
-
-  const seenProviders = new Set<Provider>();
-  for (const account of accounts) {
-    if (seenProviders.has(account.provider)) {
-      return duplicateScopedAccountProvidersBody;
-    }
-    seenProviders.add(account.provider);
   }
 
   if (

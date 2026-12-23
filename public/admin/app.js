@@ -271,14 +271,12 @@ $("#keys-list").addEventListener("click", (event) => {
 
 $("#keys-list").addEventListener("change", (event) => {
   const { target } = event;
-  if (!target.closest(".access")) return;
-  const mode = target.closest('[data-form="create-key"]') ? "create" : "edit";
-  const toggles =
-    mode === "create" ? ".key-scope-provider" : ".edit-key-scope-provider";
+  const access = target.closest(".access");
+  if (!access) return;
   if (
-    target.matches(toggles) &&
+    target.matches(".toggle") &&
     !target.checked &&
-    !target.closest(".access").querySelector(`${toggles}:checked`)
+    !access.querySelector(".toggle:checked")
   ) {
     target.checked = true;
     const note = target.closest(".access-row")?.querySelector(".access-note");
@@ -288,7 +286,7 @@ $("#keys-list").addEventListener("change", (event) => {
     }
     return;
   }
-  syncScopedAccountAvailability(mode);
+  syncScopedAccountAvailability(access);
 });
 
 for (const [listId, open] of [

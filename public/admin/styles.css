@@ -1132,6 +1132,10 @@ button.row {
 .t-key {
   grid-template-columns: minmax(0, 1.1fr) 152px minmax(0, 1fr) 120px 88px 24px;
 }
+.key-route {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .menu {
   position: fixed;
   z-index: 950;
@@ -1564,7 +1568,8 @@ input[type="checkbox"]:disabled {
   display: flex;
   gap: 8px;
   align-items: center;
-  color: var(--muted);
+  min-height: 32px;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
@@ -1680,30 +1685,40 @@ input[type="checkbox"]:disabled {
   display: grid;
   grid-template-columns: 104px minmax(0, 1fr) 132px;
   gap: 16px;
-  align-items: center;
+  align-items: start;
 }
 .access-provider {
   display: inline-flex;
   gap: 10px;
   align-items: center;
+  min-height: 32px;
   cursor: pointer;
 }
-.access-row.off .access-provider span {
+.access-accounts {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+  min-width: 0;
+  border: 0;
+}
+.access-provider:has(.toggle:not(:checked)),
+.access-accounts:disabled {
   color: var(--muted);
 }
-.access-row select:disabled {
-  opacity: 0.45;
+.access-accounts:disabled label {
+  cursor: not-allowed;
 }
 .access-note {
   font-size: 12px;
+  line-height: 32px;
   color: var(--muted);
-  white-space: nowrap;
 }
 .access-note.warn {
   color: var(--warn);
 }
-.access .scope-check {
+.access > .scope-check {
   font-size: 12px;
+  color: var(--muted);
 }
 input[type="checkbox"].toggle {
   display: block;
@@ -2128,6 +2143,14 @@ input[type="checkbox"].toggle:checked::after {
 }
 
 @media (max-width: 960px) {
+  .access-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0;
+  }
+  .access-accounts {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
   .shell {
     --gutter: 24px;
   }
@@ -2197,17 +2220,6 @@ input[type="checkbox"].toggle:checked::after {
   }
   .usage-table .thead {
     display: grid;
-  }
-  .access-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 8px;
-  }
-  .access-row select {
-    grid-row: 2;
-    grid-column: 1 / -1;
-  }
-  .access {
-    gap: 16px;
   }
   .shell {
     --gutter: 16px;
