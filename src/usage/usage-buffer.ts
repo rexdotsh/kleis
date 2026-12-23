@@ -1,5 +1,6 @@
 import type { Database } from "../db";
 import {
+  USAGE_BATCH_MAX_AGE_MS,
   type UsageBucketWrite,
   upsertUsageRows,
 } from "../db/repositories/request-usage";
@@ -49,7 +50,11 @@ const mergeInto = (target: UsageBucketWrite, row: UsageBucketWrite): void => {
   target.lastRequestAt = Math.max(target.lastRequestAt, row.lastRequestAt);
 };
 
-type UsageBatch = { sequence: number; rows: readonly UsageBucketWrite[] };
+type UsageBatch = {
+  sequence: number;
+  rows: readonly UsageBucketWrite[];
+  createdAt: number;
+};
 
 // Proxied requests add usage here instead of writing to Turso one request at a
 // time; rows for the same minute bucket merge and are written in one batch.
@@ -75,7 +80,7 @@ export const createUsageBuffer = (
     const rows = Array.from(pending.values());
     pending = new Map();
     lastSequence += 1;
-    return { sequence: lastSequence, rows };
+    return { sequence: lastSequence, rows, createdAt: Date.now() };
   };
 
   const writeAll = async (): Promise<void> => {
@@ -85,7 +90,12 @@ export const createUsageBuffer = (
         if (!inFlight) {
           return;
         }
-        const { sequence, rows } = inFlight;
+        const { sequence, rows, createdAt } = inFlight;
+        if (Date.now() - createdAt > USAGE_BATCH_MAX_AGE_MS) {
+          inFlight = null;
+          logError("usage_flush_expired", { rows: rows.length });
+          continue;
+        }
         await upsertUsageRows(database, rows, { writerId, sequence });
         inFlight = null;
       }

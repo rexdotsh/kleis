@@ -180,8 +180,10 @@ type UsageTable = typeof requestUsageBuckets | typeof usageQuarterHours;
 export type UsageBatchId = { writerId: string; sequence: number };
 
 const USAGE_UPSERT_BATCH_SIZE = 100;
-// Long after any writer would still be resending a batch.
-const WRITER_RETENTION_MS = 7 * 86_400_000;
+// A batch must not be resent when it is older than this. Its writer's row, which
+// tells whether it was committed, is kept for much longer.
+export const USAGE_BATCH_MAX_AGE_MS = 86_400_000;
+const WRITER_RETENTION_MS = 7 * USAGE_BATCH_MAX_AGE_MS;
 const excluded = (column: { name: string }) =>
   sql.raw(`excluded."${column.name}"`);
 const addExcluded = (column: { name: string }) =>
