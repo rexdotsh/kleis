@@ -590,13 +590,14 @@ type UpdateProviderAccountTokensInput = {
   expiresAt: number;
   accountId?: string | null;
   metadata?: ProviderAccountMetadata | null;
-  refreshLockToken?: string;
   expectedRefreshToken?: string;
   expectedAccountUserId?: string;
   lastRefreshStatus: "success" | "failed";
   now: number;
 };
 
+// With expectedRefreshToken, the write only lands while the account still holds
+// the refresh token these tokens replace, whoever holds the refresh lock.
 export const updateProviderAccountTokens = withInvalidation(
   async (
     database: Database,
@@ -625,12 +626,6 @@ export const updateProviderAccountTokens = withInvalidation(
 
     const whereClause = and(
       eq(providerAccounts.id, id),
-      ...(input.refreshLockToken
-        ? [
-            eq(providerAccounts.refreshLockToken, input.refreshLockToken),
-            gt(providerAccounts.refreshLockExpiresAt, Date.now()),
-          ]
-        : []),
       ...(input.expectedRefreshToken
         ? [eq(providerAccounts.refreshToken, input.expectedRefreshToken)]
         : []),
@@ -651,32 +646,35 @@ export const updateProviderAccountTokens = withInvalidation(
   }
 );
 
+// A failure is about the refresh token that was sent, so an account that holds
+// another one by now stays healthy.
 export const recordProviderAccountRefreshFailure = withInvalidation(
   async (
     database: Database,
-    id: string,
+    account: Pick<ProviderAccountRecord, "id" | "refreshToken">,
     now: number,
-    refreshLockToken?: string,
-    status?: string,
-    retryAt: number | null = null
+    refreshLockToken: string,
+    status: string,
+    retryAt: number | null
   ): Promise<void> => {
-    const whereClause = refreshLockToken
-      ? and(
-          eq(providerAccounts.id, id),
-          eq(providerAccounts.refreshLockToken, refreshLockToken),
-          gt(providerAccounts.refreshLockExpiresAt, Date.now())
-        )
-      : eq(providerAccounts.id, id);
-
     await database
       .update(providerAccounts)
       .set({
         lastRefreshAt: now,
-        lastRefreshStatus: status ?? "failed",
+        lastRefreshStatus: status,
         refreshRetryAt: retryAt,
         updatedAt: now,
       })
-      .where(whereClause);
+      .where(
+        and(
+          eq(providerAccounts.id, account.id),
+          account.refreshToken === null
+            ? isNull(providerAccounts.refreshToken)
+            : eq(providerAccounts.refreshToken, account.refreshToken),
+          eq(providerAccounts.refreshLockToken, refreshLockToken),
+          gt(providerAccounts.refreshLockExpiresAt, Date.now())
+        )
+      );
   }
 );
 
