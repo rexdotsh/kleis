@@ -540,6 +540,7 @@ const proxyRequest = async (
     ? rewriteUsageLimitResponse({
         response: attempt.response,
         provider: route.provider,
+        model: usageModel,
         accountLabel: account.label,
         liveLimits,
         errorPayload,
