@@ -212,3 +212,18 @@ test.each([
     });
   }
 );
+
+test("a transient failure doesn't clear another instance's reauthorize for the same tokens", async () => {
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    await database
+      .update(providerAccounts)
+      .set({ lastRefreshStatus: "reauthorize" });
+    return new Response("unavailable", { status: 503 });
+  }) as unknown as typeof fetch;
+
+  await expect(forceRefresh()).rejects.toThrow("HTTP 503");
+  await expect(forceRefresh()).rejects.toThrow("needs reauthorization");
+  expect(requests).toBe(1);
+});

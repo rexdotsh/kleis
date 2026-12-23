@@ -7,6 +7,7 @@ import {
   inArray,
   isNull,
   lte,
+  ne,
   or,
   sql,
 } from "drizzle-orm";
@@ -633,7 +634,8 @@ export const updateProviderAccountTokens = withInvalidation(
 );
 
 // Only lands on the tokens the refresh started from, so it can't mark an
-// account that already holds newer ones.
+// account that already holds newer ones. Once those tokens need
+// reauthorization, a later failure doesn't change that.
 export const recordProviderAccountRefreshFailure = withInvalidation(
   async (
     database: Database,
@@ -654,7 +656,11 @@ export const recordProviderAccountRefreshFailure = withInvalidation(
           eq(providerAccounts.accessToken, account.accessToken),
           account.refreshToken === null
             ? isNull(providerAccounts.refreshToken)
-            : eq(providerAccounts.refreshToken, account.refreshToken)
+            : eq(providerAccounts.refreshToken, account.refreshToken),
+          or(
+            isNull(providerAccounts.lastRefreshStatus),
+            ne(providerAccounts.lastRefreshStatus, "reauthorize")
+          )
         )
       );
   }
