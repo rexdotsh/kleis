@@ -3,8 +3,17 @@ import { constants as zlibConstants, zstdDecompressSync } from "node:zlib";
 import { encodeCodexRequestBody } from "../../src/providers/proxies/codex-request-compression";
 
 const MIB = 1024 * 1024;
-const encode = (body: string, signal = new AbortController().signal) =>
-  encodeCodexRequestBody(new Headers(), body, signal);
+const encode = (
+  body: string,
+  signal = new AbortController().signal,
+  readBodyText = () => body
+) =>
+  encodeCodexRequestBody({
+    headers: new Headers(),
+    originalText: body,
+    readBodyText,
+    signal,
+  });
 const decode = (frame: string | Uint8Array): string =>
   zstdDecompressSync(frame, {
     params: { [zlibConstants.ZSTD_d_windowLogMax]: 19 },
@@ -20,11 +29,17 @@ test("large bodies sent together each keep their own content within the zstd win
   }
 }, 30_000);
 
-test("requests cancelled before or during compression don't block later ones", async () => {
+test("requests cancelled while waiting are never serialized and don't block later ones", async () => {
   const body = "x".repeat(40 * MIB);
   const cancelled = Array.from({ length: 4 }, () => new AbortController());
+  let serialized = 0;
   const results = Promise.allSettled(
-    cancelled.map((controller) => encode(body, controller.signal))
+    cancelled.map((controller) =>
+      encode(body, controller.signal, () => {
+        serialized++;
+        return body;
+      })
+    )
   );
   for (const controller of cancelled) {
     controller.abort(new Error("client left"));
@@ -36,5 +51,6 @@ test("requests cancelled before or during compression don't block later ones", a
     "rejected",
     "rejected",
   ]);
+  expect(serialized).toBe(1);
   expect(decode(await encode("y".repeat(MIB)))).toBe("y".repeat(MIB));
 });

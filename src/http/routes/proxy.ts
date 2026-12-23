@@ -286,7 +286,6 @@ const proxyRequest = async (
   const usageModel = parsedModel.upstreamModel ?? "";
 
   let requestBodyJson = parsedRequestBody;
-  let requestBody = requestBodyText;
   if (
     parsedModel.rawModel &&
     parsedModel.upstreamModel &&
@@ -297,7 +296,6 @@ const proxyRequest = async (
       ...parsedRequestBody,
       model: parsedModel.upstreamModel,
     };
-    requestBody = JSON.stringify(requestBodyJson);
   }
 
   const promptCacheRequest = readPromptCacheRequest(route.provider, {
@@ -388,7 +386,7 @@ const proxyRequest = async (
             attemptAccount.metadata?.provider === "codex"
               ? attemptAccount.metadata
               : null,
-          bodyText: requestBody,
+          bodyText: requestBodyText,
           bodyJson: requestBodyJson,
           sessionId: codexUpstreamSessionId,
           promptCacheKey: codexPromptCacheKey,
@@ -425,11 +423,12 @@ const proxyRequest = async (
               readBooleanField(codexProxy.bodyJson, "stream") === true,
           });
         let body: string | Uint8Array<ArrayBuffer> | null =
-          await encodeCodexRequestBody(
-            attemptHeaders,
-            codexProxy.bodyText,
-            context.req.raw.signal
-          );
+          await encodeCodexRequestBody({
+            headers: attemptHeaders,
+            originalText: requestBodyText,
+            readBodyText: () => codexProxy.bodyText,
+            signal: context.req.raw.signal,
+          });
         const response = await send(body);
         if (
           typeof body === "string" ||
@@ -471,7 +470,7 @@ const proxyRequest = async (
         const claudeProxy = prepareClaudeProxyRequest({
           requestUrl,
           headers: attemptHeaders,
-          bodyText: requestBody,
+          bodyText: requestBodyText,
           bodyJson: requestBodyJson,
           accessToken: attemptAccount.accessToken,
           apiKeyId,

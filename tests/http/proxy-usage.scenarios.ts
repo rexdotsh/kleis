@@ -120,8 +120,9 @@ test("proxy authorization enforces credentials, provider and model scopes before
   authenticated.route("/", proxyRoutes);
   const original = globalThis.fetch;
   let forwarded = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (_input, init) => {
     forwarded++;
+    expect(JSON.parse(String(init?.body)).model).toBe("gpt-fake");
     return Response.json({ output: [] });
   }) as typeof fetch;
   try {
@@ -238,6 +239,7 @@ test("compressed bodies are decoded for validation and only large Codex bodies a
     });
   const small = codexBody("hi");
   const large = codexBody("x".repeat(2e6));
+  const padded = small + " ".repeat(3e5);
   const claude = JSON.stringify({ model: "claude-fake", messages: [] });
   const bodies: string[] = [];
   try {
@@ -248,6 +250,7 @@ test("compressed bodies are decoded for validation and only large Codex bodies a
       { path: "/openai/v1/responses", body: small, sent: "gzip", out: null },
       { path: "/anthropic/v1/messages", body: claude, sent: "zstd", out: null },
       { path: "/anthropic/v1/messages", body: claude, sent: null, out: null },
+      { path: "/openai/v1/responses", body: padded, sent: null, out: null },
     ]) {
       const response = await authenticated.request(entry.path, {
         method: "POST",

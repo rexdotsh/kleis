@@ -10,7 +10,7 @@ const CODEX_ZSTD_MIN_BODY_LENGTH = 256 * 1024;
 const CODEX_UNCOMPRESSED_MAX_BODY_BYTES = 1024 * 1024;
 
 // Bodies are compressed on worker threads two at a time, or alone above half
-// the byte budget. Waiting bodies aren't copied to bytes until their turn.
+// the byte budget. Waiting requests aren't serialized until their turn.
 const MAX_ACTIVE_BYTES = 64 * 1024 * 1024;
 const MIN_JOB_BYTES = MAX_ACTIVE_BYTES / 2;
 
@@ -54,42 +54,51 @@ const waitForTurn = (bytes: number, signal: AbortSignal): Promise<void> => {
   });
 };
 
-const compress = async (
-  bodyText: string,
+const runInTurn = async <T>(
+  estimatedBytes: number,
   signal: AbortSignal,
-  run: (bytes: Uint8Array) => Promise<Uint8Array>
-): Promise<Uint8Array<ArrayBuffer>> => {
+  run: () => Promise<T>
+): Promise<T> => {
   const bytes = Math.min(
-    Math.max(Buffer.byteLength(bodyText), MIN_JOB_BYTES),
+    Math.max(estimatedBytes, MIN_JOB_BYTES),
     MAX_ACTIVE_BYTES
   );
   await waitForTurn(bytes, signal);
   try {
-    const compressed = await run(new TextEncoder().encode(bodyText));
-    return compressed as Uint8Array<ArrayBuffer>;
+    return await run();
   } finally {
     activeBytes -= bytes;
     startWaitingJobs();
   }
 };
 
-export const encodeCodexRequestBody = async (
-  headers: Headers,
-  bodyText: string,
-  signal: AbortSignal
-): Promise<string | Uint8Array<ArrayBuffer>> => {
-  if (bodyText.length < CODEX_ZSTD_MIN_BODY_LENGTH) {
-    return bodyText;
+export const encodeCodexRequestBody = async (input: {
+  headers: Headers;
+  originalText: string;
+  readBodyText: () => string;
+  signal: AbortSignal;
+}): Promise<string | Uint8Array<ArrayBuffer>> => {
+  const { headers, originalText, readBodyText, signal } = input;
+  if (originalText.length < CODEX_ZSTD_MIN_BODY_LENGTH) {
+    const bodyText = readBodyText();
+    if (bodyText.length < CODEX_ZSTD_MIN_BODY_LENGTH) {
+      return bodyText;
+    }
   }
-  headers.set("content-encoding", "zstd");
-  // ChatGPT answers some frames with a window over 512 KiB with a bare
-  // {"detail":"Bad Request"}. https://github.com/openai/codex/issues/58569
-  return compress(bodyText, signal, (bytes) =>
-    zstdCompressAsync(bytes, {
+  return runInTurn(Buffer.byteLength(originalText), signal, async () => {
+    const bodyText = readBodyText();
+    if (bodyText.length < CODEX_ZSTD_MIN_BODY_LENGTH) {
+      return bodyText;
+    }
+    headers.set("content-encoding", "zstd");
+    const frame = await zstdCompressAsync(new TextEncoder().encode(bodyText), {
       chunkSize: OUTPUT_CHUNK_BYTES,
+      // ChatGPT answers some frames with a window over 512 KiB with a bare
+      // {"detail":"Bad Request"}. https://github.com/openai/codex/issues/58569
       params: { [zlibConstants.ZSTD_c_windowLog]: 19 },
-    })
-  );
+    });
+    return frame as Uint8Array<ArrayBuffer>;
+  });
 };
 
 export const encodeCodexFallbackRequestBody = async (
@@ -97,12 +106,16 @@ export const encodeCodexFallbackRequestBody = async (
   bodyText: string,
   signal: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> => {
-  if (Buffer.byteLength(bodyText) <= CODEX_UNCOMPRESSED_MAX_BODY_BYTES) {
+  const bodyBytes = Buffer.byteLength(bodyText);
+  if (bodyBytes <= CODEX_UNCOMPRESSED_MAX_BODY_BYTES) {
     headers.delete("content-encoding");
     return new TextEncoder().encode(bodyText);
   }
   headers.set("content-encoding", "gzip");
-  return compress(bodyText, signal, (bytes) =>
-    gzipAsync(bytes, { chunkSize: OUTPUT_CHUNK_BYTES })
-  );
+  return runInTurn(bodyBytes, signal, async () => {
+    const compressed = await gzipAsync(new TextEncoder().encode(bodyText), {
+      chunkSize: OUTPUT_CHUNK_BYTES,
+    });
+    return compressed as Uint8Array<ArrayBuffer>;
+  });
 };

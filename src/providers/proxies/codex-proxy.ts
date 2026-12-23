@@ -338,7 +338,8 @@ export const prepareCodexProxyRequest = (
         ? CODEX_COMPACTION_ENDPOINT
         : CODEX_RESPONSE_ENDPOINT,
     bodyJson,
-    // Requests sent over WebSocket never read this.
+    // Serialized on first read: WebSocket requests never need it, and large
+    // HTTP requests wait for their turn to be compressed.
     get bodyText(): string {
       bodyText ??= bodyJson ? JSON.stringify(bodyJson) : input.bodyText;
       return bodyText;
