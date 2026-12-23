@@ -4,11 +4,12 @@ import {
   claudeWindowScope,
   limitAppliesToModel,
 } from "../account-tracking/limit-scope";
+import type { LiveLimits } from "../account-tracking/live-limits";
+import { requiresClaudeExtraUsage } from "../claude-extra-usage";
 import {
-  CLAUDE_WINDOW_HEADERS,
-  type LiveLimits,
-} from "../account-tracking/live-limits";
-import { createProxyResponseHeaders } from "./response";
+  createProxyResponseHeaders,
+  passthroughProxyResponse,
+} from "./response";
 import { readUpstreamErrorFields } from "./upstream-error";
 
 export type LimitResponseMode = "wait" | "fail";
@@ -74,30 +75,22 @@ const exhaustedResets = (
     const windows = limits?.provider === "claude" ? limits.windows : {};
     let unifiedReset = hints.unifiedReset;
     const resets: number[] = [];
-    let claimFull = false;
-    for (const [key, name] of Object.entries(CLAUDE_WINDOW_HEADERS)) {
-      // Cached percentages round near-full fractions up to 100%.
-      const fraction = headers.get(
-        `anthropic-ratelimit-unified-${name}-utilization`
-      );
-      const full = (nonnegativeNumber(fraction) ?? 0) >= 1;
-      if (key === claim) {
-        claimFull = full;
-        continue;
-      }
-      const at = futureTimestamp(Date.parse(windows[key]?.resetsAt ?? ""), now);
+    for (const [key, window] of Object.entries(windows)) {
+      if (key === claim) continue;
+      const at = futureTimestamp(Date.parse(window.resetsAt ?? ""), now);
       if (at === null) continue;
-      if (full && applies(key)) resets.push(at);
+      if ((window.utilization ?? 0) >= 100 && applies(key)) resets.push(at);
       else if (at === unifiedReset) {
         // A unified hint can repeat a window that doesn't block this model.
         unifiedReset = null;
       }
     }
     // A rejected claim is itself evidence of exhaustion, even without a reading.
-    const claimBlocks = (rejected || claimFull) && applies(claim);
-    const claimedAt = windows[claim]?.resetsAt;
+    const { utilization, resetsAt } = windows[claim] ?? {};
+    const claimBlocks =
+      (rejected || (utilization ?? 0) >= 100) && applies(claim);
     const claimedReset = claimBlocks
-      ? futureTimestamp(claimedAt ? Date.parse(claimedAt) : unifiedReset, now)
+      ? futureTimestamp(resetsAt ? Date.parse(resetsAt) : unifiedReset, now)
       : null;
     if (!rejected && claimedReset === null) return [];
     if (claimedReset !== null) resets.push(claimedReset);
@@ -145,11 +138,11 @@ const exhaustedResets = (
   return resets;
 };
 
-const withoutRetryHeaders = (source: HeadersInit): Headers => {
-  const headers = createProxyResponseHeaders(source);
-  headers.delete("retry-after");
-  headers.delete("retry-after-ms");
-  return headers;
+const clearRetryHeaders = (headers: Headers): void => {
+  const retryHeaders = [...headers.keys()].filter((name) =>
+    name.includes("retry")
+  );
+  for (const name of retryHeaders) headers.delete(name);
 };
 
 const formatResetTime = (reset: number, now: number): string => {
@@ -212,11 +205,8 @@ export const createUsageLimitResponse = (input: {
             ...fields,
           },
         };
-  const headers = withoutRetryHeaders(input.headers ?? {});
-  const retryHeaders = [...headers.keys()].filter((name) =>
-    name.includes("retry")
-  );
-  for (const name of retryHeaders) headers.delete(name);
+  const headers = createProxyResponseHeaders(input.headers ?? {});
+  clearRetryHeaders(headers);
   let retryAt = reset;
   if (!fail && retryAt === null && input.provider === "claude") {
     // Back off even on a bare rejection without inventing a model reset.
@@ -244,6 +234,15 @@ export const rewriteUsageLimitResponse = (input: {
   mode?: LimitResponseMode;
 }): Response | null => {
   if (input.response.status !== 429) return null;
+  if (
+    input.provider === "claude" &&
+    requiresClaudeExtraUsage(input.response.headers, input.errorPayload)
+  ) {
+    const response = passthroughProxyResponse(input.response);
+    clearRetryHeaders(response.headers);
+    response.headers.set("x-should-retry", "false");
+    return response;
+  }
   const payload = isObjectRecord(input.errorPayload)
     ? input.errorPayload
     : null;
@@ -279,11 +278,10 @@ export const rewriteUsageLimitResponse = (input: {
     if (input.mode !== "fail") return null;
     const retryAt = retryReset(input.response.headers, input.now);
     if (retryAt === null || retryAt - input.now <= 60_000) return null;
-    return new Response(input.response.body, {
-      status: input.response.status,
-      statusText: input.response.statusText,
-      headers: withoutRetryHeaders(input.response.headers),
-    });
+    const response = passthroughProxyResponse(input.response);
+    response.headers.delete("retry-after");
+    response.headers.delete("retry-after-ms");
+    return response;
   }
   // Retry hints can describe throttling rather than the exhausted usage window.
   const resetsAt = latestReset(resets) ?? (bodyLimited ? bodyReset : null);

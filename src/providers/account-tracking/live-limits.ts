@@ -1,3 +1,4 @@
+import { requiresClaudeExtraUsage } from "../claude-extra-usage";
 import type { ClaudeSubscriptionUsage } from "./claude";
 import type { CodexRateLimitWindow, CodexUsageStatus } from "./codex";
 import { readBoolean, readNumber, readObject, readString } from "./decode";
@@ -61,33 +62,44 @@ const readHeaderBoolean = (value: string | null): boolean | null => {
 };
 
 export const readClaudeLiveLimits = (
-  headers: Headers
+  headers: Headers,
+  rateLimitError?: unknown
 ): ClaudeLiveLimits | null => {
   const header = (name: string) =>
     headers.get(`anthropic-ratelimit-unified-${name}`);
+  const resetAt = (name: string) => {
+    const seconds = readHeaderNumber(header(name));
+    return seconds === undefined ? null : new Date(seconds * 1000).toJSON();
+  };
   const windows: ClaudeLiveLimits["windows"] = {};
   for (const [key, name] of Object.entries(CLAUDE_WINDOW_HEADERS)) {
-    // A 0–1 fraction; the usage endpoint reports percent.
+    // Keep sub-100% readings below the exhaustion threshold.
     const fraction = readHeaderNumber(header(`${name}-utilization`));
-    const reset = readHeaderNumber(header(`${name}-reset`));
+    const resetsAt = resetAt(`${name}-reset`);
+    if (fraction === undefined && !resetsAt) continue;
     const window: ClaudeWindowReading = {};
-    if (fraction !== undefined) {
-      window.utilization = Math.round(fraction * 10_000) / 100;
-    }
-    if (reset !== undefined) {
-      window.resetsAt = new Date(reset * 1000).toISOString();
-    }
-    if (Object.keys(window).length) {
-      windows[key] = window;
-    }
+    if (fraction !== undefined) window.utilization = fraction * 100;
+    if (resetsAt) window.resetsAt = resetsAt;
+    windows[key] = window;
   }
-  // A rejected request means the window that decided it is used up.
+  // A paid-feature refusal can carry a rejected claim even with quota left.
   const claim = header("representative-claim")?.trim() ?? "";
-  if (header("status") === "rejected" && isClaudeWindowKey(claim)) {
-    windows[claim] = {
-      ...windows[claim],
-      utilization: Math.max(windows[claim]?.utilization ?? 0, 100),
-    };
+  if (
+    header("status") === "rejected" &&
+    isClaudeWindowKey(claim) &&
+    !requiresClaudeExtraUsage(headers, rateLimitError)
+  ) {
+    const window = windows[claim] ?? {};
+    window.utilization = Math.max(window.utilization ?? 0, 100);
+    // The unified hint can repeat an unrelated window's reset.
+    const unified = !window.resetsAt && resetAt("reset");
+    if (
+      unified &&
+      !Object.values(windows).some((other) => other.resetsAt === unified)
+    ) {
+      window.resetsAt = unified;
+    }
+    windows[claim] = window;
   }
   return Object.keys(windows).length ? { provider: "claude", windows } : null;
 };
