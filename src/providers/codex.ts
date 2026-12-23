@@ -240,6 +240,30 @@ const requestDeviceAuthorization = async (): Promise<{
   };
 };
 
+// Null when the connection fails, including while the body arrives.
+const requestDeviceToken = async (input: {
+  deviceAuthId: string;
+  userCode: string;
+}): Promise<Response | null> => {
+  try {
+    const response = await fetch(CODEX_DEVICE_TOKEN_URL, {
+      method: "POST",
+      headers: codexAuthHeaders("application/json"),
+      body: JSON.stringify({
+        device_auth_id: input.deviceAuthId,
+        user_code: input.userCode,
+      }),
+      signal: AbortSignal.timeout(CODEX_SIGN_IN_TIMEOUT_MS),
+    });
+    return new Response(await response.arrayBuffer(), {
+      status: response.status,
+      headers: response.headers,
+    });
+  } catch {
+    return null;
+  }
+};
+
 // A dropped connection or an upstream outage only delays the next poll, since
 // the code stays valid until it expires.
 const pollDeviceAuthorizationCode = async (input: {
@@ -252,15 +276,7 @@ const pollDeviceAuthorizationCode = async (input: {
   let intervalMs = input.intervalMs;
   while (Date.now() < input.expiresAt) {
     await input.beforePoll?.();
-    const response = await fetch(CODEX_DEVICE_TOKEN_URL, {
-      method: "POST",
-      headers: codexAuthHeaders("application/json"),
-      body: JSON.stringify({
-        device_auth_id: input.deviceAuthId,
-        user_code: input.userCode,
-      }),
-      signal: AbortSignal.timeout(CODEX_SIGN_IN_TIMEOUT_MS),
-    }).catch(() => null);
+    const response = await requestDeviceToken(input);
 
     if (response?.ok) {
       const body = (await readResponseJson(

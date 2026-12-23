@@ -801,6 +801,14 @@ test("a device sign-in outlasts dropped connections and OpenAI errors", async ()
   const answers = [
     () => Promise.reject(new Error("ECONNRESET")),
     () => new Response(null, { status: 503 }),
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new Error("ECONNRESET"));
+          },
+        })
+      ),
     () => new Response(null, { status: 403 }),
   ];
   const calls = mockCodexSignIn(() => (answers.shift() ?? approved)());
@@ -815,7 +823,7 @@ test("a device sign-in outlasts dropped connections and OpenAI errors", async ()
   } finally {
     timer.mockRestore();
   }
-  expect(calls).toEqual({ codes: 1, polls: 4 });
+  expect(calls).toEqual({ codes: 1, polls: 5 });
 });
 
 test("a link only works on the page for its own purpose", async () => {
