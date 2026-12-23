@@ -1,4 +1,12 @@
-import { and, getTableColumns, gte, lt, sql, type SQL } from "drizzle-orm";
+import {
+  and,
+  getTableColumns,
+  gte,
+  lt,
+  notInArray,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 
 import type { Database } from "../index";
@@ -38,7 +46,6 @@ const findMissingMinute = async (
   return missing?.bucketStart ?? null;
 };
 
-// Usage left behind by permanently deleted keys has no quarter hours.
 const minutesByQuarterHour = (start: number, end: number): SQL => {
   const minutes = requestUsageBuckets;
   // libSQL binds the bucket size as a REAL, so division needs an explicit
@@ -68,7 +75,6 @@ const minutesByQuarterHour = (start: number, end: number): SQL => {
     )}
     from ${minutes}
     where ${minutes.bucketStart} >= ${start} and ${minutes.bucketStart} < ${end}
-      and ${minutes.apiKeyId} in (select ${apiKeys.id} from ${apiKeys})
     group by ${quarterHour}, ${groupByUnindexed(minutes.apiKeyId)},
       ${groupByUnindexed(minutes.providerAccountId)},
       ${minutes.provider}, ${minutes.endpoint}, ${minutes.model}
@@ -96,6 +102,20 @@ export const repairQuarterHours = async (
     const start = toQuarterHourStart(missing);
     const end = toUtcDayStart(missing) + DAY_MS;
     await database.batch([
+      // Late streams of permanently deleted keys used to leave minutes behind.
+      // A key is saved before its first request, so this never hits a new one.
+      database
+        .delete(requestUsageBuckets)
+        .where(
+          and(
+            gte(requestUsageBuckets.bucketStart, start),
+            lt(requestUsageBuckets.bucketStart, end),
+            notInArray(
+              requestUsageBuckets.apiKeyId,
+              database.select({ id: apiKeys.id }).from(apiKeys)
+            )
+          )
+        ),
       database
         .delete(usageQuarterHours)
         .where(

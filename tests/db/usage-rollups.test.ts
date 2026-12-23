@@ -80,7 +80,6 @@ describe("quarter-hour repair", () => {
       minute(start + 14 * MINUTE_MS, 1, "claude-sonnet"),
       minute(start + 15 * MINUTE_MS, 2),
       minute(NOW, 3),
-      { ...minute(NOW, 3), apiKeyId: "deleted-key" },
     ]);
     await database
       .insert(usageQuarterHours)
@@ -103,6 +102,18 @@ describe("quarter-hour repair", () => {
       { bucketStart: NOW, requestCount: 1, totalTokens: 14 },
     ]);
     expect(await repairQuarterHours(database)).toEqual({ days: 0 });
+  });
+
+  test("deletes minutes left behind by a deleted key", async () => {
+    await database
+      .insert(requestUsageBuckets)
+      .values([minute(NOW, 1), { ...minute(NOW, 7), apiKeyId: "deleted-key" }]);
+
+    await repairQuarterHours(database);
+    expect(await database.select().from(requestUsageBuckets)).toMatchObject([
+      { apiKeyId: "key" },
+    ]);
+    expect(await readQuarterHours()).toMatchObject([{ apiKeyId: "key" }]);
   });
 
   test("continues after an interruption", async () => {
