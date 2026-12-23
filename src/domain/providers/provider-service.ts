@@ -49,7 +49,8 @@ const CODEX_EARLY_REFRESH_MS = 5 * 60_000;
 const CODEX_EARLY_REFRESH_MIN_LIFETIME_MS = 2 * CODEX_EARLY_REFRESH_MS;
 const REFRESH_RETRY_MIN_MS = 60_000;
 const REFRESH_RETRY_MAX_MS = 30 * 60_000;
-const TOKEN_SAVE_ATTEMPT_TIMEOUT_MS = 5000;
+// For queries made while holding the refresh lock.
+const LOCKED_QUERY_TIMEOUT_MS = 5000;
 const TOKEN_SAVE_RETRY_MIN_MS = 250;
 const TOKEN_SAVE_RETRY_MAX_MS = 5000;
 const TOKEN_SAVE_GIVE_UP_MS = 10 * 60_000;
@@ -172,6 +173,9 @@ const unlessAborted = <T>(
   });
 };
 
+const withQueryTimeout = <T>(query: Promise<T>): Promise<T> =>
+  unlessAborted(query, AbortSignal.timeout(LOCKED_QUERY_TIMEOUT_MS));
+
 type RefreshedTokens = Pick<
   ProviderAccountRecord,
   | "accessToken"
@@ -249,14 +253,8 @@ const saveUntilConfirmed = async (
     throw new Error("Provider account changed while saving its tokens");
   };
 
-  const attemptInTime = () =>
-    unlessAborted(
-      attempt(),
-      AbortSignal.timeout(TOKEN_SAVE_ATTEMPT_TIMEOUT_MS)
-    );
-
   try {
-    return await attemptInTime();
+    return await withQueryTimeout(attempt());
   } catch (error) {
     if (isRejectedWrite(error)) {
       throw error;
@@ -275,7 +273,7 @@ const saveUntilConfirmed = async (
       await sleep(delay);
       delay = Math.min(delay * 2, TOKEN_SAVE_RETRY_MAX_MS);
       try {
-        const saved = await attemptInTime();
+        const saved = await withQueryTimeout(attempt());
         logInfo("provider_token_save_recovered", {
           ...logFields,
           elapsedMs: Date.now() - startedAt,
@@ -417,7 +415,9 @@ const runRefreshWithLock = async (
   onUsable: (account: ProviderAccountRecord) => void
 ): Promise<ProviderAccountRecord | null> => {
   try {
-    const account = await findProviderAccountById(database, accountId);
+    const account = await withQueryTimeout(
+      findProviderAccountById(database, accountId)
+    );
     if (!account) {
       return null;
     }
@@ -569,14 +569,16 @@ const runRefreshWithLock = async (
         elapsedMs: Date.now() - refreshNow,
         ...errorLogFields(error),
       });
-      await recordProviderAccountRefreshFailure(database, account, {
-        status,
-        retryAt:
-          status === "reauthorize"
-            ? null
-            : nextRefreshRetryAt(account, error, refreshNow),
-        now: refreshNow,
-      }).catch((recordError: unknown) => {
+      await withQueryTimeout(
+        recordProviderAccountRefreshFailure(database, account, {
+          status,
+          retryAt:
+            status === "reauthorize"
+              ? null
+              : nextRefreshRetryAt(account, error, refreshNow),
+          now: refreshNow,
+        })
+      ).catch((recordError: unknown) => {
         logWarn("provider_refresh_failure_not_recorded", {
           provider: account.provider,
           providerAccountId: account.id,
@@ -584,9 +586,9 @@ const runRefreshWithLock = async (
         });
       });
       // Upstream also refuses a refresh token another process already used.
-      const current = await findProviderAccountById(database, account.id).catch(
-        () => null
-      );
+      const current = await withQueryTimeout(
+        findProviderAccountById(database, account.id)
+      ).catch(() => null);
       if (current && isNewerUnexpiredCredential(current, account.accessToken)) {
         return current;
       }
@@ -595,11 +597,13 @@ const runRefreshWithLock = async (
       stopRefreshLockHeartbeat();
     }
   } finally {
-    await releaseProviderAccountRefreshLock(
-      database,
-      accountId,
-      lockToken,
-      Date.now()
+    await withQueryTimeout(
+      releaseProviderAccountRefreshLock(
+        database,
+        accountId,
+        lockToken,
+        Date.now()
+      )
     ).catch(() => undefined);
   }
 };

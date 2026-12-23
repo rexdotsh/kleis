@@ -247,6 +247,28 @@ test("a transient failure doesn't clear another instance's reauthorize for the s
   expect(requests).toBe(1);
 });
 
+test("a stalled database doesn't hold up a refresh that gave up", async () => {
+  onTokenWrite((_commit, attempt) =>
+    attempt === 1
+      ? Promise.resolve(false)
+      : Promise.reject(new LibsqlError("rejected", "SQLITE_CONSTRAINT"))
+  );
+  await forceRefresh();
+  const execute = client.execute.bind(client) as (
+    statement: unknown
+  ) => ReturnType<typeof client.execute>;
+  client.execute = ((statement: { sql: string; args: unknown[] }) =>
+    statement.sql.startsWith("update") && !statement.args.includes("new-access")
+      ? new Promise(() => undefined)
+      : execute(statement)) as typeof client.execute;
+
+  await Bun.sleep(1000);
+  expect(
+    await getRoutableProviderAccount(database, "codex", Date.now())
+  ).toMatchObject({ accessToken: "old-access" });
+  await settleProviderAccountRefreshes();
+}, 15_000);
+
 const signedIn = () => ({
   ...identity,
   accessToken: "signed-in-access",

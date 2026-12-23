@@ -3,6 +3,10 @@ import { errorLogFields, logError, logInfo, logWarn } from "../utils/log";
 // Longer than Caddy's 2s health-check interval.
 const DRAIN_GRACE_MS = 6000;
 const DRAIN_TIMEOUT_MS = 14 * 60 * 1000;
+// Time the exit hooks have even after a full drain. With the defaults the
+// process exits 6s before Docker kills it (stop_grace_period in
+// docker-compose.deploy.yml).
+const EXIT_HOOKS_MIN_MS = 45_000;
 const EXIT_FLUSH_DELAY_MS = 3000;
 const DRAIN_POLL_MS = 100;
 
@@ -62,14 +66,25 @@ export const createGracefulShutdown = () => {
         }
         const graceMs = readDurationMs("DRAIN_GRACE_MS", DRAIN_GRACE_MS);
         const timeoutMs = readDurationMs("DRAIN_TIMEOUT_MS", DRAIN_TIMEOUT_MS);
+        const hooksDeadline =
+          Date.now() + graceMs + timeoutMs + EXIT_HOOKS_MIN_MS;
         logInfo("server_draining", { graceMs, timeoutMs });
         const outcome = await drain({ graceMs, timeoutMs });
         const log = outcome === "drained" ? logInfo : logWarn;
         log("server_drained", { outcome });
-        for (const hook of beforeExitHooks) {
-          await hook().catch((error: unknown) => {
-            logError("server_exit_hook_failed", errorLogFields(error));
-          });
+        const hooks = Promise.all(
+          beforeExitHooks.map(async (hook) => {
+            await hook().catch((error: unknown) => {
+              logError("server_exit_hook_failed", errorLogFields(error));
+            });
+          })
+        );
+        const finished = await Promise.race([
+          hooks.then(() => true),
+          Bun.sleep(hooksDeadline - Date.now()).then(() => false),
+        ]);
+        if (!finished) {
+          logError("server_exit_hooks_timed_out");
         }
         await Bun.sleep(EXIT_FLUSH_DELAY_MS);
         process.exit(0);
