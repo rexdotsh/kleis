@@ -8,10 +8,11 @@ import { createApiKey } from "../../src/db/repositories/api-keys";
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
 import {
   getApiKeyUsageDetail,
-  listApiKeyUsageSummaries,
   recordRequestUsage,
   recordTokenUsage,
+  summarizeApiKeyUsage,
 } from "../../src/db/repositories/request-usage";
+import { listUsageGroups } from "../../src/db/repositories/usage-shared";
 import { requestUsageBuckets } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 
@@ -82,7 +83,9 @@ describe("request usage token accounting", () => {
       },
     });
 
-    const summaries = await listApiKeyUsageSummaries(database, now - 60_000);
+    const summaries = summarizeApiKeyUsage(
+      await listUsageGroups(database, now - 60_000)
+    );
     const rich = summaries.find((summary) => summary.apiKeyId === richKey);
     const legacy = summaries.find((summary) => summary.apiKeyId === legacyKey);
 

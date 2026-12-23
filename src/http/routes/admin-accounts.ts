@@ -34,11 +34,7 @@ import {
   listProviderAccountsWithReauthLinks,
   revokeReauthLink,
 } from "../../db/repositories/reauth-links";
-import { listProviderAccountDailyTokens } from "../../db/repositories/account-daily-tokens";
-import {
-  getProviderAccountUsageDetail,
-  listProviderAccountUsageSummaries,
-} from "../../db/repositories/account-usage";
+import { summarizeProviderAccountUsage } from "../../db/repositories/account-usage";
 import {
   deleteProviderAccount,
   findProviderAccountById,
@@ -59,6 +55,11 @@ import {
   type ProviderAccountMetadata,
 } from "../../providers/metadata";
 import { readCodexAccessTokenUserId } from "../../providers/codex";
+import {
+  readProviderAccountDailyTokens,
+  readProviderAccountUsageDetail,
+  readUsageGroups,
+} from "../../usage/usage-cache";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
 import { resolveUsageWindow, usageWindowQuerySchema } from "./usage-window";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
@@ -268,7 +269,9 @@ export const adminAccountsRoutes = new Hono()
       const query = context.req.valid("query");
       const { windowMs, now, since } = resolveUsageWindow(query.windowMs);
 
-      const usage = await listProviderAccountUsageSummaries(db, since);
+      const usage = summarizeProviderAccountUsage(
+        await readUsageGroups(db, since)
+      );
 
       return context.json({
         windowMs,
@@ -284,7 +287,7 @@ export const adminAccountsRoutes = new Hono()
     async (context) => {
       const { days, ids, provider } = context.req.valid("query");
       const now = Date.now();
-      const accounts = await listProviderAccountDailyTokens(db, {
+      const accounts = await readProviderAccountDailyTokens(db, {
         days,
         now,
         ...(ids ? { accountIds: ids } : {}),
@@ -301,7 +304,7 @@ export const adminAccountsRoutes = new Hono()
       const { id } = context.req.valid("param");
       const { days } = context.req.valid("query");
       const now = Date.now();
-      const [account] = await listProviderAccountDailyTokens(db, {
+      const [account] = await readProviderAccountDailyTokens(db, {
         days,
         now,
         accountIds: [id],
@@ -392,7 +395,7 @@ export const adminAccountsRoutes = new Hono()
       const query = context.req.valid("query");
       const { windowMs, now, since } = resolveUsageWindow(query.windowMs);
 
-      const detail = await getProviderAccountUsageDetail(db, id, since);
+      const detail = await readProviderAccountUsageDetail(db, id, since);
       if (!detail) {
         return context.json(accountNotFoundBody, 404);
       }

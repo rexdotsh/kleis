@@ -1,10 +1,10 @@
 // Turso is a network round trip away, so the proxy caches the two lookups it
-// makes on every request. Any write through the repositories bumps the
+// makes on every request, and the admin its usage views. Any write through the repositories bumps the
 // generation, which invalidates every cached entry in this process; the TTL
 // bounds staleness for writes made by another process (blue/green overlap).
 let generation = 0;
 
-const MAX_ENTRIES = 1000;
+const DEFAULT_MAX_ENTRIES = 1000;
 
 type Entry<V> = { value: V; expiresAt: number; generation: number };
 
@@ -14,7 +14,10 @@ export const invalidateLookupCaches = (): void => {
 
 export const lookupCacheGeneration = (): number => generation;
 
-export const createLookupCache = <V>(ttlMs: number) => {
+export const createLookupCache = <V>(
+  ttlMs: number,
+  maxEntries = DEFAULT_MAX_ENTRIES
+) => {
   const entriesByDatabase = new WeakMap<object, Map<string, Entry<V>>>();
   const pendingByDatabase = new WeakMap<object, Map<string, Promise<V>>>();
 
@@ -53,7 +56,7 @@ export const createLookupCache = <V>(ttlMs: number) => {
       const loading = load()
         .then((value) => {
           if (loadGeneration === generation) {
-            if (entries.size >= MAX_ENTRIES) {
+            if (entries.size >= maxEntries) {
               entries.clear();
             }
             entries.set(key, {

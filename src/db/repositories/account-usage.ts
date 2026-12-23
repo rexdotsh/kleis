@@ -6,7 +6,6 @@ import { providerAccounts, requestUsageBuckets } from "../schema";
 import {
   byRequestsThenRecency,
   groupUsageBy,
-  listUsageGroups,
   summarizeEndpoints,
   summarizeModels,
   summarizeUsageBy,
@@ -15,6 +14,7 @@ import {
   usageGroupsQuery,
   type AveragedUsageTotals,
   type UsageEndpointBreakdown,
+  type UsageGroup,
   type UsageModelBreakdown,
   type UsageProviderSummary,
 } from "./usage-shared";
@@ -24,17 +24,12 @@ type ProviderAccountUsageSummary = AveragedUsageTotals & {
   providers: UsageProviderSummary[];
 };
 
-export const listProviderAccountUsageSummaries = async (
-  database: Database,
-  sinceMs: number
-): Promise<ProviderAccountUsageSummary[]> =>
-  summarizeUsageBy(
-    await listUsageGroups(database, sinceMs),
-    "providerAccountId"
-  ).map(({ groupKey, ...usage }) => ({
-    providerAccountId: groupKey,
-    ...usage,
-  }));
+export const summarizeProviderAccountUsage = (
+  groups: readonly UsageGroup[]
+): ProviderAccountUsageSummary[] =>
+  summarizeUsageBy(groups, "providerAccountId").map(
+    ({ groupKey, ...usage }) => ({ providerAccountId: groupKey, ...usage })
+  );
 
 type ProviderAccountUsageDetail = {
   providerAccountId: string;

@@ -15,7 +15,6 @@ import {
   CACHE_REPAID_COLUMNS,
   CACHE_REPAID_GROUP_COLUMNS,
   groupUsageBy,
-  listUsageGroups,
   summarizeEndpoints,
   summarizeModels,
   summarizeUsageBy,
@@ -25,6 +24,7 @@ import {
   type AveragedUsageTotals,
   type CacheRepaidColumn,
   type UsageEndpointBreakdown,
+  type UsageGroup,
   type UsageModelBreakdown,
   type UsageProviderSummary,
 } from "./usage-shared";
@@ -266,13 +266,13 @@ type ApiKeyUsageSummary = AveragedUsageTotals & {
   providers: UsageProviderSummary[];
 };
 
-export const listApiKeyUsageSummaries = async (
-  database: Database,
-  sinceMs: number
-): Promise<ApiKeyUsageSummary[]> =>
-  summarizeUsageBy(await listUsageGroups(database, sinceMs), "apiKeyId").map(
-    ({ groupKey, ...usage }) => ({ apiKeyId: groupKey, ...usage })
-  );
+export const summarizeApiKeyUsage = (
+  groups: readonly UsageGroup[]
+): ApiKeyUsageSummary[] =>
+  summarizeUsageBy(groups, "apiKeyId").map(({ groupKey, ...usage }) => ({
+    apiKeyId: groupKey,
+    ...usage,
+  }));
 
 type ApiKeyUsageDetail = {
   apiKeyId: string;
