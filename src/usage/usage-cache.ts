@@ -39,6 +39,7 @@ export const readUsageGroups = cacheUsage(
 export const readDashboardUsage = cacheUsage(
   (sinceMs: number, windowMs: number) => [
     toUsageBucketStart(sinceMs),
+    toUsageBucketStart(sinceMs - windowMs),
     windowMs,
   ],
   getDashboardUsage

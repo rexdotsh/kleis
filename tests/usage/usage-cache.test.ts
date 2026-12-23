@@ -20,6 +20,7 @@ import { recordRequestUsage } from "../../src/db/repositories/request-usage";
 import * as schema from "../../src/db/schema";
 import {
   readApiKeyUsageDetail,
+  readDashboardUsage,
   readUsageGroups,
 } from "../../src/usage/usage-cache";
 
@@ -93,6 +94,18 @@ describe("usage view cache", () => {
     expect(await requestCount(busy, HOUR_MS)).toBe(1);
     expect(await requestCount(busy, 3 * HOUR_MS)).toBe(2);
     expect(await requestCount(quiet, 3 * HOUR_MS)).toBe(0);
+  });
+
+  test("reads the dashboard again once its previous window moves on", async () => {
+    const windowMs = 90_000;
+    const { id } = await createApiKey(database, {}, NOW);
+    await request(id, NOW - 2 * 60_000);
+    const previousRequests = async (sinceMs: number) =>
+      (await readDashboardUsage(database, sinceMs, windowMs)).previousTotals
+        .requestCount;
+
+    expect(await previousRequests(NOW + 20_000)).toBe(1);
+    expect(await previousRequests(NOW + 30_000)).toBe(0);
   });
 
   test("drops a deleted key's usage at once", async () => {
