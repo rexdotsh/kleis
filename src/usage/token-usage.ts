@@ -19,6 +19,8 @@ export type TokenUsage = {
   >;
   // The response shows that a server-side compaction ran.
   compacted?: true;
+  // Only a completed Claude message with a replayable block can set a marker.
+  compactionDigest?: string;
 };
 
 export const isTokenUsagePopulated = (
