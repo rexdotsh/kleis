@@ -16,6 +16,7 @@ import {
 import { apiKeys, conversationBindings as bindings } from "../../db/schema";
 import { eligibleAccounts } from "../../domain/providers/provider-service";
 import { bindingStoreFor } from "../../domain/routing/binding-store";
+import { createRoutingSettingsRoutes } from "./admin-routing-settings";
 import { routingScopes, scopedPool } from "./limits";
 
 const moveSchema = z.strictObject({
@@ -80,6 +81,7 @@ const conflict = {
 
 export const createAdminRoutingRoutes = (db: Database) =>
   new Hono()
+    .route("/settings", createRoutingSettingsRoutes(db))
     .get("/", async (context) => {
       const [rows, moves, seats] = await db.batch([
         withKeyScopes(db),
