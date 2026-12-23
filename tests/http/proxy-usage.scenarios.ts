@@ -2151,7 +2151,7 @@ test("synthesized quota errors discard upstream retry overrides and hints", asyn
   }
 });
 
-test("default mode waits for known exhausted resets and retries unknown resets without leaking its option", async () => {
+test("default mode reports known resets and preserves Claude retry vetoes without leaking its option", async () => {
   const originalFetch = globalThis.fetch;
   const now = Date.parse("2026-10-19T00:00:00Z");
   const clock = spyOn(Date, "now").mockReturnValue(now);
@@ -2235,11 +2235,10 @@ test("default mode waits for known exhausted resets and retries unknown resets w
         expect(forwarded.has("x-kleis-on-limit")).toBe(false);
         expect(response.status).toBe(429);
         expect(response.headers.get("retry-after")).toBe(entry.retryAfter);
-        for (const header of [
-          "retry-after-ms",
-          "x-should-retry",
-          "x-ms-retry-after-ms",
-        ]) {
+        expect(response.headers.get("x-should-retry")).toBe(
+          provider === "claude" ? "false" : null
+        );
+        for (const header of ["retry-after-ms", "x-ms-retry-after-ms"]) {
           expect(response.headers.has(header)).toBe(false);
         }
         const prefix = `${provider === "claude" ? "Claude" : "Codex"} limit for "${selected.label}"`;
