@@ -32,6 +32,8 @@ const sessionState = () => ({
   keyUsageWindowMs: DEFAULT_KEY_USAGE_WINDOW_MS,
   keysLoaded: false,
   keyFilter: "",
+  routing: null,
+  routingFilter: "",
   accountFilter: "",
   expandedAccountId: null,
   // Accounts waiting for the limits read after a reset: the server time the
@@ -468,6 +470,12 @@ function logout() {
   $("#overview-loading").hidden = true;
   $("#accounts-filter").value = "";
   $("#keys-filter").value = "";
+  $("#routing-filter").value = "";
+  for (const el of $$(
+    "#routing-list, #routing-settings, #routing-count, #confirm-message, #confirm-extras"
+  )) {
+    el.replaceChildren();
+  }
   syncDashboardWindowButtons();
   syncAccountWindowButtons();
   $("#login-gate").classList.remove("hidden");
