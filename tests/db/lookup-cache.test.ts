@@ -117,7 +117,7 @@ describe("proxy lookup caches", () => {
           release = () => resolve(1);
         })
     );
-    invalidateLookupCaches();
+    invalidateLookupCaches("api_keys");
     release?.();
     expect(await slow).toBe(1);
 

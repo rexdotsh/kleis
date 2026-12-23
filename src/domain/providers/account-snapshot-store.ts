@@ -3,10 +3,12 @@ import {
   type ProviderAccountSnapshotWrite,
   upsertProviderAccountSnapshots,
 } from "../../db/repositories/provider-account-snapshots";
+import { isConstraintError } from "../../db/repositories/provider-accounts";
 import { errorLogFields, logError } from "../../utils/log";
 
 const MIN_WRITE_INTERVAL_MS = 5 * 60_000;
 const FLUSH_TICK_MS = 30_000;
+const RETRY_DELAY_MS = 30_000;
 
 // What decides whether a new quota is worth writing at once: the plan, and the
 // times the limit windows reset.
@@ -57,14 +59,32 @@ export const createAccountSnapshotStore = (database: Database) => {
   let flushing: Promise<void> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
 
+  const requeue = (rows: Pending[]): void => {
+    const dueAt = Date.now() + RETRY_DELAY_MS;
+    for (const row of rows) {
+      const retry = { ...row, dueAt };
+      const newer = pending.get(row.providerAccountId);
+      pending.set(
+        row.providerAccountId,
+        newer ? mergePending(retry, newer) : retry
+      );
+    }
+    ensureTimer();
+  };
+
   const write = async (rows: Pending[]): Promise<void> => {
     try {
       await upsertProviderAccountSnapshots(database, rows);
       return;
     } catch (error) {
-      if (rows.length === 1) {
+      const rejected = isConstraintError(error);
+      if (!rejected) {
+        requeue(rows);
+      }
+      if (!rejected || rows.length === 1) {
         logError("account_snapshot_write_failed", {
-          providerAccountId: rows[0]?.providerAccountId,
+          providerAccountIds: rows.map((row) => row.providerAccountId),
+          willRetry: !rejected,
           ...errorLogFields(error),
         });
         return;

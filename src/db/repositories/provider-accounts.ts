@@ -23,11 +23,38 @@ import {
   serializeProviderAccountMetadata,
   type ProviderAccountMetadata,
 } from "../../providers/metadata";
-import { invalidateLookupCaches } from "../lookup-cache";
+import {
+  createLookupCache,
+  invalidateLookupCaches,
+  OUTAGE_FALLBACK_MS,
+  revalidateLookupCaches,
+} from "../lookup-cache";
 import { errorLogFields } from "../../utils/log";
 
-// Every write clears the proxy's routing lookups once it completes.
+const dropCachedAccounts = () => invalidateLookupCaches("provider_accounts");
+const revalidateCachedAccounts = () =>
+  revalidateLookupCaches("provider_accounts");
+
+// Every write clears the proxy's routing lookups once it completes. A write
+// that reads the row back clears them before that read too, since the write
+// stands even if the read fails.
 const withInvalidation =
+  <Args extends unknown[], Result>(
+    write: (...args: Args) => Promise<Result>
+  ): ((...args: Args) => Promise<Result>) =>
+  async (...args) => {
+    try {
+      const result = await write(...args);
+      dropCachedAccounts();
+      return result;
+    } catch (error) {
+      revalidateCachedAccounts();
+      throw error;
+    }
+  };
+
+// Refresh locks don't change which account or token a request uses.
+const withRevalidation =
   <Args extends unknown[], Result>(
     write: (...args: Args) => Promise<Result>
   ): ((...args: Args) => Promise<Result>) =>
@@ -35,7 +62,7 @@ const withInvalidation =
     try {
       return await write(...args);
     } finally {
-      invalidateLookupCaches();
+      revalidateCachedAccounts();
     }
   };
 
@@ -68,23 +95,29 @@ export const listProviderAccounts = async (
 ): Promise<ProviderAccountRecord[]> =>
   (await selectProviderAccounts(database)).map(toProviderAccountRecord);
 
-export const listConfiguredProviders = async (
-  database: Database
-): Promise<Provider[]> => {
-  const rows = await database
-    .select({
-      provider: providerAccounts.provider,
-    })
-    .from(providerAccounts)
-    .where(
-      and(
-        eq(providerAccounts.isPrimary, true),
-        eq(providerAccounts.enabled, true)
-      )
-    );
+const configuredProvidersCache = createLookupCache<Provider[]>(15_000, {
+  table: "provider_accounts",
+  fallbackMs: OUTAGE_FALLBACK_MS,
+});
 
-  return rows.map((row) => row.provider);
-};
+export const listConfiguredProviders = (
+  database: Database
+): Promise<Provider[]> =>
+  configuredProvidersCache.get(database, "all", async () => {
+    const rows = await database
+      .select({
+        provider: providerAccounts.provider,
+      })
+      .from(providerAccounts)
+      .where(
+        and(
+          eq(providerAccounts.isPrimary, true),
+          eq(providerAccounts.enabled, true)
+        )
+      );
+
+    return rows.map((row) => row.provider);
+  });
 
 export const findProviderAccountById = async (
   database: Database,
@@ -158,12 +191,16 @@ const findProviderAccountWithSameSlot = async (
         ),
       })) ?? null);
 
-export const isUniqueConstraintError = (error: unknown): boolean => {
+const isErrorCausedBy = (
+  error: unknown,
+  message: string,
+  code: string
+): boolean => {
   let current = error;
   for (let depth = 0; depth < 4 && current instanceof Error; depth++) {
     if (
-      current.message.toLowerCase().includes("unique constraint failed") ||
-      ("code" in current && current.code === "SQLITE_CONSTRAINT_UNIQUE")
+      current.message.toLowerCase().includes(message) ||
+      ("code" in current && String(current.code).startsWith(code))
     ) {
       return true;
     }
@@ -171,6 +208,17 @@ export const isUniqueConstraintError = (error: unknown): boolean => {
   }
   return false;
 };
+
+export const isUniqueConstraintError = (error: unknown): boolean =>
+  isErrorCausedBy(
+    error,
+    "unique constraint failed",
+    "SQLITE_CONSTRAINT_UNIQUE"
+  );
+
+// The database rejected the row itself, so writing it again can't succeed.
+export const isConstraintError = (error: unknown): boolean =>
+  isErrorCausedBy(error, "constraint failed", "SQLITE_CONSTRAINT");
 
 type UpsertProviderAccountInput = {
   provider: Provider;
@@ -241,6 +289,7 @@ export const upsertProviderAccount = withInvalidation(
         }
         return updateExisting(current, true);
       }
+      dropCachedAccounts();
 
       const updated = await findProviderAccountById(database, row.id);
       if (!updated) {
@@ -312,6 +361,7 @@ const tryInsertAccount = async (
     values: typeof providerAccounts.$inferInsert
   ): Promise<ProviderAccountRecord> => {
     await database.insert(providerAccounts).values(values);
+    dropCachedAccounts();
     const created = await findProviderAccountById(database, values.id);
     if (!created) {
       throw new Error("Failed to load created provider account");
@@ -566,6 +616,7 @@ export const replaceProviderAccountCredentials = withInvalidation(
         "Provider account changed during reauthorization"
       );
     }
+    dropCachedAccounts();
     return findProviderAccountById(database, id);
   }
 );
@@ -632,6 +683,7 @@ export const updateProviderAccountTokens = withInvalidation(
     if (result.rowsAffected === 0) {
       return null;
     }
+    dropCachedAccounts();
 
     return findProviderAccountById(database, id);
   }
@@ -712,7 +764,7 @@ type TryAcquireProviderAccountRefreshLockInput = {
   expiresAt: number;
 };
 
-export const tryAcquireProviderAccountRefreshLock = withInvalidation(
+export const tryAcquireProviderAccountRefreshLock = withRevalidation(
   async (
     database: Database,
     id: string,
@@ -746,7 +798,7 @@ export const tryAcquireProviderAccountRefreshLock = withInvalidation(
   }
 );
 
-export const extendProviderAccountRefreshLock = withInvalidation(
+export const extendProviderAccountRefreshLock = withRevalidation(
   async (
     database: Database,
     id: string,
@@ -770,7 +822,7 @@ export const extendProviderAccountRefreshLock = withInvalidation(
   }
 );
 
-export const releaseProviderAccountRefreshLock = withInvalidation(
+export const releaseProviderAccountRefreshLock = withRevalidation(
   async (
     database: Database,
     id: string,
@@ -823,6 +875,7 @@ export const updateProviderAccountProfile = withInvalidation(
       }
       throw error;
     }
+    dropCachedAccounts();
 
     const updated = await findProviderAccountById(database, id);
     if (!updated) {
@@ -846,6 +899,7 @@ export const deleteProviderAccount = withInvalidation(
     if (result.rowsAffected === 0) {
       return false;
     }
+    dropCachedAccounts();
 
     if (account.isPrimary) {
       const currentPrimary = await findPrimaryProviderAccount(
@@ -975,6 +1029,7 @@ export const setProviderAccountsEnabled = withInvalidation(
       .update(providerAccounts)
       .set({ enabled, updatedAt: now })
       .where(eq(providerAccounts.provider, provider));
+    dropCachedAccounts();
 
     const statuses = await listProviderStatuses(database);
     const status = statuses.find((item) => item.provider === provider);

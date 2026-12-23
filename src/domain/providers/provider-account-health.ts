@@ -1,5 +1,5 @@
 import type { Database } from "../../db";
-import { createLookupCache } from "../../db/lookup-cache";
+import { createLookupCache, OUTAGE_FALLBACK_MS } from "../../db/lookup-cache";
 import {
   listProviderAccounts,
   type ProviderAccountRecord,
@@ -10,7 +10,10 @@ import {
   getCachedProviderAccountQuota,
 } from "./provider-account-tracking";
 
-const accountCache = createLookupCache<ProviderAccountRecord[]>(15_000);
+const accountCache = createLookupCache<ProviderAccountRecord[]>(15_000, {
+  table: "provider_accounts",
+  fallbackMs: OUTAGE_FALLBACK_MS,
+});
 // Claude sign-ins are never refreshed, so they are flagged a month before
 // they end.
 const CLAUDE_REAUTHORIZE_WARNING_MS = 30 * 24 * 60 * 60_000;

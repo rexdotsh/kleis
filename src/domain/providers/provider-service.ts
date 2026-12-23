@@ -29,7 +29,7 @@ import type {
 } from "../../providers/types";
 import { errorLogFields, logWarn } from "../../utils/log";
 import { sleep } from "../../utils/sleep";
-import { createLookupCache } from "../../db/lookup-cache";
+import { createLookupCache, OUTAGE_FALLBACK_MS } from "../../db/lookup-cache";
 
 const REFRESH_LOCK_LEASE_MS = 45_000;
 const REFRESH_LOCK_HEARTBEAT_MS = 5000;
@@ -843,12 +843,18 @@ const refreshProviderAccountOnce = async (
 };
 
 const ROUTABLE_ACCOUNT_CACHE_TTL_MS = 15_000;
+const ACCOUNT_CACHE_OPTIONS = {
+  table: "provider_accounts",
+  fallbackMs: OUTAGE_FALLBACK_MS,
+} as const;
 const routableAccountCache = createLookupCache<ProviderAccountRecord | null>(
-  ROUTABLE_ACCOUNT_CACHE_TTL_MS
+  ROUTABLE_ACCOUNT_CACHE_TTL_MS,
+  ACCOUNT_CACHE_OPTIONS
 );
 
 const pinnedAccountCache = createLookupCache<ProviderAccountRecord[]>(
-  ROUTABLE_ACCOUNT_CACHE_TTL_MS
+  ROUTABLE_ACCOUNT_CACHE_TTL_MS,
+  ACCOUNT_CACHE_OPTIONS
 );
 
 const normalizeAccountIds = (

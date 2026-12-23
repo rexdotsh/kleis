@@ -18,7 +18,7 @@ Single OAuth account proxy for coding agents. One base URL that stores OAuth cre
 - **`oauth_states`**: Ephemeral records for in-flight OAuth flows.
 - **`request_usage_buckets`**: Minute-bucketed analytics. Tracks request/success/error counts and latency per key+account+provider+endpoint.
 
-**Proxy hot path**: Turso is ~40ms away, so the proxy keeps API-key and routable-account lookups in memory (`src/db/lookup-cache.ts`). Every write to `api_keys` or `provider_accounts` must go through the repositories so it invalidates them. Usage counters are buffered in memory and flushed every 2s and on shutdown (`src/usage/usage-buffer.ts`).
+**Proxy hot path**: Turso is ~40ms away, so the proxy keeps API-key and routable-account lookups in memory (`src/db/lookup-cache.ts`). Every write to `api_keys` or `provider_accounts` must go through the repositories so it invalidates them. While Turso fails or stalls, a cached row keeps answering for up to an hour after it was last read. Usage counters are buffered in memory and flushed every 2s and on shutdown (`src/usage/usage-buffer.ts`).
 
 **Multi-query endpoints**: send the queries as one `database.batch([...])` instead of `Promise.all`. Parallel Turso requests over HTTP occasionally stall for about a second each, and a batch is a single round trip.
 

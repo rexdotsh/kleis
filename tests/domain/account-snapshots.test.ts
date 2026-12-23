@@ -529,6 +529,40 @@ describe("account snapshots", () => {
     expect(await readSnapshot(kept)).toBeUndefined();
   });
 
+  test("a snapshot that failed to write is written later, under anything newer", async () => {
+    const store = createAccountSnapshotStore(database);
+    const id = await insertAccount("claude");
+    const account = { id, accountId: null };
+    const quota = (used: number) => ({
+      fetchedAt: used,
+      error: null,
+      errorStatus: null,
+      data: { used },
+    });
+    const signature = { plan: "max", resets: [] };
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const batch = spyOn(client, "batch").mockRejectedValue(
+      new Error("ECONNRESET")
+    );
+    try {
+      store.recordProfile(account, { displayName: "Dev" }, 1);
+      store.recordQuota(account, quota(1), signature);
+      await store.flush();
+      store.recordQuota(account, quota(2), signature);
+      await store.flush();
+    } finally {
+      batch.mockRestore();
+      error.mockRestore();
+    }
+    expect(await readSnapshot(id)).toBeUndefined();
+
+    await store.flush();
+    expect(await readSnapshot(id)).toMatchObject({
+      profileJson: '{"displayName":"Dev"}',
+      quotaJson: '{"used":2}',
+    });
+  });
+
   test.each(["quota", "profile"])(
     "keeps both fresh sections when the newer %s flushes first",
     async (first) => {

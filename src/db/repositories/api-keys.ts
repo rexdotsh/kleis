@@ -7,7 +7,12 @@ import {
   type Provider,
 } from "../schema";
 import type { Database } from "../index";
-import { createLookupCache, invalidateLookupCaches } from "../lookup-cache";
+import {
+  createLookupCache,
+  invalidateLookupCaches,
+  OUTAGE_FALLBACK_MS,
+  trackLookupWrite,
+} from "../lookup-cache";
 
 type ScopeList = string[] | null;
 type ProviderScopeList = Provider[] | null;
@@ -151,7 +156,7 @@ export const createApiKey = async (
 ): Promise<ApiKeyRecord> => {
   const row = newApiKeyRow(input, now);
   await database.insert(apiKeys).values(row);
-  invalidateLookupCaches();
+  invalidateLookupCaches("api_keys");
   return toRecord(row);
 };
 
@@ -159,12 +164,14 @@ export const rotateApiKey = async (
   database: Database,
   id: string
 ): Promise<ApiKeyRecord | null> => {
-  const [row] = await database
-    .update(apiKeys)
-    .set({ key: newApiKeySecret() })
-    .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)))
-    .returning();
-  invalidateLookupCaches();
+  const [row] = await trackLookupWrite(
+    "api_keys",
+    database
+      .update(apiKeys)
+      .set({ key: newApiKeySecret() })
+      .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)))
+      .returning()
+  );
 
   return row ? toRecord(row) : null;
 };
@@ -174,11 +181,13 @@ export const revokeApiKey = async (
   id: string,
   now: number
 ): Promise<boolean> => {
-  const result = await database
-    .update(apiKeys)
-    .set({ revokedAt: now })
-    .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)));
-  invalidateLookupCaches();
+  const result = await trackLookupWrite(
+    "api_keys",
+    database
+      .update(apiKeys)
+      .set({ revokedAt: now })
+      .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)))
+  );
 
   return result.rowsAffected > 0;
 };
@@ -188,17 +197,19 @@ export const updateApiKey = async (
   id: string,
   input: UpdateApiKeyInput
 ): Promise<ApiKeyRecord | null> => {
-  const result = await database
-    .update(apiKeys)
-    .set({
-      label: input.label,
-      providerScopeJson: serializeScopeList(input.providerScopes),
-      modelScopeJson: serializeScopeList(input.modelScopes),
-      accountScopeJson: serializeScopeList(input.accountScopes),
-      expiresAt: input.expiresAt,
-    })
-    .where(eq(apiKeys.id, id));
-  invalidateLookupCaches();
+  const result = await trackLookupWrite(
+    "api_keys",
+    database
+      .update(apiKeys)
+      .set({
+        label: input.label,
+        providerScopeJson: serializeScopeList(input.providerScopes),
+        modelScopeJson: serializeScopeList(input.modelScopes),
+        accountScopeJson: serializeScopeList(input.accountScopes),
+        expiresAt: input.expiresAt,
+      })
+      .where(eq(apiKeys.id, id))
+  );
 
   if (result.rowsAffected === 0) {
     return null;
@@ -237,14 +248,18 @@ export const deleteRevokedApiKey = async (
 
     return "deleted" as const;
   });
-  invalidateLookupCaches();
+  invalidateLookupCaches("api_keys");
   return result;
 };
 
 const API_KEY_CACHE_TTL_MS = 30_000;
-const apiKeyByValueCache = createLookupCache<ApiKeyRecord | null>(
-  API_KEY_CACHE_TTL_MS
-);
+const createApiKeyCache = () =>
+  createLookupCache<ApiKeyRecord | null>(API_KEY_CACHE_TTL_MS, {
+    table: "api_keys",
+    fallbackMs: OUTAGE_FALLBACK_MS,
+  });
+const apiKeyByValueCache = createApiKeyCache();
+const apiKeyByModelsTokenCache = createApiKeyCache();
 
 export const isActiveAt = (record: ApiKeyRecord, now: number): boolean =>
   record.revokedAt === null &&
@@ -277,13 +292,20 @@ const findActiveApiKey = async (
   return row ? toRecord(row) : null;
 };
 
-export const findActiveApiKeyByModelsDiscoveryToken = (
+export const findActiveApiKeyByModelsDiscoveryToken = async (
   database: Database,
   modelsDiscoveryToken: string,
   now: number
-): Promise<ApiKeyRecord | null> =>
-  findActiveApiKey(
+): Promise<ApiKeyRecord | null> => {
+  const record = await apiKeyByModelsTokenCache.get(
     database,
-    eq(apiKeys.modelsDiscoveryToken, modelsDiscoveryToken),
-    now
+    modelsDiscoveryToken,
+    () =>
+      findActiveApiKey(
+        database,
+        eq(apiKeys.modelsDiscoveryToken, modelsDiscoveryToken),
+        now
+      )
   );
+  return record && isActiveAt(record, now) ? record : null;
+};
