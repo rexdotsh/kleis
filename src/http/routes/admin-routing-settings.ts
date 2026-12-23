@@ -34,6 +34,8 @@ export const createRoutingSettingsRoutes = (database: Database) =>
       async (context) => {
         const { provider } = context.req.valid("param");
         const patch = context.req.valid("json");
+        if (provider === "codex" && patch.failover)
+          return context.json({ error: "Codex failover is unavailable" }, 400);
         return context.json({
           settings: await patchRoutingSettings(database, provider, patch),
         });

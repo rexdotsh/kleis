@@ -8,6 +8,7 @@ import {
   MISSING_PROVIDER_ACCOUNT_ID,
 } from "../../db/repositories/request-usage";
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
+import { getRoutingSettings } from "../../db/repositories/routing-settings";
 import { recordProviderAccountLiveLimits } from "../../domain/providers/provider-account-tracking";
 import {
   eligibleAccounts,
@@ -27,6 +28,11 @@ import {
   isSelfContainedCodexRequest,
 } from "../../domain/routing/codex";
 import {
+  admitFailover,
+  chooseFailover,
+  restClaudeAccount,
+} from "../../domain/routing/failover";
+import {
   readClaudeLiveLimits,
   readCodexLiveLimits,
 } from "../../providers/account-tracking/live-limits";
@@ -43,7 +49,11 @@ import {
 } from "../../providers/proxies/codex-proxy";
 import { tryProxyCodexWebSocket } from "../../providers/proxies/codex-websocket";
 import { readUpstreamErrorPayload } from "../../providers/proxies/upstream-error";
-import { rewriteUsageLimitResponse } from "../../providers/proxies/usage-limit-response";
+import {
+  classifyUsageLimit,
+  createUsageLimitResponse,
+  rewriteUsageLimitResponse,
+} from "../../providers/proxies/usage-limit-response";
 import {
   createPromptCacheTracker,
   readPromptCacheRequest,
@@ -241,6 +251,9 @@ const createUsageRecorder = (input: UsageRecorderInput) => {
       requestPersisted = true;
       recordRequestCounters(statusCode, Date.now(), "proxy");
     },
+    recordRefusal(occurredAt: number): void {
+      recordRequestCounters(429, occurredAt, "upstream");
+    },
     recordFinal(
       statusCode: number,
       occurredAt = Date.now()
@@ -361,15 +374,16 @@ const proxyRequest = async (
     );
   };
   const readPool = proxyPoolReader(context, route, requestedModel);
+  let selection: ConversationRoute;
   const stillAllowed = async (candidate: ProviderAccountRecord | null) => {
     if (!candidate) return null;
+    selection.pool = await readPool();
     return (
-      eligibleAccounts(await readPool(), Date.now()).find(
+      eligibleAccounts(selection.pool, Date.now()).find(
         (current) => current.id === candidate.id
       ) ?? null
     );
   };
-  let selection: ConversationRoute;
   let account: ProviderAccountRecord | null;
   try {
     // Reject orphaned pins before looking up or creating a conversation.
@@ -429,6 +443,7 @@ const proxyRequest = async (
     );
     if (generation !== lookupCacheGeneration() || account !== selection.account)
       account = await stillAllowed(account);
+    selection.account = account;
   } catch (error) {
     if (error instanceof RoutingChangedError) {
       usageRecorder.recordImmediate(503);
@@ -448,16 +463,15 @@ const proxyRequest = async (
 
   if (!account) return missingAccount(selection.pool.pinned);
 
-  providerAccountId = account.id;
-  context.set("proxyLogContext", {
-    provider: route.provider,
-    endpoint: route.endpoint,
-    providerAccountId,
-  });
-
   const headers = createUpstreamProxyHeaders(context.req.raw.headers);
   let sendAttempt: (account: ProviderAccountRecord) => Promise<ProxyAttempt>;
   let respondedAt = 0;
+  let failedOver = false;
+  let release: (() => void) | undefined;
+  const releaseFailover = () => {
+    release?.();
+    release = undefined;
+  };
   // The first WebSocket frame can complete the stream before send resolves.
   const recordFinal = (status: number, at = Date.now()): void => {
     const usage = usageRecorder.recordFinal(status, at);
@@ -469,10 +483,15 @@ const proxyRequest = async (
       startedAt,
       status,
       usage,
-    });
+      failover: failedOver ? selection.resolve : null,
+    }).catch(() =>
+      logWarn("binding_observation_failed", { provider: route.provider })
+    );
   };
-  const onStreamEnd = (status: number) =>
+  const onStreamEnd = (status: number) => {
+    releaseFailover();
     recordFinal(status, respondedAt || Date.now());
+  };
 
   switch (route.provider) {
     case "codex": {
@@ -619,10 +638,20 @@ const proxyRequest = async (
     }
   }
 
-  let result: { account: ProviderAccountRecord; attempt: ProxyAttempt };
-  try {
-    result = await sendWithAuthReplay({
-      account,
+  const mode =
+    context.req.header("x-kleis-on-limit")?.trim().toLowerCase() === "fail"
+      ? "fail"
+      : "wait";
+  const attempted: string[] = [];
+  const send = async (target: ProviderAccountRecord) => {
+    providerAccountId = target.id;
+    context.set("proxyLogContext", {
+      provider: route.provider,
+      endpoint: route.endpoint,
+      providerAccountId,
+    });
+    const { account: served, attempt } = await sendWithAuthReplay({
+      account: target,
       signal: context.req.raw.signal,
       send: sendAttempt,
       refresh: async (accountId, failedAccessToken) => {
@@ -635,63 +664,133 @@ const proxyRequest = async (
         return stillAllowed(refreshed);
       },
     });
-  } catch (error) {
-    if (!context.req.raw.signal.aborted) {
-      usageRecorder.recordImmediate(500);
+    respondedAt = Date.now();
+    const errorPayload = await logUpstreamResponse(
+      attempt.response,
+      route,
+      served.id,
+      apiKeyId,
+      startedAt
+    );
+    if (
+      route.provider === "codex" &&
+      !route.operation &&
+      attempt.transformResponse &&
+      codexModelAccessFor(db).recordDenial(
+        served,
+        usageModel,
+        attempt.response.status,
+        errorPayload
+      )
+    ) {
+      selection.rejectFirstTurn?.();
     }
-    throw error;
-  }
-  account = result.account;
-  respondedAt = Date.now();
-  const { attempt } = result;
-  const errorPayload = await logUpstreamResponse(
-    attempt.response,
-    route,
-    account.id,
-    apiKeyId,
-    startedAt
-  );
-  if (
-    route.provider === "codex" &&
-    !route.operation &&
-    attempt.transformResponse &&
-    codexModelAccessFor(db).recordDenial(
-      account,
-      usageModel,
-      attempt.response.status,
-      errorPayload
-    )
-  ) {
-    selection.rejectFirstTurn?.();
-  }
-  const liveLimits =
-    route.provider === "codex"
-      ? readCodexLiveLimits(attempt.response.headers)
-      : readClaudeLiveLimits(
-          attempt.response.headers,
-          attempt.response.status === 429 ? errorPayload : null
-        );
-  recordProviderAccountLiveLimits(account, liveLimits);
+    const { response } = attempt;
+    const liveLimits =
+      route.provider === "codex"
+        ? readCodexLiveLimits(response.headers)
+        : readClaudeLiveLimits(
+            response.headers,
+            errorPayload,
+            response.status === 429 ? "infer" : "ignore"
+          );
+    const limit = {
+      response,
+      provider: route.provider,
+      model: usageModel,
+      accountLabel: served.label,
+      liveLimits,
+      errorPayload,
+      now: respondedAt,
+    };
+    const decision =
+      attempt.transformResponse && response.status === 429
+        ? classifyUsageLimit(limit)
+        : null;
+    recordProviderAccountLiveLimits(
+      served,
+      decision &&
+        decision.kind !== "exhausted" &&
+        liveLimits?.provider === "claude"
+        ? readClaudeLiveLimits(response.headers, errorPayload, "scoped")
+        : liveLimits
+    );
+    if (!decision) return { attempt, rewritten: null };
+    if (
+      decision.kind === "exhausted" &&
+      route.provider === "claude" &&
+      !isEventStreamResponse(response)
+    ) {
+      restClaudeAccount(served, usageModel, decision, respondedAt);
+      if (selection.failover && !selection.forcedPrimary) {
+        const generation = lookupCacheGeneration();
+        const settings = (await getRoutingSettings(db)).claude;
+        selection.pool = await readPool();
+        const eligible = eligibleAccounts(selection.pool, Date.now());
+        const current = eligible.find((seat) => seat.id === served.id);
+        if (
+          generation === lookupCacheGeneration() &&
+          settings.failover &&
+          !(
+            settings.forcePrimary &&
+            (served.isPrimary || current?.isPrimary)
+          ) &&
+          (failedOver || eligible.some((seat) => seat.id !== served.id))
+        ) {
+          response.body?.cancel().catch(() => undefined);
+          attempted.push(served.id);
+          return null;
+        }
+      }
+    }
+    return {
+      attempt,
+      rewritten: rewriteUsageLimitResponse({ ...limit, mode }, decision),
+    };
+  };
 
-  const usageLimitResponse = attempt.transformResponse
-    ? rewriteUsageLimitResponse({
-        response: attempt.response,
-        provider: route.provider,
-        model: usageModel,
-        accountLabel: account.label,
-        liveLimits,
-        errorPayload,
-        now: respondedAt,
-        mode:
-          context.req.header("x-kleis-on-limit")?.trim().toLowerCase() ===
-          "fail"
-            ? "fail"
-            : "wait",
-      })
-    : null;
-  if (usageLimitResponse) {
-    recordFinal(attempt.response.status);
-    return usageLimitResponse;
+  let attempt: ProxyAttempt;
+  try {
+    for (;;) {
+      const now = Date.now();
+      const next = chooseFailover(db, selection, usageModel, attempted, now);
+      if (next && next.retryAt !== null) {
+        if (attempted.length) recordFinal(429);
+        else usageRecorder.recordImmediate(429);
+        return createUsageLimitResponse({
+          provider: route.provider,
+          accountLabel: null,
+          resetsAt: next.retryAt,
+          now,
+          mode,
+        });
+      }
+      // A pool wait already counts the last refusal as the final outcome.
+      if (attempted.length) usageRecorder.recordRefusal(respondedAt);
+      context.req.raw.signal.throwIfAborted();
+      const target = next?.account ?? account;
+      failedOver = !!next;
+      if (next) release = admitFailover(target.id);
+      const result = await send(target);
+      if (
+        release &&
+        (!result ||
+          result.rewritten ||
+          !isEventStreamResponse(result.attempt.response))
+      )
+        releaseFailover();
+      if (!result) continue;
+      if (result.rewritten) {
+        recordFinal(429);
+        return result.rewritten;
+      }
+      attempt = result.attempt;
+      break;
+    }
+  } catch (error) {
+    releaseFailover();
+    if (!context.req.raw.signal.aborted) usageRecorder.recordImmediate(500);
+    throw error;
   }
 
   let responseToClient = attempt.response;
@@ -700,6 +799,7 @@ const proxyRequest = async (
       responseToClient = await attempt.transformResponse(attempt.response);
       responseToClient.headers.delete("content-encoding");
     } catch (error) {
+      releaseFailover();
       context.set("proxyLogContext", {
         ...context.get("proxyLogContext"),
         stage: "response_transform",

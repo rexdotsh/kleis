@@ -16,11 +16,9 @@ import {
 } from "../providers/provider-service";
 import { bindingStoreFor } from "./binding-store";
 import { codexModelAccessFor } from "./codex";
-import {
-  choosePlacement,
-  type Placement,
-  placementBurstFor,
-} from "./route-plan";
+import { claudeRest } from "./failover";
+import { placementBurstFor } from "./placement";
+import { choosePlacement, type Placement } from "./route-plan";
 
 type RouteInput = {
   apiKeyId: string;
@@ -41,6 +39,9 @@ const matchesMarker = (request: ConversationRequest, row: Binding) =>
 export type ConversationRoute = Placement & {
   pool: RoutingPool;
   binding: Binding | null;
+  pending: string | null;
+  failover: boolean;
+  resolve(id: string, served?: string): Promise<string | null>;
   rejectFirstTurn?: () => void;
 };
 
@@ -64,12 +65,6 @@ export const routeConversation = async (
   const settings = (await getRoutingSettings(database))[provider];
   const policy = { provider, model, settings };
   let pool = await readPool();
-  if (
-    provider === "codex" &&
-    request?.history?.ambiguous &&
-    !input.allowAmbiguous
-  )
-    return { account: null, blocked: "owner", binding: null, pool };
   const initial = state?.binding ?? null;
   const main = request !== null && classifyTurn(request, initial) === "main";
   const compacted = main && initial !== null && matchesMarker(request, initial);
@@ -83,41 +78,53 @@ export const routeConversation = async (
         )
       : null;
   const now = Date.now();
-  const plan = choosePlacement(database, {
-    ...policy,
-    pool,
-    state,
-    historyOwnerId,
-    main,
-    compacted,
-    portable,
-    rejectedFirstTurn: !!initial && !!claim,
-    forkParent: parent,
-    now,
-  });
+  const plan: Placement =
+    provider === "codex" && request?.history?.ambiguous && !input.allowAmbiguous
+      ? { account: null, blocked: "owner" }
+      : choosePlacement(database, {
+          ...policy,
+          pool,
+          state,
+          historyOwnerId,
+          main,
+          compacted,
+          portable,
+          rejectedFirstTurn: !!initial && !!claim,
+          forkParent: parent,
+          now,
+        });
   const { account, cause } = plan;
+  const resolve = async (id: string, served?: string) => {
+    const current = await readPool();
+    const at = Date.now();
+    const allowed = eligibleAccounts(current, at);
+    const winner = allowed.find((candidate) => candidate.id === id);
+    if (winner && (!served || id === served || !claudeRest(winner, model, at)))
+      return id;
+    if (provider === "codex") return null;
+    // A failover CAS can lose to a writer that still sees the rested seat.
+    if (served && allowed.some((candidate) => candidate.id === served))
+      return served;
+    return (
+      choosePlacement(database, { ...policy, pool: current, now: at }).account
+        ?.id ?? null
+    );
+  };
+  const routing = { resolve, failover: settings.failover };
   if (
     !request ||
     (request.history && !previous) ||
     !account ||
     (initial && (state?.status !== "settled" || !cause))
   ) {
-    return { ...plan, pool, binding: initial };
+    return {
+      ...plan,
+      ...routing,
+      pool,
+      binding: initial,
+      pending: state?.targetId ?? null,
+    };
   }
-
-  const resolve = async (id: string) => {
-    const current = await readPool();
-    const allowed = eligibleAccounts(current, Date.now());
-    if (allowed.some((candidate) => candidate.id === id)) return id;
-    if (provider === "codex") return null;
-    return (
-      choosePlacement(database, {
-        ...policy,
-        pool: current,
-        now: Date.now(),
-      }).account?.id ?? null
-    );
-  };
 
   const slot =
     plan.fresh &&
@@ -162,8 +169,10 @@ export const routeConversation = async (
       slot?.commit();
     return {
       ...actual,
+      ...routing,
       pool,
       binding,
+      pending: result.targetId,
       rejectFirstTurn: () => {
         if (claim && won) claim.rejectedVersion = binding.version;
       },
@@ -173,7 +182,7 @@ export const routeConversation = async (
   }
 };
 
-export const observeTurn = (
+export const observeTurn = async (
   database: Database,
   input: {
     binding: Binding | null;
@@ -182,23 +191,49 @@ export const observeTurn = (
     startedAt: number;
     status: number;
     usage: TokenUsage | null;
+    failover: ConversationRoute["resolve"] | null;
   }
 ) => {
   const { binding, request, providerAccountId, startedAt, usage, status } =
     input;
   if (!request) return;
   const success = status >= 200 && status < 300;
-  if (success && (!binding || binding.providerAccountId === providerAccountId))
-    rememberHistory(request, providerAccountId, !!binding);
-  if (!binding) return;
+  if (!binding) {
+    if (success) rememberHistory(request, providerAccountId, false);
+    return;
+  }
   const store = bindingStoreFor(database);
   const observation = { providerAccountId, startedAt };
+  if (!success) return store.touch(binding, observation);
   const turn = classifyTurn(request, binding);
   const { cachedTokens, contextTokens } = usage ? promptTokens(usage) : binding;
   const fingerprint = usage && mainFingerprint(request, contextTokens);
-  if (!success || turn === "side" || (turn === "seed" && !fingerprint))
-    return store.touch(binding, observation);
-  store.touch(binding, {
+  const main = turn === "main" || (turn === "seed" && !!fingerprint);
+  let served = binding;
+  const { failover } = input;
+  if (binding.providerAccountId !== providerAccountId) {
+    // A complete sessionless history can identify a conversation without
+    // tools or a main fingerprint. An explicit title must never move it.
+    const historyTurn = request.history && request.turnHint !== "side";
+    const mainTurn = main && (turn === "main" || binding.lastMainAt === null);
+    if (!failover || (!historyTurn && !mainTurn)) return;
+    if ((await failover(providerAccountId)) !== providerAccountId) return;
+    const result = await store.move(
+      binding,
+      providerAccountId,
+      "failover",
+      (id) => failover(id, providerAccountId)
+    );
+    if (
+      !result.applied ||
+      result.binding?.providerAccountId !== providerAccountId
+    )
+      return;
+    served = result.binding;
+  }
+  rememberHistory(request, providerAccountId, true);
+  if (!main) return store.touch(served, observation);
+  store.touch(served, {
     ...observation,
     main: {
       contextTokens,
