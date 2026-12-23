@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "ffd03b75-bb2e-43e3-8bb0-50920456d7e5",
+  "id": "465cd162-7e20-4fca-869f-a4fd40830ea6",
   "prevId": "98c7ea32-6ef5-4827-bdce-e11976753369",
   "tables": {
     "api_keys": {
@@ -747,6 +747,14 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
+        },
+        "rolled_up_amount": {
+          "name": "rolled_up_amount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": 0
         }
       },
       "indexes": {
@@ -764,6 +772,12 @@
           "name": "request_usage_buckets_bucket_idx",
           "columns": ["bucket_start"],
           "isUnique": false
+        },
+        "request_usage_buckets_not_rolled_up_idx": {
+          "name": "request_usage_buckets_not_rolled_up_idx",
+          "columns": ["bucket_start"],
+          "isUnique": false,
+          "where": "\"request_usage_buckets\".\"rolled_up_amount\" <> \"request_usage_buckets\".\"request_count\" + \"request_usage_buckets\".\"input_tokens\" + \"request_usage_buckets\".\"output_tokens\" + \"request_usage_buckets\".\"cache_read_tokens\" + \"request_usage_buckets\".\"cache_write_tokens\""
         }
       },
       "foreignKeys": {},
@@ -1133,7 +1147,17 @@
           "isUnique": false
         }
       },
-      "foreignKeys": {},
+      "foreignKeys": {
+        "usage_quarter_hours_api_key_id_api_keys_id_fk": {
+          "name": "usage_quarter_hours_api_key_id_api_keys_id_fk",
+          "tableFrom": "usage_quarter_hours",
+          "tableTo": "api_keys",
+          "columnsFrom": ["api_key_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {
         "usage_quarter_hours_bucket_start_api_key_id_provider_account_id_provider_endpoint_model_pk": {
           "columns": [

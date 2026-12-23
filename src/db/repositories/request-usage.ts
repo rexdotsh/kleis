@@ -99,7 +99,10 @@ const tokenColumns = (tokenUsage: TokenUsage | null | undefined) => {
   };
 };
 
-export type UsageBucketWrite = typeof requestUsageBuckets.$inferInsert & {
+export type UsageBucketWrite = Omit<
+  typeof requestUsageBuckets.$inferInsert,
+  "rolledUpAmount"
+> & {
   requestCount: number;
   successCount: number;
   clientErrorCount: number;
@@ -182,13 +185,11 @@ const addExcluded = (column: { name: string }) =>
 // expects values in table order, not the row builder's order.
 const rowsForExistingKeys = (
   table: UsageTable,
-  rows: readonly UsageBucketWrite[]
+  rows: readonly Record<string, unknown>[]
 ) => {
-  const fields = Object.keys(
-    getTableColumns(table)
-  ) as (keyof UsageBucketWrite)[];
-  const columns = fields.map((field) => sql.identifier(table[field].name));
-  const values = rows.map((row) => sql`${fields.map((field) => row[field])}`);
+  const fields = Object.entries(getTableColumns(table));
+  const columns = fields.map(([, column]) => sql.identifier(column.name));
+  const values = rows.map((row) => sql`${fields.map(([field]) => row[field])}`);
   return sql`
     with incoming ${columns} as (values ${sql.join(values, sql`, `)})
     select * from incoming where api_key_id in (select ${apiKeys.id} from ${apiKeys})
@@ -200,7 +201,7 @@ const rowsForExistingKeys = (
 const upsertStatement = (
   database: Database,
   table: UsageTable,
-  rows: readonly UsageBucketWrite[]
+  rows: readonly Record<string, unknown>[]
 ) => {
   const storedInputTotalTokens = sql`coalesce(${table.inputTotalTokens}, ${table.inputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens})`;
   return database
@@ -241,6 +242,9 @@ const upsertStatement = (
         reasoningTokens: sql`coalesce(${table.reasoningTokens}, 0) + ${excluded(table.reasoningTokens)}`,
         totalTokens: sql`coalesce(${table.totalTokens}, ${storedInputTotalTokens} + ${table.outputTokens}) + ${excluded(table.totalTokens)}`,
         lastRequestAt: sql`max(${table.lastRequestAt}, ${excluded(table.lastRequestAt)})`,
+        ...("rolledUpAmount" in table
+          ? { rolledUpAmount: addExcluded(table.rolledUpAmount) }
+          : {}),
       },
     });
 };
@@ -249,6 +253,15 @@ export const upsertUsageRows = async (
   database: Database,
   rows: readonly UsageBucketWrite[]
 ): Promise<void> => {
+  const minuteRows = rows.map((row) => ({
+    ...row,
+    rolledUpAmount:
+      row.requestCount +
+      row.inputTokens +
+      row.outputTokens +
+      row.cacheReadTokens +
+      row.cacheWriteTokens,
+  }));
   const quarterHourRows = rows.map((row) => ({
     ...row,
     bucketStart: toQuarterHourStart(row.bucketStart),
@@ -257,7 +270,11 @@ export const upsertUsageRows = async (
   for (let start = 0; start < rows.length; start += USAGE_UPSERT_BATCH_SIZE) {
     const end = start + USAGE_UPSERT_BATCH_SIZE;
     statements.push(
-      upsertStatement(database, requestUsageBuckets, rows.slice(start, end)),
+      upsertStatement(
+        database,
+        requestUsageBuckets,
+        minuteRows.slice(start, end)
+      ),
       upsertStatement(
         database,
         usageQuarterHours,

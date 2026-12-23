@@ -1,6 +1,6 @@
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, test } from "bun:test";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
@@ -234,5 +234,21 @@ describe("usage buffer", () => {
     expect(await readQuarterHours(database)).toMatchObject([
       { apiKeyId, requestCount: 2, totalTokens: 335 },
     ]);
+  });
+
+  test("drops a key's quarter hours when an older server deletes it", async () => {
+    const { database, apiKeyId } = await openDatabase();
+    await recordRequestUsage(database, { ...okRequest, apiKeyId });
+    expect(await readQuarterHours(database)).toHaveLength(1);
+
+    // Servers from before usage_quarter_hours only clear these two tables.
+    await database
+      .delete(requestUsageBuckets)
+      .where(eq(requestUsageBuckets.apiKeyId, apiKeyId));
+    await database
+      .delete(schema.apiKeys)
+      .where(eq(schema.apiKeys.id, apiKeyId));
+
+    expect(await readQuarterHours(database)).toBeEmpty();
   });
 });

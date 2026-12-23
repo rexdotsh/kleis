@@ -32,8 +32,11 @@ CREATE TABLE `usage_quarter_hours` (
 	`input_total_tokens` integer DEFAULT 0 NOT NULL,
 	`reasoning_tokens` integer DEFAULT 0 NOT NULL,
 	`total_tokens` integer DEFAULT 0 NOT NULL,
-	PRIMARY KEY(`bucket_start`, `api_key_id`, `provider_account_id`, `provider`, `endpoint`, `model`)
+	PRIMARY KEY(`bucket_start`, `api_key_id`, `provider_account_id`, `provider`, `endpoint`, `model`),
+	FOREIGN KEY (`api_key_id`) REFERENCES `api_keys`(`id`) ON UPDATE no action ON DELETE cascade
 );
 --> statement-breakpoint
 CREATE INDEX `usage_quarter_hours_key_bucket_idx` ON `usage_quarter_hours` (`api_key_id`,`bucket_start`);--> statement-breakpoint
-CREATE INDEX `usage_quarter_hours_account_bucket_idx` ON `usage_quarter_hours` (`provider_account_id`,`bucket_start`);
+CREATE INDEX `usage_quarter_hours_account_bucket_idx` ON `usage_quarter_hours` (`provider_account_id`,`bucket_start`);--> statement-breakpoint
+ALTER TABLE `request_usage_buckets` ADD `rolled_up_amount` integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+CREATE INDEX `request_usage_buckets_not_rolled_up_idx` ON `request_usage_buckets` (`bucket_start`) WHERE "request_usage_buckets"."rolled_up_amount" <> "request_usage_buckets"."request_count" + "request_usage_buckets"."input_tokens" + "request_usage_buckets"."output_tokens" + "request_usage_buckets"."cache_read_tokens" + "request_usage_buckets"."cache_write_tokens";

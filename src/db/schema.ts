@@ -1,11 +1,13 @@
 import { sql } from "drizzle-orm";
 import {
+  foreignKey,
   index,
   integer,
   primaryKey,
   sqliteTable,
   text,
   uniqueIndex,
+  type AnySQLiteColumn,
 } from "drizzle-orm/sqlite-core";
 
 export const providers = ["codex", "claude"] as const;
@@ -187,6 +189,19 @@ const usageCounterColumns = {
   lastRequestAt: integer("last_request_at", { mode: "number" }).notNull(),
 };
 
+// Grows with everything that is added to a usage row.
+export const usageAmount = (
+  table: Record<
+    | "requestCount"
+    | "inputTokens"
+    | "outputTokens"
+    | "cacheReadTokens"
+    | "cacheWriteTokens",
+    AnySQLiteColumn
+  >
+) =>
+  sql`${table.requestCount} + ${table.inputTokens} + ${table.outputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens}`;
+
 export const requestUsageBuckets = sqliteTable(
   "request_usage_buckets",
   {
@@ -196,6 +211,11 @@ export const requestUsageBuckets = sqliteTable(
     inputTotalTokens: integer("input_total_tokens", { mode: "number" }),
     reasoningTokens: integer("reasoning_tokens", { mode: "number" }),
     totalTokens: integer("total_tokens", { mode: "number" }),
+    // The part of usageAmount that is also in usage_quarter_hours. A server
+    // that only writes this table leaves it behind.
+    rolledUpAmount: integer("rolled_up_amount", { mode: "number" })
+      .notNull()
+      .default(0),
   },
   (table) => [
     primaryKey({
@@ -217,6 +237,10 @@ export const requestUsageBuckets = sqliteTable(
       table.bucketStart
     ),
     index("request_usage_buckets_bucket_idx").on(table.bucketStart),
+    // Holds only the minutes missing from usage_quarter_hours.
+    index("request_usage_buckets_not_rolled_up_idx")
+      .on(table.bucketStart)
+      .where(sql`${table.rolledUpAmount} <> ${usageAmount(table)}`),
   ]
 );
 
@@ -249,6 +273,11 @@ export const usageQuarterHours = sqliteTable(
         table.model,
       ],
     }),
+    // Servers that don't know this table also delete keys.
+    foreignKey({
+      columns: [table.apiKeyId],
+      foreignColumns: [apiKeys.id],
+    }).onDelete("cascade"),
     index("usage_quarter_hours_key_bucket_idx").on(
       table.apiKeyId,
       table.bucketStart
