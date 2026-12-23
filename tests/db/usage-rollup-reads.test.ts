@@ -7,13 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Database } from "../../src/db";
-import { listProviderAccountDailyTokens } from "../../src/db/repositories/account-daily-tokens";
 import { getProviderAccountUsageDetail } from "../../src/db/repositories/account-usage";
 import {
   createApiKey,
   deleteRevokedApiKey,
   revokeApiKey,
 } from "../../src/db/repositories/api-keys";
+import { listDailyUsage } from "../../src/db/repositories/daily-usage";
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
 import {
   buildRequestUsageRow,
@@ -225,14 +225,15 @@ describe("usage views answer the same with and without quarter hours", () => {
     }
   );
 
-  test("over UTC days", async () => {
-    const daily = await expectSameAnswer((database) =>
-      listProviderAccountDailyTokens(database, { days: 31, now: QUARTER })
-    );
-    expect(daily.map((account) => account.totals.requestCount)).not.toContain(
-      0
-    );
-  });
+  test.each([0, 330, 345, -210])(
+    "over days at UTC%d minutes",
+    async (utcOffsetMinutes) => {
+      const { keys } = await expectSameAnswer((database) =>
+        listDailyUsage(database, { days: 31, now: QUARTER, utcOffsetMinutes })
+      );
+      expect(keys[0]?.totals.requestCount).toBeGreaterThan(0);
+    }
+  );
 
   test("includes an older server's usage before and after its repair", async () => {
     // The window starts within the minute that the older server writes.

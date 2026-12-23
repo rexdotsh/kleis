@@ -4,8 +4,15 @@ import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import { listProviderAccountDailyTokens } from "../../src/db/repositories/account-daily-tokens";
-import { providerAccounts, requestUsageBuckets } from "../../src/db/schema";
+import {
+  listDailyAccountUsage,
+  listDailyUsage,
+} from "../../src/db/repositories/daily-usage";
+import {
+  apiKeys,
+  providerAccounts,
+  requestUsageBuckets,
+} from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 
 const DAY_MS = 86_400_000;
@@ -27,7 +34,7 @@ type BucketInput = {
   totalTokens?: number | null;
 };
 
-describe("account daily tokens", () => {
+describe("daily usage", () => {
   let client: ReturnType<typeof createClient> | undefined;
   let database: Database;
 
@@ -99,7 +106,7 @@ describe("account daily tokens", () => {
       totalTokens: 2,
     });
 
-    const [account] = await listProviderAccountDailyTokens(database, {
+    const [account] = await listDailyAccountUsage(database, {
       days: 30,
       now: NOW,
       accountIds: ["claude-a"],
@@ -140,7 +147,7 @@ describe("account daily tokens", () => {
     await insertBucket({ bucketStart: firstDay, totalTokens: 7 });
     await insertBucket({ bucketStart: TODAY + DAY_MS, totalTokens: 5000 });
 
-    const [thirty] = await listProviderAccountDailyTokens(database, {
+    const [thirty] = await listDailyAccountUsage(database, {
       days: 30,
       now: NOW,
       accountIds: ["claude-a"],
@@ -148,7 +155,7 @@ describe("account daily tokens", () => {
     expect(thirty?.daily[0]?.totalTokens).toBe(7);
     expect(thirty?.totals.totalTokens).toBe(7);
 
-    const [one] = await listProviderAccountDailyTokens(database, {
+    const [one] = await listDailyAccountUsage(database, {
       days: 1,
       now: NOW,
       accountIds: ["claude-a"],
@@ -166,7 +173,7 @@ describe("account daily tokens", () => {
       cacheWriteTokens: 3,
     });
 
-    const [account] = await listProviderAccountDailyTokens(database, {
+    const [account] = await listDailyAccountUsage(database, {
       days: 30,
       now: NOW,
       accountIds: ["claude-a"],
@@ -196,7 +203,7 @@ describe("account daily tokens", () => {
       totalTokens: 30,
     });
 
-    const all = await listProviderAccountDailyTokens(database, {
+    const all = await listDailyAccountUsage(database, {
       days: 7,
       now: NOW,
     });
@@ -211,7 +218,7 @@ describe("account daily tokens", () => {
       ["codex-a", 30],
     ]);
 
-    const claude = await listProviderAccountDailyTokens(database, {
+    const claude = await listDailyAccountUsage(database, {
       days: 7,
       now: NOW,
       provider: "claude",
@@ -221,7 +228,7 @@ describe("account daily tokens", () => {
       "claude-b",
     ]);
 
-    const picked = await listProviderAccountDailyTokens(database, {
+    const picked = await listDailyAccountUsage(database, {
       days: 7,
       now: NOW,
       accountIds: ["claude-b", "missing"],
@@ -230,5 +237,50 @@ describe("account daily tokens", () => {
       "claude-b",
     ]);
     expect(picked[0]?.daily).toHaveLength(7);
+  });
+
+  test("groups keys and accounts by the days of a UTC offset", async () => {
+    await database.insert(apiKeys).values([
+      { id: "key", key: "secret", label: "Laptop", createdAt: 1 },
+      { id: "quiet", key: "other-secret", createdAt: 2 },
+    ]);
+    // Midnight at +05:30 is 18:30 UTC the day before.
+    const midnight = TODAY - 330 * 60_000;
+    await insertBucket({ bucketStart: midnight - 60_000, totalTokens: 1 });
+    await insertBucket({ bucketStart: midnight, totalTokens: 10 });
+    await insertBucket({
+      bucketStart: NOW,
+      providerAccountId: "claude-b",
+      totalTokens: 100,
+    });
+
+    const read = (now: number) =>
+      listDailyUsage(database, { days: 2, now, utcOffsetMinutes: 330 });
+    const { keys, accounts } = await read(NOW);
+    expect(keys).toMatchObject([
+      {
+        apiKeyId: "key",
+        label: "Laptop",
+        totals: { requestCount: 3, totalTokens: 111 },
+        daily: [
+          { date: "2026-10-13", dayStart: midnight - DAY_MS, totalTokens: 1 },
+          { date: "2026-10-14", dayStart: midnight, totalTokens: 110 },
+        ],
+      },
+      { apiKeyId: "quiet", label: null, totals: { requestCount: 0 } },
+    ]);
+    expect(
+      accounts.map(({ daily }) => daily.map((day) => day.totalTokens))
+    ).toEqual([
+      [1, 10],
+      [0, 100],
+      [0, 0],
+    ]);
+
+    const nextDay = await read(TODAY + DAY_MS - 330 * 60_000);
+    expect(nextDay.keys[0]?.daily.map((day) => day.date)).toEqual([
+      "2026-10-14",
+      "2026-10-15",
+    ]);
   });
 });

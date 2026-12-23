@@ -1,10 +1,11 @@
 import type { Database } from "../db";
 import { createLookupCache } from "../db/lookup-cache";
-import {
-  listProviderAccountDailyTokens,
-  resolveDailyTokenWindow,
-} from "../db/repositories/account-daily-tokens";
 import { getProviderAccountUsageDetail } from "../db/repositories/account-usage";
+import {
+  listDailyAccountUsage,
+  listDailyUsage,
+  resolveDailyWindow,
+} from "../db/repositories/daily-usage";
 import { getDashboardUsage } from "../db/repositories/dashboard-usage";
 import { getApiKeyUsageDetail } from "../db/repositories/request-usage";
 import { toUsageBucketStart } from "../db/repositories/usage-ranges";
@@ -59,11 +60,20 @@ export const readProviderAccountUsageDetail = cacheUsage(
   getProviderAccountUsageDetail
 );
 
-export const readProviderAccountDailyTokens = cacheUsage(
-  (input: Parameters<typeof listProviderAccountDailyTokens>[1]) => [
-    resolveDailyTokenWindow(input.days, input.now),
-    input.accountIds,
-    input.provider,
+export const readDailyUsage = cacheUsage(
+  (input: Parameters<typeof listDailyUsage>[1]) => [
+    resolveDailyWindow(input),
+    input.apiKeyIds ?? null,
+    input.accountIds ?? null,
   ],
-  listProviderAccountDailyTokens
+  listDailyUsage
+);
+
+export const readDailyAccountUsage = cacheUsage(
+  (input: Parameters<typeof listDailyAccountUsage>[1]) => [
+    resolveDailyWindow(input),
+    input.accountIds ?? null,
+    input.provider ?? null,
+  ],
+  listDailyAccountUsage
 );

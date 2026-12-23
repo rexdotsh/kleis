@@ -56,12 +56,17 @@ import {
 } from "../../providers/metadata";
 import { readCodexAccessTokenUserId } from "../../providers/codex";
 import {
-  readProviderAccountDailyTokens,
+  readDailyAccountUsage,
   readProviderAccountUsageDetail,
   readUsageGroups,
 } from "../../usage/usage-cache";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
-import { resolveUsageWindow, usageWindowQuerySchema } from "./usage-window";
+import {
+  idListSchema,
+  resolveUsageWindow,
+  usageDaysSchema,
+  usageWindowQuerySchema,
+} from "./usage-window";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
 import { resolveExternalRequestUrl } from "../utils/request-origin";
 
@@ -113,36 +118,13 @@ const resetSpendBodySchema = z.strictObject({
   resetId: z.string().trim().min(1).max(300),
 });
 
-const DAILY_TOKENS_DEFAULT_DAYS = 30;
-const DAILY_TOKENS_MAX_DAYS = 90;
-
-const dailyTokensDaysSchema = z.coerce
-  .number()
-  .int()
-  .min(1)
-  .max(DAILY_TOKENS_MAX_DAYS)
-  .default(DAILY_TOKENS_DEFAULT_DAYS);
-
 const dailyTokensQuerySchema = z.strictObject({
-  days: dailyTokensDaysSchema,
+  days: usageDaysSchema,
 });
 
 const dailyTokensBatchQuerySchema = z.strictObject({
-  days: dailyTokensDaysSchema,
-  ids: z
-    .string()
-    .transform((value) =>
-      Array.from(
-        new Set(
-          value
-            .split(",")
-            .map((id) => id.trim())
-            .filter(Boolean)
-        )
-      )
-    )
-    .pipe(z.array(z.string().max(120)).min(1).max(50))
-    .optional(),
+  days: usageDaysSchema,
+  ids: idListSchema.optional(),
   provider: z.enum(providers).optional(),
 });
 
@@ -287,7 +269,7 @@ export const adminAccountsRoutes = new Hono()
     async (context) => {
       const { days, ids, provider } = context.req.valid("query");
       const now = Date.now();
-      const accounts = await readProviderAccountDailyTokens(db, {
+      const accounts = await readDailyAccountUsage(db, {
         days,
         now,
         ...(ids ? { accountIds: ids } : {}),
@@ -304,7 +286,7 @@ export const adminAccountsRoutes = new Hono()
       const { id } = context.req.valid("param");
       const { days } = context.req.valid("query");
       const now = Date.now();
-      const [account] = await readProviderAccountDailyTokens(db, {
+      const [account] = await readDailyAccountUsage(db, {
         days,
         now,
         accountIds: [id],

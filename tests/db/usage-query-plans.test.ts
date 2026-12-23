@@ -4,8 +4,11 @@ import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import { listProviderAccountDailyTokens } from "../../src/db/repositories/account-daily-tokens";
 import { getProviderAccountUsageDetail } from "../../src/db/repositories/account-usage";
+import {
+  listDailyAccountUsage,
+  listDailyUsage,
+} from "../../src/db/repositories/daily-usage";
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
 import { getApiKeyUsageDetail } from "../../src/db/repositories/request-usage";
 import {
@@ -25,20 +28,14 @@ const views: Record<string, (database: Database) => Promise<unknown>> = {
   "one account": (database) =>
     getProviderAccountUsageDetail(database, "account", SINCE),
   dashboard: (database) => getDashboardUsage(database, SINCE, DAY_MS),
-  "daily tokens": (database) =>
-    listProviderAccountDailyTokens(database, { days: 30, now: NOW }),
-  "daily tokens of one provider": (database) =>
-    listProviderAccountDailyTokens(database, {
-      days: 30,
-      now: NOW,
-      provider: "claude",
-    }),
-  "daily tokens of some accounts": (database) =>
-    listProviderAccountDailyTokens(database, {
-      days: 30,
-      now: NOW,
-      accountIds: ["account", "other"],
-    }),
+  "daily usage": (database) =>
+    listDailyUsage(database, { days: 30, now: NOW, utcOffsetMinutes: 330 }),
+  "daily usage of one provider": (database) =>
+    listDailyAccountUsage(database, { days: 30, now: NOW, provider: "claude" }),
+  "daily usage of some keys": (database) =>
+    listDailyUsage(database, { days: 30, now: NOW, apiKeyIds: ["a", "b"] }),
+  "daily usage of some accounts": (database) =>
+    listDailyUsage(database, { days: 30, now: NOW, accountIds: ["a", "b"] }),
 };
 
 const USAGE_TABLE = /request_usage_buckets|usage_quarter_hours/u;
@@ -128,6 +125,12 @@ describe("usage views read only their time range", () => {
     expect(
       plans.filter((plan) => plan.includes("not_rolled_up_idx"))
     ).toHaveLength(1);
+  });
+
+  test("daily usage of accounts leaves keys alone", async () => {
+    statements.length = 0;
+    await listDailyAccountUsage(database, { days: 30, now: NOW });
+    expect(statements.map(({ sql }) => sql).join()).not.toContain('"api_keys"');
   });
 
   test("quarter-hour repair", async () => {

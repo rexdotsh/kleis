@@ -107,7 +107,8 @@ export const usageRows = (
   );
 };
 
-// The start of the bucket a row falls in. libSQL binds the size as a REAL, so
-// the division needs an explicit integer truncation.
-export const usageBucketOf = (sizeMs: number) =>
-  sql<number>`cast(${usage.bucketStart} / ${sizeMs} as integer) * ${sizeMs}`;
+// The start of the bucket a row falls in, counting buckets from midnight at a
+// UTC offset. libSQL binds numbers as REALs, so the division needs an explicit
+// integer truncation.
+export const usageBucketOf = (sizeMs: number, offsetMs = 0) =>
+  sql<number>`cast((${usage.bucketStart} + ${offsetMs}) / ${sizeMs} as integer) * ${sizeMs} - ${offsetMs}`;
