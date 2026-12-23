@@ -18,7 +18,7 @@ import {
 } from "../../src/db/repositories/provider-accounts";
 import * as schema from "../../src/db/schema";
 import {
-  finishProviderAccountRefreshes,
+  settleProviderAccountRefreshes,
   getRoutableProviderAccount,
   importProviderAccount,
   refreshProviderAccount,
@@ -111,7 +111,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await finishProviderAccountRefreshes();
+  await settleProviderAccountRefreshes();
   setSystemTime();
   globalThis.fetch = originalFetch;
   client.close();
@@ -157,7 +157,7 @@ test.each([
       await getRoutableProviderAccount(database, "codex", Date.now())
     ).toMatchObject({ accessToken: "new-access" });
     await forceRefresh();
-    await finishProviderAccountRefreshes();
+    await settleProviderAccountRefreshes();
 
     expect(await findProviderAccountById(database, id)).toMatchObject({
       accessToken: "new-access",
@@ -179,7 +179,7 @@ test("tokens that can't be saved flag the account and are not refreshed again", 
   });
 
   await forceRefresh();
-  await finishProviderAccountRefreshes();
+  await settleProviderAccountRefreshes();
 
   expect(await findProviderAccountById(database, id)).toMatchObject({
     refreshToken: "old-refresh",
@@ -290,7 +290,7 @@ test.each([
     } finally {
       databaseWorks = true;
     }
-    await finishProviderAccountRefreshes();
+    await settleProviderAccountRefreshes();
     expect(await findProviderAccountById(database, id)).toMatchObject({
       refreshToken: "signed-in-refresh",
       lastRefreshStatus: "success",

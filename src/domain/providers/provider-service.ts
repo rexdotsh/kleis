@@ -197,12 +197,19 @@ const withUnsavedTokens = (
 };
 
 const runningRefreshes = new Set<Promise<void>>();
+let stopping = false;
 
-// Exiting earlier would lose tokens that are only in memory.
-export const finishProviderAccountRefreshes = async (): Promise<void> => {
+export const settleProviderAccountRefreshes = async (): Promise<void> => {
   while (runningRefreshes.size > 0) {
     await Promise.all(runningRefreshes);
   }
+};
+
+// Exiting during a refresh would lose the tokens that replace the spent one,
+// so none starts from here on and the running ones are waited for.
+export const stopProviderAccountRefreshes = (): Promise<void> => {
+  stopping = true;
+  return settleProviderAccountRefreshes();
 };
 
 const isRejectedWrite = (error: unknown): boolean =>
@@ -442,6 +449,10 @@ const runRefreshWithLock = async (
       return account;
     }
 
+    // Nothing may wait between this check and the token request.
+    if (stopping) {
+      throw new Error("Kleis is shutting down");
+    }
     const stopRefreshLockHeartbeat = startRefreshLockHeartbeat(
       database,
       account,
