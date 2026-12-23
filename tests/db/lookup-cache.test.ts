@@ -151,4 +151,46 @@ describe("proxy lookup caches", () => {
       }
     }
   );
+
+  test.each(["fails", "stalls"])(
+    "a reload that %s never brings back credentials replaced by a write that lost its response",
+    async (outcome) => {
+      const now = Date.now();
+      const account = await addAccount("replaced", now);
+      await getRoutableProviderAccount(database, "codex", now);
+      setSystemTime(now + 60_000);
+      const started = Promise.withResolvers<undefined>();
+      const reload = Promise.withResolvers<never>();
+      const execute = client.execute.bind(client);
+      const query = spyOn(client, "execute").mockImplementationOnce((() => {
+        started.resolve(undefined);
+        return reload.promise;
+      }) as typeof client.execute);
+      try {
+        const waiting = getRoutableProviderAccount(database, "codex", now);
+        await started.promise;
+        query.mockImplementationOnce((async (statement: InStatement) => {
+          await execute(statement);
+          throw new Error("ECONNRESET");
+        }) as typeof client.execute);
+        await expect(
+          updateProviderAccountTokens(database, account.id, {
+            accessToken: "token-new",
+            refreshToken: "refresh-new",
+            expiresAt: account.expiresAt,
+            lastRefreshStatus: "success",
+            now,
+          })
+        ).rejects.toThrow();
+        const later = await getRoutableProviderAccount(database, "codex", now);
+        expect(later?.accessToken).toBe("token-new");
+        if (outcome === "fails") {
+          reload.reject(new Error("ECONNRESET"));
+        }
+        expect((await waiting)?.accessToken).toBe("token-new");
+      } finally {
+        query.mockRestore();
+      }
+    }
+  );
 });

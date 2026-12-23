@@ -1,4 +1,6 @@
 import { errorLogFields, hashLogId, logWarn } from "../utils/log";
+import { lookupReaderFor } from "./connect";
+import type { Database } from "./index";
 
 // Turso is a network round trip away and sometimes unreachable, so the proxy
 // answers the lookups it makes on every request from memory.
@@ -179,7 +181,7 @@ export const createLookupCache = <V>(
     const run = async (): Promise<V> => {
       try {
         const value = await loadWithRetry();
-        if (flights.get(key) === flight && flight.dropped === droppedNow()) {
+        if (flights.get(key) === flight && isCurrent(flight)) {
           const loggedAt = entries.get(key)?.loggedAt;
           entries.delete(key);
           if (entries.size >= MAX_ENTRIES) {
@@ -196,7 +198,12 @@ export const createLookupCache = <V>(
         return value;
       } catch (error) {
         const entry = entries.get(key);
-        if (flights.get(key) === flight && entry && canFallBack(entry)) {
+        if (
+          flights.get(key) === flight &&
+          isCurrent(flight) &&
+          entry &&
+          canFallBack(entry)
+        ) {
           recordFailure(key, entry, flight, error);
         }
         throw error;
@@ -217,16 +224,19 @@ export const createLookupCache = <V>(
     return flight;
   };
 
+  // `load` reads from the database it is given, which ends stalled reads.
   const get = async (
-    database: object,
+    database: Database,
     key: string,
-    load: () => Promise<V>
+    load: (reader: Database) => Promise<V>
   ): Promise<V> => {
     const store = storeFor(database);
     const cached = store.entries.get(key);
     const joinLoad = (): Flight<V> => {
       const flight = store.flights.get(key);
-      return flight && isCurrent(flight) ? flight : startLoad(store, key, load);
+      return flight && isCurrent(flight)
+        ? flight
+        : startLoad(store, key, () => load(lookupReaderFor(database)));
     };
 
     if (cached && isFresh(cached)) {
@@ -252,13 +262,17 @@ export const createLookupCache = <V>(
         ? Promise.race([loaded, flight.overdue])
         : loaded);
     } catch (error) {
-      if (!fallback && flight.dropped === droppedNow()) {
+      if (!fallback && isCurrent(flight)) {
         throw error;
       }
     }
+    // A write during the wait may have replaced both the value this read
+    // returned and the cached one.
+    if (!isCurrent(flight)) {
+      return get(database, key, load);
+    }
     if (answer) {
-      // A write during the read may have replaced what it returned.
-      return isCurrent(flight) ? answer.value : get(database, key, load);
+      return answer.value;
     }
     return fallback && canFallBack(fallback)
       ? fallback.value

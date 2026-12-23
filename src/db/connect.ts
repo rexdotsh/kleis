@@ -1,30 +1,44 @@
-import { createClient, LibsqlError } from "@libsql/client";
+import { type Client, createClient, LibsqlError } from "@libsql/client";
 import { Sqlite3Client } from "@libsql/client/sqlite3";
 import { expandConfig, isInMemoryConfig } from "@libsql/core/config";
 import { DrizzleQueryError } from "drizzle-orm/errors";
-import { drizzle } from "drizzle-orm/libsql";
+import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import * as schema from "./schema";
 
 class TransactionReentryError extends Error {}
 
-// The remote client runs at most 20 requests at once and never gives up on
-// one, so stalled requests would keep every later query waiting.
-const REQUEST_TIMEOUT_MS = 10_000;
+const LOOKUP_TIMEOUT_MS = 10_000;
+
+type ConnectedDatabase = LibSQLDatabase<typeof schema> & { $client: Client };
+const lookupReaders = new WeakMap<ConnectedDatabase, ConnectedDatabase>();
+
+// Where the lookup cache reads from: a second client for a remote database,
+// and the database itself for a local one.
+export const lookupReaderFor = (
+  database: ConnectedDatabase
+): ConnectedDatabase => lookupReaders.get(database) ?? database;
 
 export const connectDatabase = (
   url: string,
   authToken: string,
-  requestTimeoutMs = REQUEST_TIMEOUT_MS
-) => {
-  const client = createClient({
-    url,
-    authToken,
-    fetch: (request: Request) =>
-      fetch(request, { signal: AbortSignal.timeout(requestTimeoutMs) }),
-  });
+  lookupTimeoutMs = LOOKUP_TIMEOUT_MS
+): ConnectedDatabase => {
+  const client = createClient({ url, authToken });
   const database = drizzle(client, { schema });
+  if (client.protocol === "http") {
+    // A client runs at most 20 requests at once and can't cancel one, so
+    // stalled lookups would block later queries. Only lookups get a deadline:
+    // an aborted write may still commit after it was reported as failed.
+    const reader = createClient({
+      url,
+      authToken,
+      fetch: (request: Request) =>
+        fetch(request, { signal: AbortSignal.timeout(lookupTimeoutMs) }),
+    });
+    lookupReaders.set(database, drizzle(reader, { schema }));
+  }
   if (!(client instanceof Sqlite3Client)) {
     return database;
   }

@@ -882,8 +882,8 @@ export const findPinnedProviderAccounts = (
   return pinnedAccountCache.get(
     database,
     `pinned:${provider}:${ids.join(",")}`,
-    async () =>
-      (await findProviderAccountsByIds(database, ids)).filter(
+    async (reader) =>
+      (await findProviderAccountsByIds(reader, ids)).filter(
         (candidate) => candidate.provider === provider
       )
   );
@@ -907,7 +907,7 @@ export const findRoutingCandidates = async (
   const primary = await routableAccountCache.get(
     database,
     `primary:${provider}`,
-    () => findPrimaryProviderAccount(database, provider)
+    (reader) => findPrimaryProviderAccount(reader, provider)
   );
   return primary ? [primary] : [];
 };

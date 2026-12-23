@@ -270,8 +270,8 @@ export const findActiveApiKeyByValue = async (
   keyValue: string,
   now: number
 ): Promise<ApiKeyRecord | null> => {
-  const record = await apiKeyByValueCache.get(database, keyValue, () =>
-    findActiveApiKey(database, eq(apiKeys.key, keyValue), now)
+  const record = await apiKeyByValueCache.get(database, keyValue, (reader) =>
+    findActiveApiKey(reader, eq(apiKeys.key, keyValue), now)
   );
   return record && isActiveAt(record, now) ? record : null;
 };
@@ -300,9 +300,9 @@ export const findActiveApiKeyByModelsDiscoveryToken = async (
   const record = await apiKeyByModelsTokenCache.get(
     database,
     modelsDiscoveryToken,
-    () =>
+    (reader) =>
       findActiveApiKey(
-        database,
+        reader,
         eq(apiKeys.modelsDiscoveryToken, modelsDiscoveryToken),
         now
       )

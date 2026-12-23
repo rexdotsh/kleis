@@ -88,8 +88,8 @@ const hasExhaustedLimits = (
 };
 
 export const summarizeProviderAccountHealth = async (database: Database) => {
-  const accounts = await accountCache.get(database, "all", () =>
-    listProviderAccounts(database)
+  const accounts = await accountCache.get(database, "all", (reader) =>
+    listProviderAccounts(reader)
   );
   const summary = { codex: emptyCounts(), claude: emptyCounts() };
   const now = Date.now();

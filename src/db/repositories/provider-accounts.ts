@@ -103,8 +103,8 @@ const configuredProvidersCache = createLookupCache<Provider[]>(15_000, {
 export const listConfiguredProviders = (
   database: Database
 ): Promise<Provider[]> =>
-  configuredProvidersCache.get(database, "all", async () => {
-    const rows = await database
+  configuredProvidersCache.get(database, "all", async (reader) => {
+    const rows = await reader
       .select({
         provider: providerAccounts.provider,
       })
