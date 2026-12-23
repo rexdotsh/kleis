@@ -25,6 +25,7 @@ import {
   restoreProviderAccountSnapshots,
   warmProviderAccountQuotas,
 } from "./domain/providers/provider-account-tracking";
+import { finishProviderAccountRefreshes } from "./domain/providers/provider-service";
 import { scheduleProviderAccountRefresh } from "./domain/providers/scheduled-refresh";
 import { gracefulShutdown } from "./http/graceful-shutdown";
 import { resolveRequestIdleTimeout } from "./http/utils/request-timeout";
@@ -66,6 +67,7 @@ gracefulShutdown.beforeExit(flushProxyUsage);
 gracefulShutdown.beforeExit(accountSnapshots.flush);
 gracefulShutdown.beforeExit(flushProxyFailureLogs);
 gracefulShutdown.beforeExit(stopProviderAccountRefresh);
+gracefulShutdown.beforeExit(finishProviderAccountRefreshes);
 gracefulShutdown.install();
 
 setTimeout(() => {

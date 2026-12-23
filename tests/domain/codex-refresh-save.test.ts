@@ -1,0 +1,214 @@
+import { createClient, LibsqlError } from "@libsql/client";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  type Mock,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
+import { drizzle } from "drizzle-orm/libsql";
+import { migrate } from "drizzle-orm/libsql/migrator";
+
+import type { Database } from "../../src/db";
+import { findProviderAccountById } from "../../src/db/repositories/provider-accounts";
+import * as schema from "../../src/db/schema";
+import {
+  finishProviderAccountRefreshes,
+  getRoutableProviderAccount,
+  refreshProviderAccount,
+} from "../../src/domain/providers/provider-service";
+
+const { providerAccounts } = schema;
+const id = "codex-account";
+const originalFetch = globalThis.fetch;
+let client: ReturnType<typeof createClient>;
+let database: Database;
+let spentTokens: (string | null)[];
+let logs: Mock<(...args: unknown[]) => void>[];
+
+const connectionReset = () =>
+  Object.assign(new TypeError("The socket connection was closed"), {
+    code: "ECONNRESET",
+  });
+
+// Runs `fault` in place of each write that stores rotated tokens; it returns
+// true once the database works again.
+const onTokenWrite = (
+  fault: (commit: () => Promise<unknown>, attempt: number) => Promise<boolean>
+) => {
+  const execute = client.execute.bind(client) as (
+    statement: unknown
+  ) => ReturnType<typeof client.execute>;
+  let attempts = 0;
+  client.execute = (async (statement: { sql: string }) => {
+    const [assignments = ""] = statement.sql.split(" where ");
+    if (/^update .*"access_token"/u.test(assignments)) {
+      attempts++;
+      if (!(await fault(() => execute(statement), attempts))) {
+        throw connectionReset();
+      }
+    }
+    return execute(statement);
+  }) as typeof client.execute;
+};
+
+const forceRefresh = () =>
+  refreshProviderAccount(database, id, Date.now(), { force: true });
+
+beforeEach(async () => {
+  logs = [
+    spyOn(console, "warn").mockImplementation(() => undefined),
+    spyOn(console, "info").mockImplementation(() => undefined),
+  ];
+  client = createClient({ url: ":memory:" });
+  database = drizzle(client, { schema });
+  await migrate(database, { migrationsFolder: "./drizzle/migrations" });
+  const now = Date.now();
+  await database.insert(providerAccounts).values({
+    id,
+    provider: "codex",
+    isPrimary: true,
+    accessToken: "old-access",
+    refreshToken: "old-refresh",
+    expiresAt: now + 3_600_000,
+    createdAt: now,
+    updatedAt: now,
+  });
+  spentTokens = [];
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    spentTokens.push(
+      new URLSearchParams(String(init?.body)).get("refresh_token")
+    );
+    return Response.json({
+      access_token: "new-access",
+      refresh_token: "new-refresh",
+      expires_in: 864_000,
+    });
+  }) as unknown as typeof fetch;
+});
+
+afterEach(async () => {
+  await finishProviderAccountRefreshes();
+  setSystemTime();
+  globalThis.fetch = originalFetch;
+  client.close();
+  for (const log of logs) {
+    log.mockRestore();
+  }
+});
+
+test.each([
+  [
+    "committed but lost its response",
+    async (commit: () => Promise<unknown>, attempt: number) => {
+      if (attempt === 1) {
+        await commit();
+        return false;
+      }
+      return true;
+    },
+  ],
+  [
+    "failed twice",
+    (_commit: () => Promise<unknown>, attempt: number) =>
+      Promise.resolve(attempt > 2),
+  ],
+  [
+    "failed until another instance took over the lock and was refused",
+    async (_commit: () => Promise<unknown>, attempt: number) => {
+      await database.update(providerAccounts).set({
+        refreshLockToken: "other-instance",
+        refreshLockExpiresAt: Date.now() + 45_000,
+        lastRefreshStatus: "reauthorize",
+      });
+      return attempt > 1;
+    },
+  ],
+])(
+  "rotated tokens are used and saved when the write %s",
+  async (_name, fault) => {
+    onTokenWrite(fault);
+
+    expect(await forceRefresh()).toMatchObject({ accessToken: "new-access" });
+    expect(
+      await getRoutableProviderAccount(database, "codex", Date.now())
+    ).toMatchObject({ accessToken: "new-access" });
+    await forceRefresh();
+    await finishProviderAccountRefreshes();
+
+    expect(await findProviderAccountById(database, id)).toMatchObject({
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      lastRefreshStatus: "success",
+    });
+    expect(spentTokens).toEqual(["old-refresh"]);
+  }
+);
+
+test("tokens that can't be saved flag the account and are not refreshed again", async () => {
+  onTokenWrite((_commit, attempt) => {
+    if (attempt === 2) {
+      setSystemTime(Date.now() + 11 * 60_000);
+    }
+    return Promise.resolve(false);
+  });
+
+  await forceRefresh();
+  await finishProviderAccountRefreshes();
+
+  expect(await findProviderAccountById(database, id)).toMatchObject({
+    refreshToken: "old-refresh",
+    lastRefreshStatus: "reauthorize",
+    refreshLockToken: null,
+  });
+  await expect(forceRefresh()).rejects.toThrow("needs reauthorization");
+  expect(spentTokens).toEqual(["old-refresh"]);
+});
+
+const storeNewerTokens = () =>
+  database.update(providerAccounts).set({
+    accessToken: "newer-access",
+    refreshToken: "newer-refresh",
+    lastRefreshStatus: "success",
+  });
+
+test.each([
+  [
+    "the database rejects the write",
+    () =>
+      onTokenWrite(async (_commit, attempt) => {
+        if (attempt === 1) {
+          // The replacement below goes through the same hook.
+          await storeNewerTokens();
+          throw new LibsqlError("rejected", "SQLITE_CONSTRAINT");
+        }
+        return true;
+      }),
+  ],
+  [
+    "upstream refuses the spent token",
+    () => {
+      globalThis.fetch = (async () => {
+        await storeNewerTokens();
+        return Response.json(
+          { error: { code: "refresh_token_reused" } },
+          { status: 400 }
+        );
+      }) as unknown as typeof fetch;
+    },
+  ],
+])(
+  "a failed refresh keeps newer stored tokens when %s",
+  async (_name, arrange) => {
+    arrange();
+
+    expect(await forceRefresh()).toMatchObject({ accessToken: "newer-access" });
+    expect(await findProviderAccountById(database, id)).toMatchObject({
+      accessToken: "newer-access",
+      refreshToken: "newer-refresh",
+      lastRefreshStatus: "success",
+    });
+  }
+);

@@ -576,13 +576,14 @@ type UpdateProviderAccountTokensInput = {
   expiresAt: number;
   accountId?: string | null;
   metadata?: ProviderAccountMetadata | null;
-  refreshLockToken?: string;
   expectedRefreshToken?: string;
   expectedAccountUserId?: string;
   lastRefreshStatus: "success" | "failed";
   now: number;
 };
 
+// expectedRefreshToken is the token this refresh spent. A row that still holds
+// it always needs the new one, whoever owns the refresh lock by now.
 export const updateProviderAccountTokens = withInvalidation(
   async (
     database: Database,
@@ -611,12 +612,6 @@ export const updateProviderAccountTokens = withInvalidation(
 
     const whereClause = and(
       eq(providerAccounts.id, id),
-      ...(input.refreshLockToken
-        ? [
-            eq(providerAccounts.refreshLockToken, input.refreshLockToken),
-            gt(providerAccounts.refreshLockExpiresAt, Date.now()),
-          ]
-        : []),
       ...(input.expectedRefreshToken
         ? [eq(providerAccounts.refreshToken, input.expectedRefreshToken)]
         : []),
@@ -637,32 +632,31 @@ export const updateProviderAccountTokens = withInvalidation(
   }
 );
 
+// Only lands on the tokens the refresh started from, so it can't mark an
+// account that already holds newer ones.
 export const recordProviderAccountRefreshFailure = withInvalidation(
   async (
     database: Database,
-    id: string,
-    now: number,
-    refreshLockToken?: string,
-    status?: string,
-    retryAt: number | null = null
+    account: Pick<ProviderAccountRecord, "id" | "accessToken" | "refreshToken">,
+    input: { status: string; retryAt: number | null; now: number }
   ): Promise<void> => {
-    const whereClause = refreshLockToken
-      ? and(
-          eq(providerAccounts.id, id),
-          eq(providerAccounts.refreshLockToken, refreshLockToken),
-          gt(providerAccounts.refreshLockExpiresAt, Date.now())
-        )
-      : eq(providerAccounts.id, id);
-
     await database
       .update(providerAccounts)
       .set({
-        lastRefreshAt: now,
-        lastRefreshStatus: status ?? "failed",
-        refreshRetryAt: retryAt,
-        updatedAt: now,
+        lastRefreshAt: input.now,
+        lastRefreshStatus: input.status,
+        refreshRetryAt: input.retryAt,
+        updatedAt: input.now,
       })
-      .where(whereClause);
+      .where(
+        and(
+          eq(providerAccounts.id, account.id),
+          eq(providerAccounts.accessToken, account.accessToken),
+          account.refreshToken === null
+            ? isNull(providerAccounts.refreshToken)
+            : eq(providerAccounts.refreshToken, account.refreshToken)
+        )
+      );
   }
 );
 
@@ -758,11 +752,11 @@ export const extendProviderAccountRefreshLock = withInvalidation(
         refreshLockExpiresAt: input.expiresAt,
         updatedAt: input.now,
       })
+      // An expired lock is still extended while nobody else has taken it.
       .where(
         and(
           eq(providerAccounts.id, id),
-          eq(providerAccounts.refreshLockToken, input.token),
-          gt(providerAccounts.refreshLockExpiresAt, input.now)
+          eq(providerAccounts.refreshLockToken, input.token)
         )
       );
 

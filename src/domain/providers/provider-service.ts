@@ -27,7 +27,7 @@ import type {
   ProviderOAuthStartResult,
   ProviderTokenResult,
 } from "../../providers/types";
-import { errorLogFields, logWarn } from "../../utils/log";
+import { errorLogFields, logInfo, logWarn } from "../../utils/log";
 import { sleep } from "../../utils/sleep";
 import { createLookupCache } from "../../db/lookup-cache";
 
@@ -49,6 +49,10 @@ const CODEX_EARLY_REFRESH_MS = 5 * 60_000;
 const CODEX_EARLY_REFRESH_MIN_LIFETIME_MS = 2 * CODEX_EARLY_REFRESH_MS;
 const REFRESH_RETRY_MIN_MS = 60_000;
 const REFRESH_RETRY_MAX_MS = 30 * 60_000;
+const TOKEN_SAVE_ATTEMPT_TIMEOUT_MS = 5000;
+const TOKEN_SAVE_RETRY_MIN_MS = 250;
+const TOKEN_SAVE_RETRY_MAX_MS = 5000;
+const TOKEN_SAVE_GIVE_UP_MS = 10 * 60_000;
 
 // A successful write records the token's issue time in lastRefreshAt, and a
 // new account has never been refreshed. A failed refresh overwrites it, so the
@@ -168,6 +172,66 @@ const unlessAborted = <T>(
   });
 };
 
+// Refreshed accounts whose new tokens the database hasn't confirmed yet. Their
+// old refresh token is spent, so requests use these until the save lands.
+const unsavedRefreshes = new Map<string, ProviderAccountRecord>();
+const runningRefreshes = new Set<Promise<void>>();
+
+// Exiting earlier would lose tokens that are only in memory.
+export const finishProviderAccountRefreshes = async (): Promise<void> => {
+  while (runningRefreshes.size > 0) {
+    await Promise.all(runningRefreshes);
+  }
+};
+
+const isRejectedWrite = (error: unknown): boolean =>
+  error instanceof ProviderAccountNeedsReauthorizationError ||
+  errorLogFields(error).errorMessage.includes("SQLITE_CONSTRAINT");
+
+// A failed write may still have landed, or land later. It only applies to the
+// refresh token it replaces, so it is repeated until the row holds a new one.
+const saveUntilConfirmed = async (
+  database: Database,
+  account: ProviderAccountRecord,
+  write: (rowUser: string) => Promise<ProviderAccountRecord | null>,
+  onUnconfirmed: (error: unknown) => void
+): Promise<ProviderAccountRecord | null> => {
+  const giveUpAt = Date.now() + TOKEN_SAVE_GIVE_UP_MS;
+  let rowUser = account.accountUserId;
+  const attempt = async (): Promise<ProviderAccountRecord | null> => {
+    const written = await write(rowUser);
+    if (written) {
+      return written;
+    }
+    const current = await findProviderAccountById(database, account.id);
+    if (!current || current.refreshToken !== account.refreshToken) {
+      return current;
+    }
+    if (current.accountUserId !== rowUser) {
+      rowUser = current.accountUserId;
+      return attempt();
+    }
+    throw new Error("Provider account changed while saving its tokens");
+  };
+
+  let delay = TOKEN_SAVE_RETRY_MIN_MS;
+  while (true) {
+    try {
+      return await unlessAborted(
+        attempt(),
+        AbortSignal.timeout(TOKEN_SAVE_ATTEMPT_TIMEOUT_MS)
+      );
+    } catch (error) {
+      if (isRejectedWrite(error) || Date.now() >= giveUpAt) {
+        throw error;
+      }
+      onUnconfirmed(error);
+    }
+    await sleep(delay);
+    delay = Math.min(delay * 2, TOKEN_SAVE_RETRY_MAX_MS);
+  }
+};
+
 const startRefreshLockHeartbeat = (
   database: Database,
   account: ProviderAccountRecord,
@@ -256,14 +320,44 @@ type RefreshPrecondition = {
   ifRefreshedBefore?: number;
 };
 
-const refreshProviderAccountWithLock = async (
+// Resolves with the new tokens as soon as they are usable; if the database
+// doesn't confirm them, the refresh keeps its lock and saves them afterwards.
+const refreshProviderAccountWithLock = (
   database: Database,
   accountId: string,
   lockToken: string,
   forceRefresh: boolean,
   only: RefreshPrecondition = {}
 ): Promise<ProviderAccountRecord | null> => {
+  const { promise, resolve, reject } =
+    Promise.withResolvers<ProviderAccountRecord | null>();
+  const running = runRefreshWithLock(
+    database,
+    accountId,
+    lockToken,
+    forceRefresh,
+    only,
+    resolve
+  )
+    .then(resolve, reject)
+    .finally(() => runningRefreshes.delete(running));
+  runningRefreshes.add(running);
+  return promise;
+};
+
+const runRefreshWithLock = async (
+  database: Database,
+  accountId: string,
+  lockToken: string,
+  forceRefresh: boolean,
+  only: RefreshPrecondition,
+  onUsable: (account: ProviderAccountRecord) => void
+): Promise<ProviderAccountRecord | null> => {
   try {
+    const unsaved = unsavedRefreshes.get(accountId);
+    if (unsaved) {
+      return unsaved;
+    }
     const account = await findProviderAccountById(database, accountId);
     if (!account) {
       return null;
@@ -314,13 +408,19 @@ const refreshProviderAccountWithLock = async (
         refreshToken,
         expiresAt: assertExpiresAt(tokens.expiresAt, refreshNow),
         accountId: tokens.accountId,
-        refreshLockToken: lockToken,
         ...(account.refreshToken
           ? { expectedRefreshToken: account.refreshToken }
           : {}),
         lastRefreshStatus: "success" as const,
         now: refreshNow,
       };
+      const metadataFor = (rowUser: string) =>
+        tokens.metadata?.provider === "codex"
+          ? {
+              ...tokens.metadata,
+              chatgptUserId: refreshedUser || rowUser || null,
+            }
+          : tokens.metadata;
       // Each write only lands on the user it was checked against, so a user
       // attached during the refresh is never replaced or cleared.
       const writeTokens = async (rowUser: string) => {
@@ -329,13 +429,7 @@ const refreshProviderAccountWithLock = async (
             "Provider refresh returned a different user; reauthorize the account"
           );
         }
-        const metadata =
-          tokens.metadata?.provider === "codex"
-            ? {
-                ...tokens.metadata,
-                chatgptUserId: refreshedUser || rowUser || null,
-              }
-            : tokens.metadata;
+        const metadata = metadataFor(rowUser);
         try {
           try {
             return await updateProviderAccountTokens(database, account.id, {
@@ -365,32 +459,57 @@ const refreshProviderAccountWithLock = async (
         }
       };
 
-      let rowUser = account.accountUserId;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const updated = await writeTokens(rowUser);
-        if (updated) {
-          return updated;
+      const onUnconfirmed = (error: unknown) => {
+        if (unsavedRefreshes.has(account.id)) {
+          return;
         }
-        const current = await findProviderAccountById(database, account.id);
+        logWarn("provider_token_save_retrying", {
+          provider: account.provider,
+          providerAccountId: account.id,
+          ...errorLogFields(error),
+        });
+        const refreshed: ProviderAccountRecord = {
+          ...account,
+          accessToken,
+          refreshToken,
+          expiresAt: updateInput.expiresAt,
+          accountId: tokens.accountId,
+          metadata: metadataFor(account.accountUserId),
+          lastRefreshAt: refreshNow,
+          lastRefreshStatus: "success",
+          refreshRetryAt: null,
+        };
+        unsavedRefreshes.set(account.id, refreshed);
+        onUsable(refreshed);
+      };
+
+      try {
+        const saved = await saveUntilConfirmed(
+          database,
+          account,
+          writeTokens,
+          onUnconfirmed
+        );
+        if (unsavedRefreshes.has(account.id)) {
+          logInfo("provider_token_save_recovered", {
+            provider: account.provider,
+            providerAccountId: account.id,
+            elapsedMs: Date.now() - refreshNow,
+          });
+        }
+        return saved;
+      } catch (error) {
         if (
-          current &&
-          isNewerUnexpiredCredential(current, account.accessToken)
+          error instanceof ProviderAccountNeedsReauthorizationError ||
+          refreshToken === account.refreshToken
         ) {
-          return current;
+          throw error;
         }
-        // Only a write that failed on the user alone is checked again against
-        // the row's current user.
-        const ownsRefresh =
-          current?.refreshLockToken === lockToken &&
-          (current.refreshLockExpiresAt ?? 0) > Date.now() &&
-          (!account.refreshToken ||
-            current.refreshToken === account.refreshToken);
-        if (!ownsRefresh || current.accountUserId === rowUser) {
-          break;
-        }
-        rowUser = current.accountUserId;
+        // The stored refresh token is spent, so another refresh can't help.
+        throw new ProviderAccountNeedsReauthorizationError(
+          `Refreshed Codex tokens could not be saved; reauthorize the account (${errorLogFields(error).errorMessage})`
+        );
       }
-      throw new Error("Codex refresh lost its credential lock");
     } catch (error) {
       const status =
         error instanceof ProviderAccountNeedsReauthorizationError
@@ -405,18 +524,30 @@ const refreshProviderAccountWithLock = async (
         elapsedMs: Date.now() - refreshNow,
         ...errorLogFields(error),
       });
-      await recordProviderAccountRefreshFailure(
-        database,
-        account.id,
-        refreshNow,
-        lockToken,
+      await recordProviderAccountRefreshFailure(database, account, {
         status,
-        status === "reauthorize"
-          ? null
-          : nextRefreshRetryAt(account, error, refreshNow)
+        retryAt:
+          status === "reauthorize"
+            ? null
+            : nextRefreshRetryAt(account, error, refreshNow),
+        now: refreshNow,
+      }).catch((recordError: unknown) => {
+        logWarn("provider_refresh_failure_not_recorded", {
+          provider: account.provider,
+          providerAccountId: account.id,
+          ...errorLogFields(recordError),
+        });
+      });
+      // Upstream also refuses a refresh token another process already used.
+      const current = await findProviderAccountById(database, account.id).catch(
+        () => null
       );
+      if (current && isNewerUnexpiredCredential(current, account.accessToken)) {
+        return current;
+      }
       throw error;
     } finally {
+      unsavedRefreshes.delete(account.id);
       stopRefreshLockHeartbeat();
     }
   } finally {
@@ -438,6 +569,10 @@ export const refreshProviderAccountAfterAuthFailure = async (
   signal?: AbortSignal
 ): Promise<ProviderAccountRecord | null> => {
   signal?.throwIfAborted();
+  const unsaved = unsavedRefreshes.get(accountId);
+  if (unsaved) {
+    return unsaved;
+  }
   const pending = inFlightRefreshes.get(accountId);
   if (pending) {
     const shared = await unlessAborted(pending, signal);
@@ -756,6 +891,10 @@ export const refreshProviderAccount = (
     ifRefreshedBefore?: number;
   }
 ): Promise<ProviderAccountRecord | null> => {
+  const unsaved = unsavedRefreshes.get(accountId);
+  if (unsaved) {
+    return Promise.resolve(unsaved);
+  }
   const force = input?.force ?? false;
   const ifRefreshedBefore = input?.ifRefreshedBefore;
   if (ifRefreshedBefore === undefined) {
@@ -928,6 +1067,10 @@ export const getRoutableProviderAccount = async (
     return null;
   }
 
+  const unsaved = unsavedRefreshes.get(account.id);
+  if (unsaved) {
+    return unsaved;
+  }
   if (!isRefreshDue(account, now)) {
     return account;
   }

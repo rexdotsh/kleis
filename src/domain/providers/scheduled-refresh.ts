@@ -80,8 +80,7 @@ const readRefreshIntervalHours = (): number => {
 };
 
 // Checks hourly so restarts and deploys don't push a due refresh back. The
-// returned stop waits for the account being refreshed, so a rotated refresh
-// token is saved before the process exits.
+// returned stop waits for the account being refreshed.
 export const scheduleProviderAccountRefresh = (
   database: Database
 ): (() => Promise<void>) => {
