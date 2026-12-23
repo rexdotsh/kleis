@@ -79,15 +79,14 @@ const readRefreshIntervalHours = (): number => {
   return DEFAULT_REFRESH_INTERVAL_HOURS;
 };
 
-// Checks hourly so restarts and deploys don't push a due refresh back. The
-// returned stop waits for the account being refreshed.
+// Checks hourly so restarts and deploys don't push a due refresh back.
 export const scheduleProviderAccountRefresh = (
   database: Database
-): (() => Promise<void>) => {
+): (() => void) => {
   const intervalHours = readRefreshIntervalHours();
   if (intervalHours === 0) {
     logInfo("provider_scheduled_refresh_disabled");
-    return () => Promise.resolve();
+    return () => undefined;
   }
 
   const controller = new AbortController();
@@ -111,10 +110,9 @@ export const scheduleProviderAccountRefresh = (
   const checks = setInterval(check, CHECK_INTERVAL_MS);
   checks.unref();
 
-  return async () => {
+  return () => {
     clearTimeout(firstCheck);
     clearInterval(checks);
     controller.abort();
-    await running;
   };
 };

@@ -207,17 +207,17 @@ const withUnsavedTokens = (
 const runningRefreshes = new Set<Promise<void>>();
 let stopping = false;
 
+// The slot taking over refreshes accounts from here on, so a late refresh here
+// can't run out of time to save its tokens.
+export const stopProviderAccountRefreshes = (): void => {
+  stopping = true;
+};
+
+// Exiting during a refresh would lose the tokens that replace the spent one.
 export const settleProviderAccountRefreshes = async (): Promise<void> => {
   while (runningRefreshes.size > 0) {
     await Promise.all(runningRefreshes);
   }
-};
-
-// Exiting during a refresh would lose the tokens that replace the spent one,
-// so none starts from here on and the running ones are waited for.
-export const stopProviderAccountRefreshes = (): Promise<void> => {
-  stopping = true;
-  return settleProviderAccountRefreshes();
 };
 
 const isRejectedWrite = (error: unknown): boolean =>

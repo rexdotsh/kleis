@@ -21,6 +21,7 @@ const readDurationMs = (name: string, fallback: number): number => {
 export const createGracefulShutdown = () => {
   let draining: Promise<DrainOutcome> | null = null;
   let server: StoppableServer | null = null;
+  const drainStartHooks: Array<() => void> = [];
   const beforeExitHooks: Array<() => Promise<void>> = [];
 
   const drain = (input: {
@@ -28,6 +29,9 @@ export const createGracefulShutdown = () => {
     timeoutMs: number;
   }): Promise<DrainOutcome> => {
     draining ??= (async () => {
+      for (const hook of drainStartHooks) {
+        hook();
+      }
       const current = server;
       if (!current) {
         return "drained" as const;
@@ -56,6 +60,9 @@ export const createGracefulShutdown = () => {
       server ??= value;
     },
     drain,
+    onDrainStart: (hook: () => void): void => {
+      drainStartHooks.push(hook);
+    },
     beforeExit: (hook: () => Promise<void>): void => {
       beforeExitHooks.push(hook);
     },
