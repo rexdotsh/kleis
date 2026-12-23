@@ -51,19 +51,27 @@ const MODELS_DEV_CACHE_TTL_MS = 5 * 60 * 1000;
 const CODEX_FALLBACK_MODEL_ID_PATTERN = /^gpt-[\d.]+-[a-z]+$/u;
 const CODEX_FALLBACK_MODES = new Set(["fast", "ultrafast"]);
 
-const fetchModelsDevJson = async (url: string): Promise<JsonObject> => {
+const requestModelsDev = async (
+  url: string,
+  etag?: string | null
+): Promise<Response> => {
   const response = await fetch(url, {
     method: "GET",
     signal: AbortSignal.timeout(10_000),
     headers: {
       accept: "application/json",
+      ...(etag ? { "if-none-match": etag } : {}),
     },
   });
 
-  if (!response.ok) {
+  if (!response.ok && !(etag && response.status === 304)) {
     throw new Error(`models.dev request failed with status ${response.status}`);
   }
 
+  return response;
+};
+
+const readModelsDevJson = async (response: Response): Promise<JsonObject> => {
   const value = await readResponseJson(response, "models.dev response");
   if (!isObjectRecord(value)) {
     throw new Error("models.dev payload is not an object");
@@ -110,8 +118,23 @@ const parseCodexModelIds = (
 };
 
 let cachedModelsDevRegistry: ModelsDevRegistry | null = null;
+let cachedModelsDevRegistryEtag: string | null = null;
 let cachedModelsDevRegistryExpiresAt = 0;
 let inFlightModelsDevRegistryRequest: Promise<ModelsDevRegistry> | null = null;
+
+const loadModelsDevRegistry = async (): Promise<ModelsDevRegistry> => {
+  const response = await requestModelsDev(
+    MODELS_DEV_URL,
+    cachedModelsDevRegistryEtag
+  );
+  // Keeping the same object keeps the catalogs built from it cached.
+  if (response.status !== 304 || !cachedModelsDevRegistry) {
+    cachedModelsDevRegistry = await readModelsDevJson(response);
+    cachedModelsDevRegistryEtag = response.headers.get("etag");
+  }
+  cachedModelsDevRegistryExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
+  return cachedModelsDevRegistry;
+};
 
 const fetchModelsDevRegistry = async (options?: {
   forceRefresh?: boolean;
@@ -126,15 +149,9 @@ const fetchModelsDevRegistry = async (options?: {
   }
 
   if (!inFlightModelsDevRegistryRequest) {
-    inFlightModelsDevRegistryRequest = fetchModelsDevJson(MODELS_DEV_URL)
-      .then((registry) => {
-        cachedModelsDevRegistry = registry;
-        cachedModelsDevRegistryExpiresAt = Date.now() + MODELS_DEV_CACHE_TTL_MS;
-        return registry;
-      })
-      .finally(() => {
-        inFlightModelsDevRegistryRequest = null;
-      });
+    inFlightModelsDevRegistryRequest = loadModelsDevRegistry().finally(() => {
+      inFlightModelsDevRegistryRequest = null;
+    });
   }
 
   try {
@@ -159,7 +176,8 @@ export const refreshCodexModelIds = (force = false): Promise<void> => {
     codexModelIdsExpiresAt = 0;
   }
   if (!inFlightCodexModelIdsRefresh && Date.now() >= codexModelIdsExpiresAt) {
-    inFlightCodexModelIdsRefresh = fetchModelsDevJson(MODELS_DEV_CODEX_URL)
+    inFlightCodexModelIdsRefresh = requestModelsDev(MODELS_DEV_CODEX_URL)
+      .then(readModelsDevJson)
       .then((provider) => {
         const ids = parseCodexModelIds(provider);
         if (!ids) {
