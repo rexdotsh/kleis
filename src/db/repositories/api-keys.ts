@@ -1,13 +1,25 @@
-import { and, desc, eq, gt, isNull, or, type SQL } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  isNull,
+  or,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 
 import {
   apiKeys,
+  providerAccounts,
   providers,
   requestUsageBuckets,
   type Provider,
 } from "../schema";
 import type { Database } from "../index";
 import { createLookupCache, invalidateLookupCaches } from "../lookup-cache";
+import { MissingPinnedAccountError } from "./provider-accounts";
 
 type ScopeList = string[] | null;
 type ProviderScopeList = Provider[] | null;
@@ -38,38 +50,35 @@ export type CreateApiKeyInput = {
 
 export type UpdateApiKeyInput = {
   label: string | null;
-  providerScopes: Provider[] | null;
-  modelScopes: string[] | null;
-  accountScopes: string[] | null;
-  expiresAt: number | null;
+  providerScopes: ProviderScopeList | undefined;
+  modelScopes: ScopeList | undefined;
+  accountScopes: ScopeList | undefined;
+  expiresAt: number | null | undefined;
+  expected?: typeof apiKeys.$inferSelect;
 };
 
-const parseJsonStringList = (value: string | null): string[] => {
+const parseScopeList = (value: string | null): ScopeList => {
   if (!value) {
-    return [];
+    return null;
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
   } catch {
-    return [];
+    parsed = value;
   }
 
+  if (typeof parsed === "string") {
+    return [parsed];
+  }
   if (!Array.isArray(parsed)) {
-    return [];
+    return null;
   }
 
-  return parsed.filter((item): item is string => typeof item === "string");
-};
-
-const parseScopeList = (value: string | null): ScopeList => {
-  const scopes = parseJsonStringList(value);
-  return scopes.length ? scopes : null;
-};
-
-const parseProviderScopeList = (value: string | null): ProviderScopeList => {
-  const scopes = parseJsonStringList(value).filter(isProvider);
+  const scopes = parsed.filter(
+    (item): item is string => typeof item === "string"
+  );
   return scopes.length ? scopes : null;
 };
 
@@ -96,7 +105,8 @@ const toRecord = (row: typeof apiKeys.$inferSelect): ApiKeyRecord => ({
   key: row.key,
   modelsDiscoveryToken: row.modelsDiscoveryToken,
   label: row.label,
-  providerScopes: parseProviderScopeList(row.providerScopeJson),
+  providerScopes:
+    parseScopeList(row.providerScopeJson)?.filter(isProvider) ?? null,
   modelScopes: parseScopeList(row.modelScopeJson),
   accountScopes: parseScopeList(row.accountScopeJson),
   expiresAt: row.expiresAt,
@@ -114,16 +124,19 @@ export const listApiKeys = async (
   return rows.map(toRecord);
 };
 
-export const findApiKeyById = async (
-  database: Database,
-  id: string
-): Promise<ApiKeyRecord | null> => {
+export const findApiKeyForEdit = async (database: Database, id: string) => {
   const row = await database.query.apiKeys.findFirst({
     where: eq(apiKeys.id, id),
   });
 
-  return row ? toRecord(row) : null;
+  return row ? { record: toRecord(row), expected: row } : null;
 };
+
+export const findApiKeyById = async (
+  database: Database,
+  id: string
+): Promise<ApiKeyRecord | null> =>
+  (await findApiKeyForEdit(database, id))?.record ?? null;
 
 const newApiKeySecret = () =>
   `kleis_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -144,13 +157,31 @@ const newApiKeyRow = (
   createdAt: now,
 });
 
+// An account can disappear between admin validation and the key write.
+const pinsExist = (scopes: string | null | typeof apiKeys.accountScopeJson) =>
+  sql`not exists (
+    select 1 from json_each(${scopes}) as pin
+    where not exists (select 1 from ${providerAccounts} where id = pin.value)
+  )`;
+
 export const createApiKey = async (
   database: Database,
   input: CreateApiKeyInput,
   now: number
 ): Promise<ApiKeyRecord> => {
   const row = newApiKeyRow(input, now);
-  await database.insert(apiKeys).values(row);
+  // INSERT ... SELECT uses the table's column order.
+  const columns = Object.keys(getTableColumns(apiKeys)) as (keyof typeof row)[];
+  const values = sql.join(
+    columns.map((column) => sql`${row[column]}`),
+    sql`, `
+  );
+  const result = await database
+    .insert(apiKeys)
+    .select(sql`select ${values} where ${pinsExist(row.accountScopeJson)}`);
+  if (!result.rowsAffected) {
+    throw new MissingPinnedAccountError();
+  }
   invalidateLookupCaches();
   return toRecord(row);
 };
@@ -162,7 +193,13 @@ export const rotateApiKey = async (
   const [row] = await database
     .update(apiKeys)
     .set({ key: newApiKeySecret() })
-    .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)))
+    .where(
+      and(
+        eq(apiKeys.id, id),
+        isNull(apiKeys.revokedAt),
+        pinsExist(apiKeys.accountScopeJson)
+      )
+    )
     .returning();
   invalidateLookupCaches();
 
@@ -183,28 +220,49 @@ export const revokeApiKey = async (
   return result.rowsAffected > 0;
 };
 
+// Omitted scopes must retain their stored representation, including legacy names.
+const scopePatch = (scopes: ScopeList | undefined) =>
+  scopes === undefined ? undefined : serializeScopeList(scopes);
+
 export const updateApiKey = async (
   database: Database,
   id: string,
   input: UpdateApiKeyInput
 ): Promise<ApiKeyRecord | null> => {
-  const result = await database
+  const { expected } = input;
+  const accountScopeJson = scopePatch(input.accountScopes);
+  const [row] = await database
     .update(apiKeys)
     .set({
       label: input.label,
-      providerScopeJson: serializeScopeList(input.providerScopes),
-      modelScopeJson: serializeScopeList(input.modelScopes),
-      accountScopeJson: serializeScopeList(input.accountScopes),
+      providerScopeJson: scopePatch(input.providerScopes),
+      modelScopeJson: scopePatch(input.modelScopes),
+      accountScopeJson,
       expiresAt: input.expiresAt,
     })
-    .where(eq(apiKeys.id, id));
+    .where(
+      and(
+        eq(apiKeys.id, id),
+        pinsExist(
+          accountScopeJson === undefined
+            ? apiKeys.accountScopeJson
+            : accountScopeJson
+        ),
+        // PATCH validates a snapshot. Compare the stored JSON before normalization.
+        expected &&
+          sql`
+          ${apiKeys.label} is ${expected.label}
+          and ${apiKeys.providerScopeJson} is ${expected.providerScopeJson}
+          and ${apiKeys.modelScopeJson} is ${expected.modelScopeJson}
+          and ${apiKeys.accountScopeJson} is ${expected.accountScopeJson}
+          and ${apiKeys.expiresAt} is ${expected.expiresAt}
+        `
+      )
+    )
+    .returning();
   invalidateLookupCaches();
 
-  if (result.rowsAffected === 0) {
-    return null;
-  }
-
-  return findApiKeyById(database, id);
+  return row ? toRecord(row) : null;
 };
 
 type DeleteRevokedApiKeyResult = "deleted" | "not_found" | "not_revoked";
@@ -270,11 +328,15 @@ const findActiveApiKey = async (
     where: and(
       predicate,
       isNull(apiKeys.revokedAt),
+      pinsExist(apiKeys.accountScopeJson),
       or(isNull(apiKeys.expiresAt), gt(apiKeys.expiresAt, now))
     ),
   });
 
-  return row ? toRecord(row) : null;
+  if (!row) return null;
+  const record = toRecord(row);
+  // A scope containing only retired providers never grants access to all providers.
+  return record.providerScopes?.length === 0 ? null : record;
 };
 
 export const findActiveApiKeyByModelsDiscoveryToken = (
