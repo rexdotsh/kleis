@@ -4,6 +4,7 @@ import {
   beforeEach,
   describe,
   expect,
+  jest,
   setSystemTime,
   spyOn,
   test,
@@ -563,6 +564,42 @@ describe("account snapshots", () => {
     expect(await readSnapshot(id)).toMatchObject({
       profileJson: '{"displayName":"Dev"}',
       quotaJson: '{"used":2}',
+    });
+  });
+
+  test("work that arrives during a stalled write does not pile up retries", async () => {
+    const store = createAccountSnapshotStore(database);
+    const id = await insertAccount("claude");
+    const account = { id, accountId: null };
+    const stalled = Promise.withResolvers<never>();
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const batch = spyOn(client, "batch").mockReturnValue(stalled.promise);
+    jest.useFakeTimers();
+    try {
+      store.seed(id, Date.now(), null);
+      store.recordQuota(
+        account,
+        { fetchedAt: 1, error: null, errorStatus: null, data: {} },
+        { plan: "max", resets: [] }
+      );
+      store.recordProfile(account, { displayName: "Dev" }, 1);
+      jest.advanceTimersByTime(3 * 30_000);
+      for (const fetchedAt of [2, 3, 4]) {
+        store.recordProfile(account, { displayName: "Dev" }, fetchedAt);
+      }
+      stalled.reject(new Error("ECONNRESET"));
+      await store.settled();
+      // The stalled write, then one for the profiles recorded meanwhile.
+      expect(batch).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+      batch.mockRestore();
+      error.mockRestore();
+    }
+    await store.flush();
+    expect(await readSnapshot(id)).toMatchObject({
+      profileFetchedAt: 4,
+      quotaFetchedAt: 1,
     });
   });
 

@@ -58,10 +58,15 @@ export const createAccountSnapshotStore = (database: Database) => {
   let flushing: Promise<void> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
 
-  // The row stays due, so the next tick writes it again.
+  // A failed row is due again only later, so flushes that were waiting for the
+  // failed one don't each retry it.
   const requeue = (row: Pending): void => {
+    const retry = { ...row, dueAt: Date.now() + FLUSH_TICK_MS };
     const newer = pending.get(row.providerAccountId);
-    pending.set(row.providerAccountId, newer ? mergePending(row, newer) : row);
+    pending.set(
+      row.providerAccountId,
+      newer ? mergePending(retry, newer) : retry
+    );
     ensureTimer();
   };
 
@@ -117,6 +122,9 @@ export const createAccountSnapshotStore = (database: Database) => {
       return;
     }
     timer = setInterval(() => {
+      if (flushing) {
+        return;
+      }
       flush({ onlyDue: true }).catch(() => undefined);
     }, FLUSH_TICK_MS);
     timer.unref?.();
