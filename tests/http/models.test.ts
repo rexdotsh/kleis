@@ -179,6 +179,45 @@ test.each([
   }
 );
 
+test("models.dev is downloaded again only when its ETag changes", async () => {
+  let version = "v1";
+  let downloads = 0;
+  let requests = 0;
+  globalThis.fetch = ((url, init) => {
+    if (String(url) !== "https://models.dev/api.json") {
+      return Promise.resolve(new Response("down", { status: 503 }));
+    }
+    requests++;
+    const etag = `W/"${version}"`;
+    if (new Headers(init?.headers).get("if-none-match") === etag) {
+      return Promise.resolve(new Response(null, { status: 304 }));
+    }
+    downloads++;
+    return Promise.resolve(
+      Response.json(
+        { anthropic: { models: { [`claude-${version}`]: {} } } },
+        { headers: { ETag: etag } }
+      )
+    );
+  }) as typeof fetch;
+  const load = async (refresh: boolean) =>
+    kleisModelIds(
+      await app.request(
+        `http://localhost/api/${claudeKey.modelsDiscoveryToken}/api.json${refresh ? "?refresh=1" : ""}`,
+        { headers: { Authorization: "Bearer test-admin-token" } }
+      )
+    );
+
+  expect(await load(true)).toEqual(["anthropic/claude-v1"]);
+  expect(await load(true)).toEqual(["anthropic/claude-v1"]);
+  expect(await load(false)).toEqual(["anthropic/claude-v1"]);
+  expect({ requests, downloads }).toEqual({ requests: 2, downloads: 1 });
+
+  version = "v2";
+  expect(await load(true)).toEqual(["anthropic/claude-v2"]);
+  expect({ requests, downloads }).toEqual({ requests: 3, downloads: 2 });
+});
+
 test("one key's ETag never revalidates another key's catalog", async () => {
   await serveUpstream("Claude Fake");
   const claude = await requestScoped(claudeKey.modelsDiscoveryToken);

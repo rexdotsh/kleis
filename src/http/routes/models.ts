@@ -29,7 +29,7 @@ type ApiKeyScopes = {
 type Catalog = { body: string; etag: string };
 
 // Each catalog is ~6 MB and takes ~80 ms to build and serialize. Entries are
-// keyed by every input of the build, and a registry refresh replaces the
+// keyed by every input of the build, and a changed registry replaces the
 // upstream object, which drops its catalogs.
 const MAX_CACHED_CATALOGS = 16;
 const catalogsByUpstream = new WeakMap<object, Map<string, Catalog>>();
