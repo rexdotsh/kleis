@@ -3,6 +3,7 @@ import {
   type ProviderAccountSnapshotWrite,
   upsertProviderAccountSnapshots,
 } from "../../db/repositories/provider-account-snapshots";
+import { isConstraintError } from "../../db/repositories/provider-accounts";
 import { errorLogFields, logError } from "../../utils/log";
 
 const MIN_WRITE_INTERVAL_MS = 5 * 60_000;
@@ -57,14 +58,28 @@ export const createAccountSnapshotStore = (database: Database) => {
   let flushing: Promise<void> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
 
+  // The row stays due, so the next tick writes it again.
+  const requeue = (row: Pending): void => {
+    const newer = pending.get(row.providerAccountId);
+    pending.set(row.providerAccountId, newer ? mergePending(row, newer) : row);
+    ensureTimer();
+  };
+
   const write = async (rows: Pending[]): Promise<void> => {
     try {
       await upsertProviderAccountSnapshots(database, rows);
       return;
     } catch (error) {
-      if (rows.length === 1) {
+      const [row] = rows;
+      if (row && rows.length === 1) {
+        // A constraint rejects the row itself, such as for a deleted account.
+        const willRetry = !isConstraintError(error);
+        if (willRetry) {
+          requeue(row);
+        }
         logError("account_snapshot_write_failed", {
-          providerAccountId: rows[0]?.providerAccountId,
+          providerAccountId: row.providerAccountId,
+          willRetry,
           ...errorLogFields(error),
         });
         return;
