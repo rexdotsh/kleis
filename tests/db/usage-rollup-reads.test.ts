@@ -2,6 +2,9 @@ import { createClient } from "@libsql/client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type { Database } from "../../src/db";
 import { listProviderAccountDailyTokens } from "../../src/db/repositories/account-daily-tokens";
@@ -36,26 +39,19 @@ const accounts = [
 ] as const;
 
 describe("usage views answer the same with and without quarter hours", () => {
-  // Keep the in-memory database alive across the deletion transaction.
-  const url = "file::memory:?cache=shared";
-  const anchor = createClient({ url });
-  const client = createClient({ url });
+  let directory: string;
+  let client: ReturnType<typeof createClient>;
   const minutesClient = createClient({ url: ":memory:" });
   let minutesOnly: Database;
   let withQuarterHours: Database;
   let apiKeyId: string;
 
   beforeAll(async () => {
+    // A file, because deleting a key opens another connection.
+    directory = await mkdtemp(join(tmpdir(), "kleis-usage-"));
+    client = createClient({ url: `file:${join(directory, "test.db")}` });
     const database = drizzle(client, { schema });
     await migrate(database, { migrationsFolder: "./drizzle/migrations" });
-    for (const table of [
-      schema.requestUsageBuckets,
-      schema.usageQuarterHours,
-      schema.providerAccounts,
-      schema.apiKeys,
-    ]) {
-      await database.delete(table);
-    }
     for (const { id, provider } of accounts) {
       await database.insert(schema.providerAccounts).values({
         id,
@@ -190,10 +186,10 @@ describe("usage views answer the same with and without quarter hours", () => {
       .values(minutes.map((row) => ({ ...row, rolledUpAmount: 0 })));
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     client.close();
-    anchor.close();
     minutesClient.close();
+    await rm(directory, { recursive: true });
   });
 
   const expectSameAnswer = async <View>(
