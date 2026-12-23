@@ -9,7 +9,12 @@ import { PROMPT_CACHE_MISS_GROUPS } from "../../usage/prompt-cache";
 import type { TokenUsage } from "../../usage/token-usage";
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
-import { apiKeys, requestUsageBuckets, type Provider } from "../schema";
+import {
+  apiKeys,
+  requestUsageBuckets,
+  usageQuarterHours,
+  type Provider,
+} from "../schema";
 import {
   byRequestsThenRecency,
   CACHE_REPAID_COLUMNS,
@@ -19,6 +24,7 @@ import {
   summarizeModels,
   summarizeUsageBy,
   sumUsage,
+  toQuarterHourStart,
   toUsageBucketStart,
   usageGroupsQuery,
   type AveragedUsageTotals,
@@ -93,15 +99,6 @@ const tokenColumns = (tokenUsage: TokenUsage | null | undefined) => {
   };
 };
 
-const usageBucketConflictTarget = [
-  requestUsageBuckets.bucketStart,
-  requestUsageBuckets.apiKeyId,
-  requestUsageBuckets.providerAccountId,
-  requestUsageBuckets.provider,
-  requestUsageBuckets.endpoint,
-  requestUsageBuckets.model,
-];
-
 export type UsageBucketWrite = typeof requestUsageBuckets.$inferInsert & {
   requestCount: number;
   successCount: number;
@@ -172,79 +169,104 @@ export const buildTokenUsageRow = (
   };
 };
 
+type UsageTable = typeof requestUsageBuckets | typeof usageQuarterHours;
+
 const USAGE_UPSERT_BATCH_SIZE = 100;
-const buckets = requestUsageBuckets;
 const excluded = (column: { name: string }) =>
   sql.raw(`excluded."${column.name}"`);
 const addExcluded = (column: { name: string }) =>
   sql`${column} + ${excluded(column)}`;
-const storedInputTotalTokens = sql`coalesce(${buckets.inputTotalTokens}, ${buckets.inputTokens} + ${buckets.cacheReadTokens} + ${buckets.cacheWriteTokens})`;
-
-// INSERT ... SELECT expects values in table order, not the row builder's order.
-const bucketFields = Object.keys(
-  getTableColumns(buckets)
-) as (keyof UsageBucketWrite)[];
-const bucketColumns = bucketFields.map((field) =>
-  sql.identifier(buckets[field].name)
-);
 
 // Check existence inside the write: streams can finish after key deletion,
-// but rotated and revoked keys still own their usage.
-const rowsForExistingKeys = (rows: readonly UsageBucketWrite[]) => {
-  const values = rows.map(
-    (row) => sql`${bucketFields.map((field) => row[field])}`
-  );
+// but rotated and revoked keys still own their usage. INSERT ... SELECT
+// expects values in table order, not the row builder's order.
+const rowsForExistingKeys = (
+  table: UsageTable,
+  rows: readonly UsageBucketWrite[]
+) => {
+  const fields = Object.keys(
+    getTableColumns(table)
+  ) as (keyof UsageBucketWrite)[];
+  const columns = fields.map((field) => sql.identifier(table[field].name));
+  const values = rows.map((row) => sql`${fields.map((field) => row[field])}`);
   return sql`
-    with incoming ${bucketColumns} as (values ${sql.join(values, sql`, `)})
+    with incoming ${columns} as (values ${sql.join(values, sql`, `)})
     select * from incoming where api_key_id in (select ${apiKeys.id} from ${apiKeys})
   `;
 };
 
 // Adds each row to its bucket. Rows from before the token columns existed
 // derive their totals from the legacy input and cache columns.
+const upsertStatement = (
+  database: Database,
+  table: UsageTable,
+  rows: readonly UsageBucketWrite[]
+) => {
+  const storedInputTotalTokens = sql`coalesce(${table.inputTotalTokens}, ${table.inputTokens} + ${table.cacheReadTokens} + ${table.cacheWriteTokens})`;
+  return database
+    .insert(table)
+    .select(rowsForExistingKeys(table, rows))
+    .onConflictDoUpdate({
+      target: [
+        table.bucketStart,
+        table.apiKeyId,
+        table.providerAccountId,
+        table.provider,
+        table.endpoint,
+        table.model,
+      ],
+      set: {
+        requestCount: addExcluded(table.requestCount),
+        successCount: addExcluded(table.successCount),
+        clientErrorCount: addExcluded(table.clientErrorCount),
+        serverErrorCount: addExcluded(table.serverErrorCount),
+        authErrorCount: addExcluded(table.authErrorCount),
+        rateLimitCount: addExcluded(table.rateLimitCount),
+        proxyErrorCount: addExcluded(table.proxyErrorCount),
+        upstreamErrorCount: addExcluded(table.upstreamErrorCount),
+        totalLatencyMs: addExcluded(table.totalLatencyMs),
+        maxLatencyMs: sql`max(${table.maxLatencyMs}, ${excluded(table.maxLatencyMs)})`,
+        inputTokens: addExcluded(table.inputTokens),
+        outputTokens: addExcluded(table.outputTokens),
+        cacheReadTokens: addExcluded(table.cacheReadTokens),
+        cacheWriteTokens: addExcluded(table.cacheWriteTokens),
+        cacheRepaidTokens: addExcluded(table.cacheRepaidTokens),
+        ...Object.fromEntries(
+          CACHE_REPAID_GROUP_COLUMNS.map((column) => [
+            column,
+            addExcluded(table[column]),
+          ])
+        ),
+        inputTotalTokens: sql`${storedInputTotalTokens} + ${excluded(table.inputTotalTokens)}`,
+        reasoningTokens: sql`coalesce(${table.reasoningTokens}, 0) + ${excluded(table.reasoningTokens)}`,
+        totalTokens: sql`coalesce(${table.totalTokens}, ${storedInputTotalTokens} + ${table.outputTokens}) + ${excluded(table.totalTokens)}`,
+        lastRequestAt: sql`max(${table.lastRequestAt}, ${excluded(table.lastRequestAt)})`,
+      },
+    });
+};
+
 export const upsertUsageRows = async (
   database: Database,
   rows: readonly UsageBucketWrite[]
 ): Promise<void> => {
+  const quarterHourRows = rows.map((row) => ({
+    ...row,
+    bucketStart: toQuarterHourStart(row.bucketStart),
+  }));
   const statements = [];
-  for (let index = 0; index < rows.length; index += USAGE_UPSERT_BATCH_SIZE) {
-    const chunk = rows.slice(index, index + USAGE_UPSERT_BATCH_SIZE);
-    const statement = database
-      .insert(buckets)
-      .select(rowsForExistingKeys(chunk))
-      .onConflictDoUpdate({
-        target: usageBucketConflictTarget,
-        set: {
-          requestCount: addExcluded(buckets.requestCount),
-          successCount: addExcluded(buckets.successCount),
-          clientErrorCount: addExcluded(buckets.clientErrorCount),
-          serverErrorCount: addExcluded(buckets.serverErrorCount),
-          authErrorCount: addExcluded(buckets.authErrorCount),
-          rateLimitCount: addExcluded(buckets.rateLimitCount),
-          proxyErrorCount: addExcluded(buckets.proxyErrorCount),
-          upstreamErrorCount: addExcluded(buckets.upstreamErrorCount),
-          totalLatencyMs: addExcluded(buckets.totalLatencyMs),
-          maxLatencyMs: sql`max(${buckets.maxLatencyMs}, ${excluded(buckets.maxLatencyMs)})`,
-          inputTokens: addExcluded(buckets.inputTokens),
-          outputTokens: addExcluded(buckets.outputTokens),
-          cacheReadTokens: addExcluded(buckets.cacheReadTokens),
-          cacheWriteTokens: addExcluded(buckets.cacheWriteTokens),
-          cacheRepaidTokens: addExcluded(buckets.cacheRepaidTokens),
-          ...Object.fromEntries(
-            CACHE_REPAID_GROUP_COLUMNS.map((column) => [
-              column,
-              addExcluded(buckets[column]),
-            ])
-          ),
-          inputTotalTokens: sql`${storedInputTotalTokens} + ${excluded(buckets.inputTotalTokens)}`,
-          reasoningTokens: sql`coalesce(${buckets.reasoningTokens}, 0) + ${excluded(buckets.reasoningTokens)}`,
-          totalTokens: sql`coalesce(${buckets.totalTokens}, ${storedInputTotalTokens} + ${buckets.outputTokens}) + ${excluded(buckets.totalTokens)}`,
-          lastRequestAt: sql`max(${buckets.lastRequestAt}, ${excluded(buckets.lastRequestAt)})`,
-        },
-      });
-    statements.push(statement);
+  for (let start = 0; start < rows.length; start += USAGE_UPSERT_BATCH_SIZE) {
+    const end = start + USAGE_UPSERT_BATCH_SIZE;
+    statements.push(
+      upsertStatement(database, requestUsageBuckets, rows.slice(start, end)),
+      upsertStatement(
+        database,
+        usageQuarterHours,
+        quarterHourRows.slice(start, end)
+      )
+    );
   }
-  // The buffer retries the whole flush, so every chunk must commit together.
+  // The buffer retries the whole flush, and the tables must never disagree,
+  // so every chunk commits together.
   const [first, ...rest] = statements;
   if (first) {
     await database.batch([first, ...rest]);

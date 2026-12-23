@@ -4,6 +4,7 @@ import {
   apiKeys,
   providers,
   requestUsageBuckets,
+  usageQuarterHours,
   type Provider,
 } from "../schema";
 import type { Database } from "../index";
@@ -233,6 +234,9 @@ export const deleteRevokedApiKey = async (
     await tx
       .delete(requestUsageBuckets)
       .where(eq(requestUsageBuckets.apiKeyId, id));
+    await tx
+      .delete(usageQuarterHours)
+      .where(eq(usageQuarterHours.apiKeyId, id));
     await tx.delete(apiKeys).where(eq(apiKeys.id, id));
 
     return "deleted" as const;

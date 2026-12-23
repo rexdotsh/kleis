@@ -87,107 +87,115 @@ export const oauthStates = sqliteTable("oauth_states", {
   expiresAt: integer("expires_at", { mode: "number" }).notNull(),
 });
 
+// Both usage tables count the same things, per minute and per quarter hour.
+const usageKeyColumns = {
+  bucketStart: integer("bucket_start", { mode: "number" }).notNull(),
+  apiKeyId: text("api_key_id").notNull(),
+  providerAccountId: text("provider_account_id").notNull(),
+  provider: text("provider", { enum: providers }).notNull(),
+  endpoint: text("endpoint").notNull(),
+  model: text("model").notNull().default(""),
+};
+
+const usageCounterColumns = {
+  requestCount: integer("request_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  successCount: integer("success_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  clientErrorCount: integer("client_error_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  serverErrorCount: integer("server_error_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  authErrorCount: integer("auth_error_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  rateLimitCount: integer("rate_limit_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  proxyErrorCount: integer("proxy_error_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  upstreamErrorCount: integer("upstream_error_count", { mode: "number" })
+    .notNull()
+    .default(0),
+  totalLatencyMs: integer("total_latency_ms", { mode: "number" })
+    .notNull()
+    .default(0),
+  maxLatencyMs: integer("max_latency_ms", { mode: "number" })
+    .notNull()
+    .default(0),
+  inputTokens: integer("input_tokens", { mode: "number" }).notNull().default(0),
+  outputTokens: integer("output_tokens", { mode: "number" })
+    .notNull()
+    .default(0),
+  cacheReadTokens: integer("cache_read_tokens", { mode: "number" })
+    .notNull()
+    .default(0),
+  cacheWriteTokens: integer("cache_write_tokens", { mode: "number" })
+    .notNull()
+    .default(0),
+  // Tokens re-paid on main-turn prompt-cache misses.
+  cacheRepaidTokens: integer("cache_repaid_tokens", { mode: "number" })
+    .notNull()
+    .default(0),
+  // Re-paid tokens by miss reason group (see PROMPT_CACHE_MISS_GROUPS), for
+  // main turns and for subagent or side requests.
+  cacheRepaidMainAccountTokens: integer("cache_repaid_main_account_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidMainExpiredTokens: integer("cache_repaid_main_expired_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidMainChangedTokens: integer("cache_repaid_main_changed_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidMainUnknownTokens: integer("cache_repaid_main_unknown_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidSideAccountTokens: integer("cache_repaid_side_account_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidSideExpiredTokens: integer("cache_repaid_side_expired_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidSideChangedTokens: integer("cache_repaid_side_changed_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  cacheRepaidSideUnknownTokens: integer("cache_repaid_side_unknown_tokens", {
+    mode: "number",
+  })
+    .notNull()
+    .default(0),
+  lastRequestAt: integer("last_request_at", { mode: "number" }).notNull(),
+};
+
 export const requestUsageBuckets = sqliteTable(
   "request_usage_buckets",
   {
-    bucketStart: integer("bucket_start", { mode: "number" }).notNull(),
-    apiKeyId: text("api_key_id").notNull(),
-    providerAccountId: text("provider_account_id").notNull(),
-    provider: text("provider", { enum: providers }).notNull(),
-    endpoint: text("endpoint").notNull(),
-    model: text("model").notNull().default(""),
-    requestCount: integer("request_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    successCount: integer("success_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    clientErrorCount: integer("client_error_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    serverErrorCount: integer("server_error_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    authErrorCount: integer("auth_error_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    rateLimitCount: integer("rate_limit_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    proxyErrorCount: integer("proxy_error_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    upstreamErrorCount: integer("upstream_error_count", { mode: "number" })
-      .notNull()
-      .default(0),
-    totalLatencyMs: integer("total_latency_ms", { mode: "number" })
-      .notNull()
-      .default(0),
-    maxLatencyMs: integer("max_latency_ms", { mode: "number" })
-      .notNull()
-      .default(0),
-    inputTokens: integer("input_tokens", { mode: "number" })
-      .notNull()
-      .default(0),
-    outputTokens: integer("output_tokens", { mode: "number" })
-      .notNull()
-      .default(0),
-    cacheReadTokens: integer("cache_read_tokens", { mode: "number" })
-      .notNull()
-      .default(0),
-    cacheWriteTokens: integer("cache_write_tokens", { mode: "number" })
-      .notNull()
-      .default(0),
-    // Tokens re-paid on main-turn prompt-cache misses.
-    cacheRepaidTokens: integer("cache_repaid_tokens", { mode: "number" })
-      .notNull()
-      .default(0),
-    // Re-paid tokens by miss reason group (see PROMPT_CACHE_MISS_GROUPS), for
-    // main turns and for subagent or side requests.
-    cacheRepaidMainAccountTokens: integer("cache_repaid_main_account_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidMainExpiredTokens: integer("cache_repaid_main_expired_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidMainChangedTokens: integer("cache_repaid_main_changed_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidMainUnknownTokens: integer("cache_repaid_main_unknown_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidSideAccountTokens: integer("cache_repaid_side_account_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidSideExpiredTokens: integer("cache_repaid_side_expired_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidSideChangedTokens: integer("cache_repaid_side_changed_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
-    cacheRepaidSideUnknownTokens: integer("cache_repaid_side_unknown_tokens", {
-      mode: "number",
-    })
-      .notNull()
-      .default(0),
+    ...usageKeyColumns,
+    ...usageCounterColumns,
+    // Null in rows written before these columns existed.
     inputTotalTokens: integer("input_total_tokens", { mode: "number" }),
     reasoningTokens: integer("reasoning_tokens", { mode: "number" }),
     totalTokens: integer("total_tokens", { mode: "number" }),
-    lastRequestAt: integer("last_request_at", { mode: "number" }).notNull(),
   },
   (table) => [
     primaryKey({
@@ -209,6 +217,46 @@ export const requestUsageBuckets = sqliteTable(
       table.bucketStart
     ),
     index("request_usage_buckets_bucket_idx").on(table.bucketStart),
+  ]
+);
+
+// request_usage_buckets summed into UTC quarter hours, written in the same
+// batch. Every time zone's midnight falls on a quarter hour, so these add up
+// to local days.
+export const usageQuarterHours = sqliteTable(
+  "usage_quarter_hours",
+  {
+    ...usageKeyColumns,
+    ...usageCounterColumns,
+    inputTotalTokens: integer("input_total_tokens", { mode: "number" })
+      .notNull()
+      .default(0),
+    reasoningTokens: integer("reasoning_tokens", { mode: "number" })
+      .notNull()
+      .default(0),
+    totalTokens: integer("total_tokens", { mode: "number" })
+      .notNull()
+      .default(0),
+  },
+  (table) => [
+    primaryKey({
+      columns: [
+        table.bucketStart,
+        table.apiKeyId,
+        table.providerAccountId,
+        table.provider,
+        table.endpoint,
+        table.model,
+      ],
+    }),
+    index("usage_quarter_hours_key_bucket_idx").on(
+      table.apiKeyId,
+      table.bucketStart
+    ),
+    index("usage_quarter_hours_account_bucket_idx").on(
+      table.providerAccountId,
+      table.bucketStart
+    ),
   ]
 );
 

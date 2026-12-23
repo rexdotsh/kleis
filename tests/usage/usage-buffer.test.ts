@@ -18,7 +18,7 @@ import {
   recordTokenUsage,
 } from "../../src/db/repositories/request-usage";
 import * as schema from "../../src/db/schema";
-import { requestUsageBuckets } from "../../src/db/schema";
+import { requestUsageBuckets, usageQuarterHours } from "../../src/db/schema";
 import { createUsageBuffer } from "../../src/usage/usage-buffer";
 
 const anchor = Date.parse("2026-10-01T12:00:30Z");
@@ -91,6 +91,12 @@ describe("usage buffer", () => {
       .from(requestUsageBuckets)
       .orderBy(requestUsageBuckets.bucketStart);
 
+  const readQuarterHours = (database: Database) =>
+    database
+      .select()
+      .from(usageQuarterHours)
+      .orderBy(usageQuarterHours.bucketStart);
+
   afterEach(() => {
     for (const client of clients.splice(0)) client.close();
   });
@@ -140,6 +146,37 @@ describe("usage buffer", () => {
     });
   });
 
+  test("adds every minute to its quarter hour", async () => {
+    const { database, apiKeyId } = await openDatabase();
+    const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
+    const quarterHour = Date.parse("2026-10-01T12:00:00Z");
+    for (const minute of [0, 14, 15]) {
+      const occurredAt = quarterHour + minute * 60_000;
+      buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId, occurredAt }));
+      buffer.add(
+        buildTokenUsageRow({ ...streamTokens[0], apiKeyId, occurredAt })
+      );
+      await buffer.flush();
+    }
+
+    expect(await readBuckets(database)).toHaveLength(3);
+    expect(await readQuarterHours(database)).toMatchObject([
+      {
+        bucketStart: quarterHour,
+        requestCount: 2,
+        totalLatencyMs: 1800,
+        maxLatencyMs: 900,
+        totalTokens: 670,
+        lastRequestAt: quarterHour + 14 * 60_000,
+      },
+      {
+        bucketStart: quarterHour + 15 * 60_000,
+        requestCount: 1,
+        totalTokens: 335,
+      },
+    ]);
+  });
+
   test("retries a failed second chunk without counting the first twice", async () => {
     const { database, apiKeyId } = await openDatabase();
     await database.run(sql`
@@ -158,6 +195,7 @@ describe("usage buffer", () => {
     await buffer.flush();
     expect(buffer.pendingRows()).toBe(101);
     expect(await readBuckets(database)).toHaveLength(0);
+    expect(await readQuarterHours(database)).toHaveLength(0);
 
     await database.run(sql`drop trigger reject_last`);
     await buffer.flush();
@@ -165,6 +203,7 @@ describe("usage buffer", () => {
     const rows = await readBuckets(database);
     expect(rows).toHaveLength(101);
     expect(rows.every((row) => row.requestCount === 1)).toBe(true);
+    expect(await readQuarterHours(database)).toHaveLength(101);
   });
 
   test("drops buffered requests and late stream tokens only for permanently deleted keys", async () => {
@@ -175,6 +214,7 @@ describe("usage buffer", () => {
     const { id: deleted } = await createApiKey(database, {}, anchor);
     const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
     for (const id of [deleted, apiKeyId]) {
+      await recordRequestUsage(database, { ...failedRequest, apiKeyId: id });
       buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId: id }));
     }
     await rotateApiKey(database, apiKeyId);
@@ -189,6 +229,10 @@ describe("usage buffer", () => {
     await buffer.flush();
     expect(await readBuckets(database)).toMatchObject([
       { apiKeyId, requestCount: 1, totalTokens: 335 },
+      { apiKeyId, requestCount: 1, totalTokens: 0 },
+    ]);
+    expect(await readQuarterHours(database)).toMatchObject([
+      { apiKeyId, requestCount: 2, totalTokens: 335 },
     ]);
   });
 });

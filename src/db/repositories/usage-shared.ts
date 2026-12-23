@@ -8,6 +8,7 @@ import type { Database } from "../index";
 import { providers, requestUsageBuckets, type Provider } from "../schema";
 
 const USAGE_BUCKET_MS = 60_000;
+export const QUARTER_HOUR_MS = 15 * USAGE_BUCKET_MS;
 
 export const CACHE_REPAID_COLUMNS = {
   main: {
@@ -34,6 +35,9 @@ export const CACHE_REPAID_GROUP_COLUMNS = [
 
 export const toUsageBucketStart = (timestampMs: number): number =>
   timestampMs - (timestampMs % USAGE_BUCKET_MS);
+
+export const toQuarterHourStart = (timestampMs: number): number =>
+  timestampMs - (timestampMs % QUARTER_HOUR_MS);
 
 const maxTimestamp = (left: number | null, right: unknown): number | null => {
   if (right === null || right === undefined) {
