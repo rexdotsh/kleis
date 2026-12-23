@@ -52,11 +52,13 @@ describe("account identity from token responses", () => {
   });
 
   test("Codex refreshes store subscription and user claims", async () => {
+    let accessToken = jwt({
+      "https://api.openai.com/auth": { chatgpt_user_id: "user-fake" },
+    });
     let claims: Record<string, unknown> = {
       email: "dev@example.com",
       "https://api.openai.com/auth": {
         chatgpt_account_id: "acct-fake-1",
-        chatgpt_user_id: "user-fake",
         chatgpt_plan_type: "plus",
         chatgpt_subscription_active_start: "2026-09-01T00:00:00Z",
         chatgpt_subscription_active_until: 1_793_491_200,
@@ -67,7 +69,7 @@ describe("account identity from token responses", () => {
     globalThis.fetch = (() =>
       Promise.resolve(
         Response.json({
-          access_token: "codex-access-2",
+          access_token: accessToken,
           refresh_token: "codex-refresh-2",
           id_token: jwt(claims),
           expires_in: 3600,
@@ -90,6 +92,7 @@ describe("account identity from token responses", () => {
       isFedramp: false,
     });
 
+    accessToken = "codex-access-3";
     claims = {
       "https://api.openai.com/auth": {
         chatgpt_account_id: "acct-fake-1",
@@ -107,46 +110,73 @@ describe("account identity from token responses", () => {
     });
   });
 
-  test("a Codex refresh that names another user is not saved", async () => {
-    await database.update(providerAccounts).set({
-      metadataJson: JSON.stringify({
-        provider: "codex",
-        chatgptAccountId: "acct-fake-1",
-        email: null,
-        chatgptUserId: "user-fake",
-      }),
-    });
-    globalThis.fetch = (() =>
-      Promise.resolve(
-        Response.json({
-          access_token: "codex-access-other",
-          refresh_token: "codex-refresh-other",
-          id_token: jwt({
-            "https://api.openai.com/auth": {
-              chatgpt_account_id: "acct-fake-1",
-              chatgpt_user_id: "user-fake-other",
-            },
-          }),
-          expires_in: 3600,
-        })
-      )) as unknown as typeof fetch;
-    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-    try {
-      await expect(
-        refreshProviderAccount(database, codexId, Date.now(), { force: true })
-      ).rejects.toThrow("different user");
-    } finally {
-      warn.mockRestore();
-    }
+  test.each([
+    ["user", "acct-fake-1", "user-fake-other", "codex-access-other"],
+    ["user", "acct-fake-1", "user-fake-other", "codex-access-other", true],
+    ["workspace", "acct-fake-2", "user-fake", "codex-access-other"],
+    [
+      "user",
+      "acct-fake-1",
+      "user-fake",
+      jwt({ "https://api.openai.com/auth": { user_id: "user-fake-other" } }),
+    ],
+    [
+      "workspace",
+      "acct-fake-1",
+      "user-fake",
+      jwt({ chatgpt_account_id: "acct-fake-2" }),
+    ],
+  ] as const)(
+    "a Codex refresh that names a different %s is not saved",
+    async (field, workspace, user, accessToken, legacy = false) => {
+      const original = legacy
+        ? jwt({ "https://api.openai.com/auth": { user_id: "user-fake" } })
+        : "codex-access";
+      await database.update(providerAccounts).set({
+        accessToken: original,
+        metadataJson: JSON.stringify({
+          provider: "codex",
+          chatgptAccountId: "acct-fake-1",
+          email: null,
+          chatgptUserId: legacy ? null : "user-fake",
+        }),
+      });
+      globalThis.fetch = (() =>
+        Promise.resolve(
+          Response.json({
+            access_token: accessToken,
+            refresh_token: "codex-refresh-other",
+            id_token: jwt({
+              "https://api.openai.com/auth": {
+                chatgpt_account_id: workspace,
+                chatgpt_user_id: user,
+              },
+            }),
+            expires_in: 3600,
+          })
+        )) as unknown as typeof fetch;
+      const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        await expect(
+          refreshProviderAccount(database, codexId, Date.now(), { force: true })
+        ).rejects.toThrow(`different ${field}`);
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+          /codex-refresh|codex-access|acct-fake|user-fake|e30\./
+        );
+      } finally {
+        warn.mockRestore();
+      }
 
-    const [stored] = await database.select().from(providerAccounts);
-    expect(stored).toMatchObject({
-      accessToken: "codex-access",
-      refreshToken: "codex-refresh",
-      lastRefreshStatus: "reauthorize",
-    });
-    expect(JSON.parse(stored?.metadataJson ?? "{}")).toMatchObject({
-      chatgptUserId: "user-fake",
-    });
-  });
+      const [stored] = await database.select().from(providerAccounts);
+      expect(stored).toMatchObject({
+        accountId: "acct-fake-1",
+        accessToken: original,
+        refreshToken: "codex-refresh",
+        lastRefreshStatus: "reauthorize",
+      });
+      expect(JSON.parse(stored?.metadataJson ?? "{}")).toMatchObject({
+        chatgptUserId: legacy ? null : "user-fake",
+      });
+    }
+  );
 });
