@@ -5,7 +5,7 @@ import { providers } from "../../db/schema";
 import { describeAccountLimits } from "../../domain/providers/account-limits";
 import { providerAccountSnapshotsRestored } from "../../domain/providers/provider-account-tracking";
 import {
-  findRoutingCandidates,
+  findRoutingPool,
   selectRoutedAccount,
 } from "../../domain/providers/provider-service";
 
@@ -18,11 +18,16 @@ export const createLimitsRoutes = (database: Database) =>
     await providerAccountSnapshotsRestored();
     const accounts = [];
     for (const provider of apiKey.providerScopes ?? providers) {
-      const candidates = await findRoutingCandidates(
+      const pool = await findRoutingPool(
         database,
         provider,
         apiKey.accountScopes
       );
+      const candidates = pool.pinned
+        ? pool.accounts
+        : pool.accounts.filter(
+            (account) => account.isPrimary && account.enabled
+          );
       const routed = selectRoutedAccount(candidates);
       for (const account of candidates) {
         accounts.push({

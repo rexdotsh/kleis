@@ -2,7 +2,7 @@ import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 
 import { db } from "../../db";
-import { lookupCacheGeneration } from "../../db/lookup-cache";
+import { lookupCacheGeneration, readStableLookup } from "../../db/lookup-cache";
 import {
   findActiveApiKeyByValue,
   isActiveAt,
@@ -11,6 +11,7 @@ import {
 import { parseBearerToken } from "../utils/bearer";
 import {
   isModelInScope,
+  type ProxyRoute,
   readProxyRequestBody,
   resolveProxyRoute,
 } from "../proxy-routing";
@@ -54,22 +55,16 @@ const authenticateApiKey = async (
     : invalidApiKeyResponse(context);
 };
 
-// A rotation or revoke during the lookup or a slow body upload bumps the
-// generation, so the key is looked up again before the request is forwarded.
-const reauthenticateIfChanged = async (
-  auth: AuthenticatedApiKey
-): Promise<ApiKeyRecord | null> => {
-  let { apiKey, generation } = auth;
-  while (generation !== lookupCacheGeneration()) {
-    generation = lookupCacheGeneration();
-    const current = await findActiveApiKeyByValue(db, auth.token, Date.now());
-    if (!current) {
-      return null;
-    }
-    apiKey = current;
-  }
-  return apiKey;
-};
+export const routingChangedResponse = (context: Context) =>
+  context.json(
+    {
+      error: {
+        type: "routing_changed",
+        message: "Account routing changed repeatedly. Retry the request.",
+      },
+    },
+    503
+  );
 
 export const requireApiKey = createMiddleware(async (context, next) => {
   const auth = await authenticateApiKey(context);
@@ -79,6 +74,21 @@ export const requireApiKey = createMiddleware(async (context, next) => {
   context.set("apiKey", auth.apiKey);
   await next();
 });
+
+export const proxyScopeError = (
+  key: ApiKeyRecord,
+  route: ProxyRoute,
+  model: string | null
+) => {
+  if (
+    key.providerScopes?.length &&
+    !key.providerScopes.includes(route.provider)
+  )
+    return `API key is not allowed to access provider: ${route.provider}`;
+  if (model && !isModelInScope({ model, route, modelScopes: key.modelScopes }))
+    return `API key is not allowed to access model: ${model}`;
+  return null;
+};
 
 export const requireProxyApiKey = createMiddleware(async (context, next) => {
   const auth = await authenticateApiKey(context);
@@ -112,40 +122,24 @@ export const requireProxyApiKey = createMiddleware(async (context, next) => {
     context.set("proxyRequestBody", requestBody);
   }
 
-  const apiKey = await reauthenticateIfChanged(auth);
+  // Rotation or revocation can race the lookup or a slow body upload.
+  const apiKey =
+    auth.generation === lookupCacheGeneration()
+      ? auth.apiKey
+      : await readStableLookup(() =>
+          findActiveApiKeyByValue(db, auth.token, Date.now())
+        );
+  if (apiKey === undefined) return routingChangedResponse(context);
   if (!apiKey || !isActiveAt(apiKey, Date.now())) {
     return invalidApiKeyResponse(context);
   }
 
-  if (route && apiKey.providerScopes?.length) {
-    if (!apiKey.providerScopes.includes(route.provider)) {
-      return context.json(
-        {
-          error: "forbidden",
-          message: `API key is not allowed to access provider: ${route.provider}`,
-        },
-        403
-      );
-    }
+  if (route) {
+    const message = proxyScopeError(apiKey, route, requestedModel);
+    if (message) return context.json({ error: "forbidden", message }, 403);
   }
 
-  if (isProxyRequest && apiKey.modelScopes?.length) {
-    const allowed = isModelInScope({
-      model: requestedModel,
-      route,
-      modelScopes: apiKey.modelScopes,
-    });
-    if (!allowed) {
-      return context.json(
-        {
-          error: "forbidden",
-          message: `API key is not allowed to access model: ${requestedModel}`,
-        },
-        403
-      );
-    }
-  }
-
+  context.set("apiKey", apiKey);
   context.set("proxyApiKeyId", apiKey.id);
   context.set("proxyApiKeyAccountScopeIds", apiKey.accountScopes);
   await next();

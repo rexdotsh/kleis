@@ -60,13 +60,19 @@ export const selectProviderAccounts = (database: Database) =>
     .from(providerAccounts)
     .orderBy(
       desc(providerAccounts.isPrimary),
-      desc(providerAccounts.createdAt)
+      desc(providerAccounts.createdAt),
+      providerAccounts.id
     );
 
 export const listProviderAccounts = async (
-  database: Database
+  database: Database,
+  provider?: Provider
 ): Promise<ProviderAccountRecord[]> =>
-  (await selectProviderAccounts(database)).map(toProviderAccountRecord);
+  (
+    await selectProviderAccounts(database).where(
+      provider && eq(providerAccounts.provider, provider)
+    )
+  ).map(toProviderAccountRecord);
 
 export const listConfiguredProviders = async (
   database: Database
@@ -118,7 +124,8 @@ export const findProviderAccountsByIds = async (
     .sort(
       (left, right) =>
         Number(right.isPrimary) - Number(left.isPrimary) ||
-        right.createdAt - left.createdAt
+        right.createdAt - left.createdAt ||
+        left.id.localeCompare(right.id)
     );
 };
 
