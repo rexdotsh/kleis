@@ -152,6 +152,24 @@ test("a request authenticated before a rotation is rejected once its body arrive
   });
 });
 
+test("a revoke that lands but loses its response during upload still rejects the request", async () => {
+  const key = await createApiKey(db, {}, Date.now());
+  const execute = db.$client.execute;
+  await expectRejectedUpload(key.key, async () => {
+    db.$client.execute = (async (
+      ...args: Parameters<typeof execute>
+    ): Promise<never> => {
+      await execute.apply(db.$client, args);
+      throw new Error("ECONNRESET");
+    }) as typeof execute;
+    try {
+      await expect(revokeApiKey(db, key.id, Date.now())).rejects.toThrow();
+    } finally {
+      db.$client.execute = execute;
+    }
+  });
+});
+
 test("a key that expires during upload is rejected before forwarding", async () => {
   const now = Date.now();
   const expiresAt = now + 10_000;

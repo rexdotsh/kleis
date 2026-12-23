@@ -27,7 +27,6 @@ const MAX_ENTRIES = 1000;
 export const OUTAGE_FALLBACK_MS = 60 * 60_000;
 // How long a request with a cached row waits for the database before using it.
 const MAX_WAIT_MS = 1000;
-const LOAD_TIMEOUT_MS = 10_000;
 const RETRY_AFTER_FAILURE_MS = 5000;
 const LOG_INTERVAL_MS = 5 * 60_000;
 
@@ -58,6 +57,7 @@ export const invalidateLookupCaches = (table: LookupTable): void => {
 };
 
 export const revalidateLookupCaches = (table: LookupTable): void => {
+  generation++;
   doubted[table]++;
 };
 
@@ -74,19 +74,6 @@ export const trackLookupWrite = async <T>(
   } catch (error) {
     revalidateLookupCaches(table);
     throw error;
-  }
-};
-
-const withLoadTimeout = async <T>(load: Promise<T>): Promise<T> => {
-  const { promise: timeout, reject } = Promise.withResolvers<never>();
-  const timer = setTimeout(
-    () => reject(new Error("Database lookup timed out")),
-    LOAD_TIMEOUT_MS
-  );
-  try {
-    return await Promise.race([load, timeout]);
-  } finally {
-    clearTimeout(timer);
   }
 };
 
@@ -125,10 +112,11 @@ export const createLookupCache = <V>(
     return store;
   };
 
+  const isCurrent = (read: Entry<V> | Flight<V>): boolean =>
+    read.dropped === droppedNow() && read.doubted === doubtedNow();
+
   const isFresh = (entry: Entry<V>): boolean =>
-    entry.dropped === droppedNow() &&
-    entry.doubted === doubtedNow() &&
-    Date.now() - entry.loadedAt < ttlMs;
+    isCurrent(entry) && Date.now() - entry.loadedAt < ttlMs;
 
   const canFallBack = (entry: Entry<V>): boolean =>
     entry.value !== null &&
@@ -173,7 +161,11 @@ export const createLookupCache = <V>(
       try {
         return await load();
       } catch (error) {
-        if (!fallbackMs || (cached && canFallBack(cached))) {
+        if (
+          !fallbackMs ||
+          (cached && canFallBack(cached)) ||
+          Date.now() - loadedAt >= MAX_WAIT_MS
+        ) {
           throw error;
         }
         // Nothing can stand in for this read, and a dropped connection
@@ -186,8 +178,7 @@ export const createLookupCache = <V>(
 
     const run = async (): Promise<V> => {
       try {
-        const reading = loadWithRetry();
-        const value = await (fallbackMs ? withLoadTimeout(reading) : reading);
+        const value = await loadWithRetry();
         if (flights.get(key) === flight && flight.dropped === droppedNow()) {
           const loggedAt = entries.get(key)?.loggedAt;
           entries.delete(key);
@@ -226,52 +217,53 @@ export const createLookupCache = <V>(
     return flight;
   };
 
-  const loadOrFallBack = async (
-    flight: Flight<V>,
-    entry: Entry<V>
+  const get = async (
+    database: object,
+    key: string,
+    load: () => Promise<V>
   ): Promise<V> => {
-    const answer = await Promise.race([
-      flight.loading.then(
-        (value) => ({ value }),
-        () => null
-      ),
-      flight.overdue,
-    ]);
-    if (answer) {
-      return answer.value;
+    const store = storeFor(database);
+    const cached = store.entries.get(key);
+    const joinLoad = (): Flight<V> => {
+      const flight = store.flights.get(key);
+      return flight && isCurrent(flight) ? flight : startLoad(store, key, load);
+    };
+
+    if (cached && isFresh(cached)) {
+      if (
+        canFallBack(cached) &&
+        !failedRecently(cached) &&
+        Date.now() - cached.loadedAt >= ttlMs / 2
+      ) {
+        joinLoad().loading.catch(() => undefined);
+      }
+      return cached.value;
     }
-    // A local write during the wait rules the cached value out.
-    return canFallBack(entry) ? entry.value : flight.loading;
+    const fallback = cached && canFallBack(cached) ? cached : null;
+    if (fallback && failedRecently(fallback)) {
+      return fallback.value;
+    }
+
+    const flight = joinLoad();
+    const loaded = flight.loading.then((value) => ({ value }));
+    let answer: { value: V } | null = null;
+    try {
+      answer = await (fallback
+        ? Promise.race([loaded, flight.overdue])
+        : loaded);
+    } catch (error) {
+      if (!fallback && flight.dropped === droppedNow()) {
+        throw error;
+      }
+    }
+    if (answer) {
+      // A write during the read may have replaced what it returned.
+      return isCurrent(flight) ? answer.value : get(database, key, load);
+    }
+    return fallback && canFallBack(fallback)
+      ? fallback.value
+      : get(database, key, load);
   };
 
-  return {
-    get(database: object, key: string, load: () => Promise<V>): Promise<V> {
-      const store = storeFor(database);
-      const cached = store.entries.get(key);
-      const joinLoad = (): Flight<V> => {
-        const flight = store.flights.get(key);
-        return flight?.dropped === droppedNow() &&
-          flight.doubted === doubtedNow()
-          ? flight
-          : startLoad(store, key, load);
-      };
-
-      if (cached && isFresh(cached)) {
-        if (
-          canFallBack(cached) &&
-          !failedRecently(cached) &&
-          Date.now() - cached.loadedAt >= ttlMs / 2
-        ) {
-          joinLoad().loading.catch(() => undefined);
-        }
-        return Promise.resolve(cached.value);
-      }
-      if (!cached || !canFallBack(cached)) {
-        return joinLoad().loading;
-      }
-      return failedRecently(cached)
-        ? Promise.resolve(cached.value)
-        : loadOrFallBack(joinLoad(), cached);
-    },
-  };
+  return { get };
 };

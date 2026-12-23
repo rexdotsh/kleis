@@ -2,6 +2,7 @@ import {
   afterEach,
   beforeEach,
   expect,
+  jest,
   setSystemTime,
   spyOn,
   test,
@@ -112,6 +113,7 @@ afterEach(() => {
     log.mockRestore();
   }
   globalThis.fetch = originalFetch;
+  jest.useRealTimers();
   setSystemTime();
 });
 
@@ -145,13 +147,28 @@ test("a known key keeps proxying and listing models through an outage of up to a
   expect(forwardedTokens).toEqual([]);
 });
 
-test("a stalled database doesn't hold up a known key", async () => {
+test("a stalled database neither holds up a known key nor collects repeated reads", async () => {
   const key = await createKey();
   expect(await send(key.key)).toBe(200);
   advance(MINUTE_MS);
-  breakDatabase(() => new Promise<never>(() => undefined));
+  jest.useFakeTimers({ now: clock });
+  let reads = 0;
+  breakDatabase(() => {
+    reads++;
+    // Runs out the time a request waits for this read.
+    queueMicrotask(() => jest.advanceTimersByTime(2 * SECOND_MS));
+    return new Promise<never>(() => undefined);
+  });
   expect(await send(key.key)).toBe(200);
-}, 10_000);
+  // Past any deadline a lookup could set for itself.
+  for (let minute = 0; minute < 3; minute++) {
+    jest.advanceTimersByTime(MINUTE_MS);
+    advance(MINUTE_MS);
+    expect(await send(key.key)).toBe(200);
+  }
+  // One for the key and one for the account.
+  expect(reads).toBe(2);
+});
 
 test("a key revoked by another process stops working within its 30-second TTL", async () => {
   const busy = await createKey();

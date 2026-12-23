@@ -1,13 +1,17 @@
-import { createClient } from "@libsql/client";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createClient, type InStatement } from "@libsql/client";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
 import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import {
-  createLookupCache,
-  invalidateLookupCaches,
-} from "../../src/db/lookup-cache";
 import {
   createApiKey,
   findActiveApiKeyByValue,
@@ -16,13 +20,14 @@ import {
 import {
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
+  updateProviderAccountTokens,
   upsertProviderAccount,
 } from "../../src/db/repositories/provider-accounts";
 import * as schema from "../../src/db/schema";
 import { getRoutableProviderAccount } from "../../src/domain/providers/provider-service";
 
 describe("proxy lookup caches", () => {
-  let client: ReturnType<typeof createClient> | undefined;
+  let client: ReturnType<typeof createClient>;
   let anchor: ReturnType<typeof createClient>;
   let database: Database;
 
@@ -38,7 +43,8 @@ describe("proxy lookup caches", () => {
   });
 
   afterEach(() => {
-    client?.close();
+    setSystemTime();
+    client.close();
     anchor.close();
   });
 
@@ -105,22 +111,44 @@ describe("proxy lookup caches", () => {
     expect(await getRoutableProviderAccount(database, "codex", now)).toBeNull();
   });
 
-  test("does not cache a lookup that finished after a write", async () => {
-    const cache = createLookupCache<number>(60_000);
-    const owner = {};
-    let release: (() => void) | undefined;
-    const slow = cache.get(
-      owner,
-      "key",
-      () =>
-        new Promise<number>((resolve) => {
-          release = () => resolve(1);
-        })
-    );
-    invalidateLookupCaches("api_keys");
-    release?.();
-    expect(await slow).toBe(1);
-
-    expect(await cache.get(owner, "key", () => Promise.resolve(2))).toBe(2);
-  });
+  test.each([
+    ["with nothing cached", 0],
+    ["reloading an old row", 60_000],
+  ])(
+    "a lookup %s never returns credentials replaced while it waited",
+    async (_case, cachedForMs) => {
+      const now = Date.now();
+      const account = await addAccount("replaced", now);
+      if (cachedForMs) {
+        await getRoutableProviderAccount(database, "codex", now);
+        setSystemTime(now + cachedForMs);
+      }
+      const started = Promise.withResolvers<undefined>();
+      const held = Promise.withResolvers<undefined>();
+      const execute = client.execute.bind(client);
+      const read = spyOn(client, "execute").mockImplementationOnce((async (
+        statement: InStatement
+      ) => {
+        const result = await execute(statement);
+        started.resolve(undefined);
+        await held.promise;
+        return result;
+      }) as typeof client.execute);
+      try {
+        const waiting = getRoutableProviderAccount(database, "codex", now);
+        await started.promise;
+        await updateProviderAccountTokens(database, account.id, {
+          accessToken: "token-new",
+          refreshToken: "refresh-new",
+          expiresAt: account.expiresAt,
+          lastRefreshStatus: "success",
+          now,
+        });
+        held.resolve(undefined);
+        expect((await waiting)?.accessToken).toBe("token-new");
+      } finally {
+        read.mockRestore();
+      }
+    }
+  );
 });

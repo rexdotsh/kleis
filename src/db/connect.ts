@@ -9,8 +9,21 @@ import * as schema from "./schema";
 
 class TransactionReentryError extends Error {}
 
-export const connectDatabase = (url: string, authToken: string) => {
-  const client = createClient({ url, authToken });
+// The remote client runs at most 20 requests at once and never gives up on
+// one, so stalled requests would keep every later query waiting.
+const REQUEST_TIMEOUT_MS = 10_000;
+
+export const connectDatabase = (
+  url: string,
+  authToken: string,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS
+) => {
+  const client = createClient({
+    url,
+    authToken,
+    fetch: (request: Request) =>
+      fetch(request, { signal: AbortSignal.timeout(requestTimeoutMs) }),
+  });
   const database = drizzle(client, { schema });
   if (!(client instanceof Sqlite3Client)) {
     return database;
