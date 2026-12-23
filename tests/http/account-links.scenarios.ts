@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
@@ -17,7 +17,7 @@ const {
   apiKeys,
   oauthStates,
   providerAccounts,
-  reauthLinks,
+  accountLinks,
   requestUsageBuckets,
 } = await import("../../src/db/schema");
 const { createApiKey, findApiKeyById } =
@@ -25,12 +25,13 @@ const { createApiKey, findApiKeyById } =
 const { installErrorHandler } = await import("../../src/http/error-handler");
 const { adminAccountsRoutes } =
   await import("../../src/http/routes/admin-accounts");
-const { reauthRoutes } = await import("../../src/http/routes/reauth");
+const { accountLinkRoutes } =
+  await import("../../src/http/routes/account-links");
 await migrate(db, { migrationsFolder: "./drizzle/migrations" });
 
 const app = new Hono();
 installErrorHandler(app);
-app.route("/", reauthRoutes);
+app.route("/", accountLinkRoutes);
 app.route("/admin/accounts", adminAccountsRoutes);
 
 const ACCOUNT_ID = "2c8d0f5e-7d43-4b8e-9f0a-3a4b5c6d7e8f";
@@ -88,7 +89,7 @@ beforeEach(async () => {
   exchanged = false;
   interceptAccountRead = null;
   await db.delete(oauthStates);
-  await db.delete(reauthLinks);
+  await db.delete(accountLinks);
   await db.delete(providerAccounts);
   await db.delete(apiKeys);
   await db.delete(requestUsageBuckets);
@@ -250,7 +251,7 @@ test.each([
   [
     "expired",
     async () => {
-      await db.update(reauthLinks).set({ expiresAt: Date.now() - 1 });
+      await db.update(accountLinks).set({ expiresAt: Date.now() - 1 });
     },
   ],
   [
@@ -467,7 +468,263 @@ test("concurrent starts leave one sign-in flow and no expired ones", async () =>
     Array.from({ length: 20 }, async () => postForm(`/reauth/${token}/start`))
   );
 
-  const [link] = await db.select().from(reauthLinks);
+  const [link] = await db.select().from(accountLinks);
   const states = await db.select().from(oauthStates);
   expect(states.map((row) => row.state)).toEqual([link?.oauthState]);
+});
+
+const shareConnectLink = async (
+  provider: "claude" | "codex",
+  label = "lilith"
+): Promise<{ id: string; token: string }> => {
+  const response = await app.request("/admin/accounts/connect-links", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider, label }),
+  });
+  expect(response.status).toBe(200);
+  const { connectLink } = (await response.json()) as {
+    connectLink: { id: string; url: string };
+  };
+  const token = connectLink.url.split("/connect/")[1];
+  if (!token) throw new Error("Connect link URL has no token");
+  return { id: connectLink.id, token };
+};
+
+const approved = () =>
+  Response.json({
+    authorization_code: "fake-device-code",
+    code_verifier: "fake-verifier",
+  });
+
+// Answers every poll with `poll` and counts the codes and polls requested.
+const mockCodexSignIn = (poll: () => Response | Promise<Response>) => {
+  const calls = { codes: 0, polls: 0 };
+  const claims = Buffer.from(
+    JSON.stringify({
+      email: "fake-friend@example.com",
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: "fake-workspace",
+        chatgpt_user_id: "fake-chatgpt-user",
+      },
+    })
+  ).toString("base64url");
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/deviceauth/usercode")) {
+      calls.codes += 1;
+      return Response.json({
+        device_auth_id: `fake-device-${calls.codes}`,
+        user_code: `FAKE-CODE${calls.codes}`,
+        interval: 1,
+      });
+    }
+    if (url.endsWith("/deviceauth/token")) {
+      calls.polls += 1;
+      return await poll();
+    }
+    return Response.json({
+      access_token: "fake-codex-access",
+      refresh_token: "fake-codex-refresh",
+      expires_in: 3600,
+      id_token: `fake.${claims}.fake`,
+    });
+  }) as unknown as typeof fetch;
+  return calls;
+};
+
+const startConnect = (token: string) => postForm(`/connect/${token}/start`);
+
+const connectStatus = async (token: string): Promise<string> => {
+  const response = await app.request(`/connect/${token}/status`);
+  return ((await response.json()) as { status: string }).status;
+};
+
+const settledStatus = async (token: string): Promise<string> => {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const status = await connectStatus(token);
+    if (status !== "waiting" && status !== "working") return status;
+    await Bun.sleep(5);
+  }
+  throw new Error("Device sign-in did not finish");
+};
+
+// Signs in through the link's page and returns the page shown at the end.
+const connect = async (
+  provider: "claude" | "codex",
+  token: string
+): Promise<string> => {
+  if (provider === "codex") {
+    mockCodexSignIn(approved);
+    expect((await startConnect(token)).status).toBe(303);
+    await settledStatus(token);
+    return (await app.request(`/connect/${token}`)).text();
+  }
+  mockTokenResponse(claudeTokens("fake-user-uuid", "fake-org-uuid"));
+  const signIn = await (await startConnect(token)).text();
+  const state = /[?&;]state=([\w-]+)/u.exec(signIn)?.[1];
+  const response = await postForm(`/connect/${token}/complete`, {
+    code: `fake-code#${state}`,
+  });
+  return response.text();
+};
+
+test.each(["claude", "codex"] as const)(
+  "a %s connect link adds one account with its label, without routing to it",
+  async (provider) => {
+    const { token } = await shareConnectLink(provider);
+
+    expect(await connect(provider, token)).toContain("connected");
+
+    expect(await db.select().from(providerAccounts)).toMatchObject([
+      {
+        provider,
+        label: "lilith",
+        isPrimary: false,
+        enabled: true,
+        accessToken:
+          provider === "claude" ? "fake-new-access" : "fake-codex-access",
+        refreshToken: provider === "claude" ? null : "fake-codex-refresh",
+      },
+    ]);
+    expect((await startConnect(token)).status).toBe(404);
+    expect(
+      (await postForm(`/connect/${token}/complete`, { code: "fake" })).status
+    ).toBe(404);
+  }
+);
+
+test.each(["claude", "codex"] as const)(
+  "a %s connect link refuses an account that is already connected",
+  async (provider) => {
+    await connect(provider, (await shareConnectLink(provider)).token);
+    await db.update(providerAccounts).set({ accessToken: "fake-first-access" });
+    const { token } = await shareConnectLink(provider, "someone else");
+
+    expect(await connect(provider, token)).toContain("already connected");
+
+    expect(await db.select().from(providerAccounts)).toMatchObject([
+      { label: "lilith", accessToken: "fake-first-access" },
+    ]);
+    expect(await connectStatus(token)).toBe("start");
+  }
+);
+
+test.each([
+  ["expired", () => db.update(accountLinks).set({ expiresAt: Date.now() - 1 })],
+  [
+    "revoked",
+    (id: string) =>
+      app.request(`/admin/accounts/connect-links/${id}`, { method: "DELETE" }),
+  ],
+] as const)(
+  "a connect link %s during a sign-in adds no account",
+  async (_name, invalidate) => {
+    const { id, token } = await shareConnectLink("codex");
+    const { promise: approval, resolve: approve } =
+      Promise.withResolvers<Response>();
+    const { promise: exchange, resolve: finishExchange } =
+      Promise.withResolvers<undefined>();
+    const { promise: polled, resolve: markPolled } =
+      Promise.withResolvers<undefined>();
+    mockCodexSignIn(() => {
+      markPolled(undefined);
+      return approval;
+    });
+    const answer = globalThis.fetch;
+    globalThis.fetch = (async (input: string) => {
+      const response = await answer(input);
+      if (input.endsWith("/oauth/token")) finishExchange(undefined);
+      return response;
+    }) as unknown as typeof fetch;
+    await startConnect(token);
+    await polled;
+
+    await invalidate(id);
+    approve(approved());
+    await exchange;
+    await Bun.sleep(20);
+
+    expect(await db.select().from(providerAccounts)).toEqual([]);
+    expect((await app.request(`/connect/${token}`)).status).toBe(404);
+    expect((await startConnect(token)).status).toBe(404);
+  }
+);
+
+test("ten failed device sign-ins revoke a connect link", async () => {
+  const { token } = await shareConnectLink("codex");
+  mockCodexSignIn(() => Response.json({}, { status: 400 }));
+
+  const statuses: string[] = [];
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await startConnect(token);
+    statuses.push(await settledStatus(token));
+  }
+
+  expect(statuses).toEqual([
+    ...Array.from({ length: 9 }, () => "start"),
+    "invalid",
+  ]);
+  expect((await startConnect(token)).status).toBe(404);
+});
+
+test("reloading or restarting a device sign-in keeps its code and its one poll", async () => {
+  const { token } = await shareConnectLink("codex");
+  const { promise: approval, resolve: approve } =
+    Promise.withResolvers<Response>();
+  const calls = mockCodexSignIn(() => approval);
+
+  await Promise.all(Array.from({ length: 5 }, async () => startConnect(token)));
+  for (let reload = 0; reload < 3; reload++) {
+    const page = await (await app.request(`/connect/${token}`)).text();
+    expect(page).toContain("FAKE-CODE1");
+    await startConnect(token);
+    expect(await connectStatus(token)).toBe("waiting");
+  }
+  expect(calls).toEqual({ codes: 1, polls: 1 });
+
+  approve(approved());
+  expect(await settledStatus(token)).toBe("done");
+});
+
+test("a device sign-in whose server stopped is finished by the next page view", async () => {
+  const { token } = await shareConnectLink("codex");
+  mockCodexSignIn(() => new Promise<Response>(() => undefined));
+  await startConnect(token);
+  await db.update(accountLinks).set({ pollingUntil: Date.now() - 1 });
+  mockCodexSignIn(approved);
+
+  expect(await settledStatus(token)).toBe("done");
+  expect(await db.select().from(providerAccounts)).toHaveLength(1);
+});
+
+test("a device sign-in outlasts dropped connections and OpenAI errors", async () => {
+  const { token } = await shareConnectLink("codex");
+  const answers = [
+    () => Promise.reject(new Error("ECONNRESET")),
+    () => new Response(null, { status: 503 }),
+    () => new Response(null, { status: 403 }),
+  ];
+  const calls = mockCodexSignIn(() => (answers.shift() ?? approved)());
+  const setTimer = globalThis.setTimeout;
+  // Skips the wait between polls.
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+    run: () => void
+  ) => setTimer(run, 0)) as typeof setTimeout);
+  try {
+    await startConnect(token);
+    expect(await settledStatus(token)).toBe("done");
+  } finally {
+    timer.mockRestore();
+  }
+  expect(calls).toEqual({ codes: 1, polls: 4 });
+});
+
+test("a link only works on the page for its own purpose", async () => {
+  await insertAccount();
+  const reauth = await shareLink();
+  const { token } = await shareConnectLink("claude");
+
+  expect((await startConnect(reauth)).status).toBe(404);
+  expect((await postForm(`/reauth/${token}/start`)).status).toBe(404);
 });

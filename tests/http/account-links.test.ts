@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 
 // The routes import a shared database module, so they need a separate process.
-test("shareable reauthorize links renew only their own account, once", () => {
+test("shareable links renew only their own account or add a new one, once", () => {
   const result = Bun.spawnSync(
-    [process.execPath, "test", "./tests/http/reauth-links.scenarios.ts"],
+    [process.execPath, "test", "./tests/http/account-links.scenarios.ts"],
     {
       env: {
         ...process.env,

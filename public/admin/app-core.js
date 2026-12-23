@@ -53,6 +53,9 @@ const sessionState = () => ({
   // Reauthorize link URLs created this session, by account. The server only
   // returns a link's token when it is created.
   sharedReauthLinks: new Map(),
+  connectLinks: [],
+  // Like sharedReauthLinks, by connect link.
+  sharedConnectLinks: new Map(),
   dashboardWindowMs: DEFAULT_KEY_USAGE_WINDOW_MS,
   dashboardData: null,
   dashboardError: null,
@@ -460,7 +463,7 @@ function logout() {
   clearImportFields();
   for (const el of $$(`
     #dash-content, #attention, #accounts-list, #accounts-count,
-    #keys-list, #keys-count, #reauthorize-list,
+    #keys-list, #keys-count, #reauthorize-list, #connect-links-list,
     #confirm-message, #confirm-extras, #toast-container
   `)) {
     el.replaceChildren();
@@ -468,6 +471,7 @@ function logout() {
   $("#overview-loading").hidden = true;
   $("#accounts-filter").value = "";
   $("#keys-filter").value = "";
+  $("#connect-link-label").value = "";
   syncDashboardWindowButtons();
   syncAccountWindowButtons();
   $("#login-gate").classList.remove("hidden");

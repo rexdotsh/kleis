@@ -1,5 +1,15 @@
-import { importAccount, loadAccounts, toggleProvider } from "./app-accounts.js";
-import { accountMenuItems, renderAccounts } from "./app-accounts-render.js";
+import {
+  createConnectLink,
+  importAccount,
+  loadAccounts,
+  revokeConnectLink,
+  toggleProvider,
+} from "./app-accounts.js";
+import {
+  accountMenuItems,
+  renderAccounts,
+  renderConnectLinks,
+} from "./app-accounts-render.js";
 import {
   $,
   $$,
@@ -376,6 +386,26 @@ $("#reauthorize-list").addEventListener("click", (event) => {
     renderAccounts();
   } else {
     runAction(reauthorizeAccount(button.dataset.accountId));
+  }
+});
+
+$("#connect-link-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  runAction(createConnectLink());
+});
+
+$("#connect-links-list").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const { action, linkId } = button.dataset;
+  if (action === "revoke-connect-link") {
+    runAction(revokeConnectLink(linkId));
+  } else if (action === "copy-connect-link") {
+    const url = state.sharedConnectLinks.get(linkId);
+    runAction(copyToClipboard(url, button, "Link copied"));
+  } else if (action === "hide-connect-link") {
+    state.sharedConnectLinks.delete(linkId);
+    renderConnectLinks();
   }
 });
 

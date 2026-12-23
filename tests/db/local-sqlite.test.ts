@@ -13,8 +13,8 @@ import {
 } from "../../src/db/repositories/provider-accounts";
 import {
   createReauthLink,
-  listProviderAccountsWithReauthLinks,
-} from "../../src/db/repositories/reauth-links";
+  listProviderAccountsWithLinks,
+} from "../../src/db/repositories/account-links";
 import { providerAccounts } from "../../src/db/schema";
 
 let directory: string;
@@ -71,10 +71,7 @@ test.each([
     } finally {
       await writer.rollback();
     }
-    const { accounts } = await listProviderAccountsWithReauthLinks(
-      database,
-      now
-    );
+    const { accounts } = await listProviderAccountsWithLinks(database, now);
     expect(accounts[0]).toMatchObject({
       refreshLockToken: null,
       isPrimary: false,
@@ -92,7 +89,7 @@ test("after a blocked refresh write, another connection sees the next write", as
     await writer.rollback();
   }
   expect(await acquire("new")).toBe(true);
-  const { accounts } = await listProviderAccountsWithReauthLinks(other, now);
+  const { accounts } = await listProviderAccountsWithLinks(other, now);
   expect(accounts[0]?.refreshLockToken).toBe("new");
 });
 
@@ -104,7 +101,7 @@ test("an admin read already queued behind a blocked reauth batch still succeeds"
       { providerAccountId: "codex", token: "fake", expiresAt: now + 60_000 },
       now
     );
-    const read = listProviderAccountsWithReauthLinks(database, now);
+    const read = listProviderAccountsWithLinks(database, now);
     await expect(write).rejects.toMatchObject({ code: "SQLITE_BUSY" });
     expect((await read).reauthLinks.size).toBe(0);
   } finally {

@@ -631,6 +631,68 @@
               </details>
             </div>
             <aside class="connect-side">
+              <div class="sh"><h2>Connect links</h2></div>
+              <p class="muted">
+                Let someone add their own account, without admin access.
+              </p>
+              <form id="connect-link-form" class="connect-link-form">
+                <div class="field">
+                  <span class="field-label" id="connect-link-provider-label"
+                    >Provider</span
+                  >
+                  <div
+                    class="seg seg-full"
+                    role="radiogroup"
+                    aria-labelledby="connect-link-provider-label"
+                    data-select="connect-link-provider"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-value="codex"
+                    >
+                      Codex</button
+                    ><button
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-value="claude"
+                    >
+                      Claude
+                    </button>
+                  </div>
+                  <select id="connect-link-provider" hidden>
+                    <option value="codex">Codex</option>
+                    <option value="claude">Claude</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="connect-link-label">
+                    Label, shown on the link's page
+                  </label>
+                  <div class="connect-link-create">
+                    <input
+                      id="connect-link-label"
+                      class="field-input"
+                      type="text"
+                      maxlength="160"
+                      placeholder="sam"
+                      autocomplete="off"
+                      spellcheck="false"
+                      required
+                    />
+                    <button
+                      class="btn btn-primary"
+                      type="submit"
+                      data-mutation="create-connect-link"
+                    >
+                      Create link
+                    </button>
+                  </div>
+                </div>
+              </form>
+              <div id="connect-links-list" class="list"></div>
               <div class="sh"><h2>Reauthorize</h2></div>
               <div id="reauthorize-list" class="list"></div>
             </aside>

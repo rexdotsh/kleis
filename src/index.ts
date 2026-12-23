@@ -6,6 +6,7 @@ import {
   requireApiKey,
   requireProxyApiKey,
 } from "./http/middleware/api-key-auth";
+import { accountLinkRoutes } from "./http/routes/account-links";
 import { adminAccountsRoutes } from "./http/routes/admin-accounts";
 import { adminKeysRoutes } from "./http/routes/admin-keys";
 import { adminUiRoutes } from "./http/routes/admin-ui";
@@ -13,7 +14,6 @@ import { adminUsageRoutes } from "./http/routes/admin-usage";
 import { healthRoutes } from "./http/routes/health";
 import { createLimitsRoutes } from "./http/routes/limits";
 import { modelsRoutes } from "./http/routes/models";
-import { reauthRoutes } from "./http/routes/reauth";
 import {
   flushProxyFailureLogs,
   flushProxyUsage,
@@ -42,7 +42,7 @@ app.get("/", (context) => context.redirect("/admin"));
 app.route("/", healthRoutes);
 app.route("/", modelsRoutes);
 app.route("/", adminUiRoutes);
-app.route("/", reauthRoutes);
+app.route("/", accountLinkRoutes);
 
 const adminApi = new Hono();
 adminApi.use("/*", requireAdminAuth);

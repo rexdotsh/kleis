@@ -277,6 +277,22 @@ function reauthLinkLine(account) {
     <p class="reauth-link-hint">Shown once. Send it to the account's owner; it works for one sign-in until ${escapeHtml(longDate(account.reauthLink.expiresAt))}.</p>`;
 }
 
+function renderConnectLinks() {
+  $("#connect-links-list").innerHTML = state.connectLinks
+    .map((link) => {
+      const url = state.sharedConnectLinks.get(link.id);
+      const button = (label, action) =>
+        `<button class="btn btn-ghost btn-sm" data-action="${action}" data-link-id="${link.id}" type="button">${label}</button>`;
+      return `<div class="row static connect-link"><span class="ellipsis">${escapeHtml(link.label)}</span><span class="small muted">${escapeHtml(providerName(link.provider))}, until ${escapeHtml(shortDate(link.expiresAt))}</span>${button("Revoke", "revoke-connect-link")}</div>${
+        url
+          ? `<div class="key-line"><code>${escapeHtml(url)}</code>${button("Copy", "copy-connect-link")}${button("Hide", "hide-connect-link")}</div>
+    <p class="reauth-link-hint">Shown once. Send it to the account's owner; it works for one sign-in.</p>`
+          : ""
+      }`;
+    })
+    .join("");
+}
+
 function tokenFact(account) {
   if (account.provider === "claude") return signInFact(account);
   const expired = tokenStatus(account.expiresAt).class === "expired";
@@ -500,6 +516,7 @@ function freeTierGroupHtml(accounts, statuses) {
 function renderAccounts() {
   renderAttention();
   renderReauthorizeList();
+  renderConnectLinks();
   const { accounts } = state;
   const filter = state.accountFilter.trim().toLowerCase();
   const matches = filter
@@ -655,4 +672,10 @@ function renderReauthorizeList() {
   el.innerHTML = rows.join("");
 }
 
-export { renderAccounts, accountMenuItems, bindingWindow, resetCountdown };
+export {
+  renderAccounts,
+  renderConnectLinks,
+  accountMenuItems,
+  bindingWindow,
+  resetCountdown,
+};
