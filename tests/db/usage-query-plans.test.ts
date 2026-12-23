@@ -8,13 +8,16 @@ import { listProviderAccountDailyTokens } from "../../src/db/repositories/accoun
 import { getProviderAccountUsageDetail } from "../../src/db/repositories/account-usage";
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
 import { getApiKeyUsageDetail } from "../../src/db/repositories/request-usage";
-import { listUsageGroups } from "../../src/db/repositories/usage-shared";
-import { repairQuarterHours } from "../../src/db/repositories/usage-rollups";
+import {
+  listUsageGroups,
+  repairQuarterHours,
+} from "../../src/db/repositories/usage-rollups";
 import * as schema from "../../src/db/schema";
 
 const NOW = Date.UTC(2026, 9, 14, 15, 30);
 const DAY_MS = 86_400_000;
-const SINCE = NOW - DAY_MS;
+// Starts inside a quarter hour, so a view reads both tables.
+const SINCE = NOW - DAY_MS + 60_000;
 
 const views: Record<string, (database: Database) => Promise<unknown>> = {
   "all keys or accounts": (database) => listUsageGroups(database, SINCE),
@@ -36,18 +39,6 @@ const views: Record<string, (database: Database) => Promise<unknown>> = {
       now: NOW,
       accountIds: ["account", "other"],
     }),
-  "quarter-hour repair": async (database) => {
-    await database.insert(schema.requestUsageBuckets).values({
-      bucketStart: NOW,
-      apiKeyId: "key",
-      providerAccountId: "account",
-      provider: "claude",
-      endpoint: "messages",
-      requestCount: 1,
-      lastRequestAt: NOW,
-    });
-    await repairQuarterHours(database);
-  },
 };
 
 const USAGE_TABLE = /request_usage_buckets|usage_quarter_hours/u;
@@ -77,25 +68,72 @@ describe("usage views read only their time range", () => {
     client.close();
   });
 
-  test.each(Object.entries(views))("%s", async (_name, read) => {
+  const usagePlans = async (read: (database: Database) => Promise<unknown>) => {
     statements.length = 0;
     await read(database);
-    const usageQueries = statements.filter(
-      ({ sql }) => USAGE_TABLE.test(sql) && !sql.includes("values")
-    );
-    expect(usageQueries).not.toBeEmpty();
-
-    for (const { sql, args } of usageQueries) {
+    const plans: string[] = [];
+    for (const { sql, args } of statements.splice(0)) {
       const plan = await client.execute({
         sql: `explain query plan ${sql}`,
         args: args as never,
       });
-      const reads = plan.rows
-        .map((row) => String(row.detail))
-        .filter((detail) => USAGE_TABLE.test(detail));
-      expect(reads).toEqual([
-        expect.stringMatching(/^SEARCH .*bucket_start>\?/u),
-      ]);
+      plans.push(...plan.rows.map((row) => String(row.detail)));
     }
+    return plans.filter((detail) => USAGE_TABLE.test(detail));
+  };
+
+  const expectTimeRanges = (plans: string[]) => {
+    expect(plans).not.toBeEmpty();
+    expect(
+      plans.filter((plan) => !/^SEARCH .*bucket_start>\?/u.test(plan))
+    ).toEqual([]);
+  };
+
+  // A minute from a server that doesn't write quarter hours.
+  const addMissingMinute = () =>
+    database
+      .insert(schema.requestUsageBuckets)
+      .values({
+        bucketStart: NOW,
+        apiKeyId: "key",
+        providerAccountId: "account",
+        provider: "claude",
+        endpoint: "messages",
+        requestCount: 1,
+        lastRequestAt: NOW,
+      })
+      .onConflictDoUpdate({
+        target: [
+          schema.requestUsageBuckets.bucketStart,
+          schema.requestUsageBuckets.apiKeyId,
+          schema.requestUsageBuckets.providerAccountId,
+          schema.requestUsageBuckets.provider,
+          schema.requestUsageBuckets.endpoint,
+          schema.requestUsageBuckets.model,
+        ],
+        set: { rolledUpAmount: 0 },
+      });
+
+  test.each(Object.entries(views))("%s", async (_name, read) => {
+    await addMissingMinute();
+    const minutePlans = await usagePlans(read);
+    expectTimeRanges(minutePlans);
+    expect(minutePlans.join()).not.toContain("usage_quarter_hours");
+
+    await repairQuarterHours(database);
+    const plans = await usagePlans(read);
+    expectTimeRanges(plans);
+    expect(plans.join()).toContain("usage_quarter_hours");
+    // One lookup of missing minutes, through the index that holds only those.
+    expect(
+      plans.filter((plan) => plan.includes("not_rolled_up_idx"))
+    ).toHaveLength(1);
+  });
+
+  test("quarter-hour repair", async () => {
+    await addMissingMinute();
+    const plans = await usagePlans(repairQuarterHours);
+    expectTimeRanges(plans);
+    expect(plans[0]).toContain("not_rolled_up_idx");
   });
 });

@@ -29,7 +29,8 @@ if (
 const { db } = await import("../../src/db");
 const { upsertProviderAccount, updateProviderAccountTokens } =
   await import("../../src/db/repositories/provider-accounts");
-const { requestUsageBuckets } = await import("../../src/db/schema");
+const { requestUsageBuckets, usageQuarterHours } =
+  await import("../../src/db/schema");
 const { createApiKey } = await import("../../src/db/repositories/api-keys");
 const { requireProxyApiKey } =
   await import("../../src/http/middleware/api-key-auth");
@@ -104,6 +105,7 @@ beforeEach(async () => {
   await flushProxyUsage();
   await flushProxyFailureLogs();
   await db.delete(requestUsageBuckets);
+  await db.delete(usageQuarterHours);
 });
 
 test("proxy authorization enforces credentials, provider and model scopes before forwarding", async () => {

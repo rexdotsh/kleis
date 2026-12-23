@@ -1,8 +1,8 @@
-import { and, eq, gte } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 
-import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
-import { providerAccounts, requestUsageBuckets } from "../schema";
+import { providerAccounts } from "../schema";
+import { resolveUsageRanges } from "./usage-rollups";
 import {
   byRequestsThenRecency,
   groupUsageBy,
@@ -10,7 +10,6 @@ import {
   summarizeModels,
   summarizeUsageBy,
   sumUsage,
-  toUsageBucketStart,
   usageGroupsQuery,
   type AveragedUsageTotals,
   type UsageEndpointBreakdown,
@@ -44,21 +43,15 @@ export const getProviderAccountUsageDetail = async (
   providerAccountId: string,
   sinceMs: number
 ): Promise<ProviderAccountUsageDetail | null> => {
+  const ranges = await resolveUsageRanges(database, { from: sinceMs });
   const [accountRows, groups] = await database.batch([
     database
       .select({ id: providerAccounts.id })
       .from(providerAccounts)
       .where(eq(providerAccounts.id, providerAccountId))
       .limit(1),
-    usageGroupsQuery(
-      database,
-      and(
-        eq(requestUsageBuckets.providerAccountId, providerAccountId),
-        gte(
-          requestUsageBuckets.bucketStart,
-          toUsageBucketStart(toNonNegativeInteger(sinceMs))
-        )
-      )
+    usageGroupsQuery(database, ranges, (table) =>
+      eq(table.providerAccountId, providerAccountId)
     ),
   ]);
 

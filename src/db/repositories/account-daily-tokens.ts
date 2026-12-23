@@ -1,18 +1,17 @@
-import { and, asc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
-import {
-  providerAccounts,
-  requestUsageBuckets,
-  type Provider,
-} from "../schema";
+import { providerAccounts, type Provider } from "../schema";
 import {
   DAY_MS,
-  groupByUnindexed,
-  selectUsageTokenSums,
   toUtcDayStart,
-} from "./usage-shared";
+  usage,
+  usageBucketOf,
+  usageRows,
+} from "./usage-ranges";
+import { resolveUsageRanges } from "./usage-rollups";
+import { groupByUnindexed, usageTokenSums, usageTotals } from "./usage-shared";
 
 type DailyTokenCounts = {
   requestCount: number;
@@ -65,9 +64,8 @@ export const listProviderAccountDailyTokens = async (
   }
 ): Promise<ProviderAccountDailyTokens[]> => {
   const { since, until } = resolveDailyTokenWindow(input.days, input.now);
-  // libSQL binds the day length as a REAL, so the division is truncated
-  // explicitly before multiplying back to a UTC midnight.
-  const dayStart = sql<number>`cast(${requestUsageBuckets.bucketStart} / ${DAY_MS} as integer) * ${DAY_MS}`;
+  const dayStart = usageBucketOf(DAY_MS);
+  const ranges = await resolveUsageRanges(database, { from: since, until });
 
   const [accountRows, dayRows] = await database.batch([
     database
@@ -86,30 +84,22 @@ export const listProviderAccountDailyTokens = async (
       .orderBy(asc(providerAccounts.createdAt), asc(providerAccounts.id)),
     database
       .select({
-        providerAccountId: requestUsageBuckets.providerAccountId,
+        providerAccountId: usage.providerAccountId,
         dayStart,
-        requestCount: sql<number>`sum(${requestUsageBuckets.requestCount})`,
-        ...selectUsageTokenSums(requestUsageBuckets),
+        requestCount: usageTotals.requestCount,
+        ...usageTokenSums,
       })
-      .from(requestUsageBuckets)
-      .where(
-        and(
-          gte(requestUsageBuckets.bucketStart, since),
-          lt(requestUsageBuckets.bucketStart, until),
-          input.accountIds
-            ? inArray(requestUsageBuckets.providerAccountId, [
-                ...input.accountIds,
-              ])
-            : undefined,
-          input.provider
-            ? eq(requestUsageBuckets.provider, input.provider)
-            : undefined
+      .from(
+        usageRows(ranges, (table) =>
+          and(
+            input.accountIds
+              ? inArray(table.providerAccountId, [...input.accountIds])
+              : undefined,
+            input.provider ? eq(table.provider, input.provider) : undefined
+          )
         )
       )
-      .groupBy(
-        groupByUnindexed(requestUsageBuckets.providerAccountId),
-        dayStart
-      ),
+      .groupBy(groupByUnindexed(usage.providerAccountId), dayStart),
   ]);
 
   const rowsByAccount = new Map<string, Map<number, DailyTokenCounts>>();

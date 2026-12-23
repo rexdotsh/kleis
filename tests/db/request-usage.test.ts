@@ -12,7 +12,7 @@ import {
   recordTokenUsage,
   summarizeApiKeyUsage,
 } from "../../src/db/repositories/request-usage";
-import { listUsageGroups } from "../../src/db/repositories/usage-shared";
+import { listUsageGroups } from "../../src/db/repositories/usage-rollups";
 import { requestUsageBuckets } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 
