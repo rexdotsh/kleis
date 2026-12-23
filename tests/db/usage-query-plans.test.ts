@@ -5,15 +5,10 @@ import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
 import { listProviderAccountDailyTokens } from "../../src/db/repositories/account-daily-tokens";
-import {
-  getProviderAccountUsageDetail,
-  listProviderAccountUsageSummaries,
-} from "../../src/db/repositories/account-usage";
+import { getProviderAccountUsageDetail } from "../../src/db/repositories/account-usage";
 import { getDashboardUsage } from "../../src/db/repositories/dashboard-usage";
-import {
-  getApiKeyUsageDetail,
-  listApiKeyUsageSummaries,
-} from "../../src/db/repositories/request-usage";
+import { getApiKeyUsageDetail } from "../../src/db/repositories/request-usage";
+import { listUsageGroups } from "../../src/db/repositories/usage-shared";
 import * as schema from "../../src/db/schema";
 
 const NOW = Date.UTC(2026, 9, 14, 15, 30);
@@ -21,10 +16,8 @@ const DAY_MS = 86_400_000;
 const SINCE = NOW - DAY_MS;
 
 const views: Record<string, (database: Database) => Promise<unknown>> = {
-  "all keys": (database) => listApiKeyUsageSummaries(database, SINCE),
+  "all keys or accounts": (database) => listUsageGroups(database, SINCE),
   "one key": (database) => getApiKeyUsageDetail(database, "key", SINCE),
-  "all accounts": (database) =>
-    listProviderAccountUsageSummaries(database, SINCE),
   "one account": (database) =>
     getProviderAccountUsageDetail(database, "account", SINCE),
   dashboard: (database) => getDashboardUsage(database, SINCE, DAY_MS),

@@ -3,10 +3,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 
 import { db } from "../../db";
-import {
-  getApiKeyUsageDetail,
-  listApiKeyUsageSummaries,
-} from "../../db/repositories/request-usage";
+import { summarizeApiKeyUsage } from "../../db/repositories/request-usage";
 import {
   createApiKey,
   deleteRevokedApiKey,
@@ -18,6 +15,10 @@ import {
 } from "../../db/repositories/api-keys";
 import { findProviderAccountsByIds } from "../../db/repositories/provider-accounts";
 import { providers, type Provider } from "../../db/schema";
+import {
+  readApiKeyUsageDetail,
+  readUsageGroups,
+} from "../../usage/usage-cache";
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
 import { normalizeStringList } from "../../utils/string-list";
@@ -140,7 +141,7 @@ export const adminKeysRoutes = new Hono()
       const query = context.req.valid("query");
       const { windowMs, now, since } = resolveUsageWindow(query.windowMs);
 
-      const usage = await listApiKeyUsageSummaries(db, since);
+      const usage = summarizeApiKeyUsage(await readUsageGroups(db, since));
 
       return context.json({
         windowMs,
@@ -329,7 +330,7 @@ export const adminKeysRoutes = new Hono()
       const query = context.req.valid("query");
       const { windowMs, now, since } = resolveUsageWindow(query.windowMs);
 
-      const detail = await getApiKeyUsageDetail(db, id, since);
+      const detail = await readApiKeyUsageDetail(db, id, since);
       if (!detail) {
         return context.json(apiKeyNotFoundBody, 404);
       }
