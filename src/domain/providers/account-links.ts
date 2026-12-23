@@ -18,6 +18,7 @@ import {
   type OAuthStateRecord,
 } from "../../db/repositories/oauth-states";
 import {
+  ProviderAccountIdentityMissingError,
   ProviderAccountReauthorizationConflict,
   type ProviderAccountRecord,
 } from "../../db/repositories/provider-accounts";
@@ -185,6 +186,11 @@ const failureMessage = (
     return purpose === "reauth"
       ? "You signed in to a different Claude account or organization than the one this link is for. Sign in with the same account and try again."
       : `The ${provider === "claude" ? "Claude" : "ChatGPT"} account you signed in to is already connected. Use a different account, or ask the Kleis admin to renew that one.`;
+  }
+  if (error instanceof ProviderAccountIdentityMissingError) {
+    return provider === "claude"
+      ? "Claude didn't say which user and organization signed in, so the account wasn't connected. Get a new sign-in link and try again."
+      : "OpenAI didn't say which user and workspace signed in, so the account wasn't connected. Get a new code and try again.";
   }
   if (error instanceof ClaudeShortSignInError) {
     return error.message;

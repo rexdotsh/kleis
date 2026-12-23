@@ -22,6 +22,8 @@ const {
 } = await import("../../src/db/schema");
 const { createApiKey, findApiKeyById } =
   await import("../../src/db/repositories/api-keys");
+const { connectProviderAccount } =
+  await import("../../src/db/repositories/provider-accounts");
 const { installErrorHandler } = await import("../../src/http/error-handler");
 const { adminAccountsRoutes } =
   await import("../../src/http/routes/admin-accounts");
@@ -498,14 +500,17 @@ const approved = () =>
   });
 
 // Answers every poll with `poll` and counts the codes and polls requested.
-const mockCodexSignIn = (poll: () => Response | Promise<Response>) => {
+const mockCodexSignIn = (
+  poll: () => Response | Promise<Response>,
+  user: string | null = "fake-chatgpt-user"
+) => {
   const calls = { codes: 0, polls: 0 };
   const claims = Buffer.from(
     JSON.stringify({
       email: "fake-friend@example.com",
       "https://api.openai.com/auth": {
         chatgpt_account_id: "fake-workspace",
-        chatgpt_user_id: "fake-chatgpt-user",
+        chatgpt_user_id: user,
       },
     })
   ).toString("base64url");
@@ -648,6 +653,99 @@ test.each([
     expect(await db.select().from(providerAccounts)).toEqual([]);
     expect((await app.request(`/connect/${token}`)).status).toBe(404);
     expect((await startConnect(token)).status).toBe(404);
+  }
+);
+
+// Two servers don't share the in-process identity lock, so this calls the
+// write that has to hold on its own.
+test.each([
+  {
+    provider: "claude",
+    accountId: null,
+    metadata: {
+      provider: "claude",
+      scope: null,
+      accountUuid: "fake-user-uuid",
+      organizationUuid: "fake-org-uuid",
+    },
+  },
+  {
+    provider: "codex",
+    accountId: "fake-workspace",
+    metadata: {
+      provider: "codex",
+      scope: null,
+      chatgptAccountId: "fake-workspace",
+      email: null,
+      chatgptUserId: "fake-chatgpt-user",
+    },
+  },
+] as const)(
+  "two servers connecting one $provider account add it once and use one link",
+  async (identity) => {
+    const links = [
+      await shareConnectLink(identity.provider),
+      await shareConnectLink(identity.provider),
+    ];
+    const now = Date.now();
+
+    const results = await Promise.allSettled(
+      links.map(({ id }) =>
+        connectProviderAccount(db, id, {
+          ...identity,
+          label: "lilith",
+          accessToken: `fake-access-${id}`,
+          refreshToken: null,
+          expiresAt: now + 60_000,
+          now,
+        })
+      )
+    );
+
+    expect(results.map((result) => result.status).toSorted()).toEqual([
+      "fulfilled",
+      "rejected",
+    ]);
+    const accounts = await db.select().from(providerAccounts);
+    const stored = await db.select().from(accountLinks);
+    expect(accounts).toHaveLength(1);
+    expect(
+      stored
+        .filter((link) => link.usedAt !== null)
+        .map((link) => `fake-access-${link.id}`)
+    ).toEqual(accounts.map((account) => account.accessToken));
+  }
+);
+
+test.each([
+  ["claude", "user"],
+  ["claude", "organization"],
+  ["codex", "user"],
+] as const)(
+  "a %s connect link refuses a sign-in that doesn't name its %s",
+  async (provider, missing) => {
+    const { token } = await shareConnectLink(provider);
+    if (provider === "codex") {
+      mockCodexSignIn(approved, null);
+      await startConnect(token);
+      expect(await settledStatus(token)).toBe("start");
+    } else {
+      mockTokenResponse(
+        claudeTokens(
+          missing === "user" ? "" : "fake-user-uuid",
+          missing === "organization" ? "" : "fake-org-uuid"
+        )
+      );
+      const signIn = await (await startConnect(token)).text();
+      const state = /[?&;]state=([\w-]+)/u.exec(signIn)?.[1];
+      await postForm(`/connect/${token}/complete`, {
+        code: `fake-code#${state}`,
+      });
+    }
+
+    const page = await (await app.request(`/connect/${token}`)).text();
+    expect(page).toContain("didn&#39;t say");
+    expect(await db.select().from(providerAccounts)).toEqual([]);
   }
 );
 

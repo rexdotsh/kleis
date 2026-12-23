@@ -622,7 +622,7 @@ const identityLocks = new Map<string, Promise<unknown>>();
 
 // Serializes the find-then-write for one sign-in identity so concurrent
 // completions renew one account instead of each adding it. The lock is per
-// process; separate processes can still race.
+// process; across processes the unique indexes refuse the second account.
 const withIdentityLock = async <T>(
   key: string,
   run: () => Promise<T>

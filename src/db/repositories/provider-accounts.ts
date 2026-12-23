@@ -143,21 +143,41 @@ export const findPrimaryProviderAccount = async (
 const accountUserId = (metadata: ProviderAccountMetadata | null): string =>
   (metadata?.provider === "codex" ? metadata.chatgptUserId : null) || "";
 
-// The row holding the unique (provider, accountId, user) slot this input
-// would take.
+// Mirrors the generated claude_identity column.
+const claudeIdentity = (input: OAuthIdentityInput): string | null => {
+  const identity = oauthIdentity(input);
+  return input.provider === "claude" && identity.every(Boolean)
+    ? identity.join("/")
+    : null;
+};
+
+// The row holding a unique slot this input would take: its (provider,
+// accountId, user) or its Claude identity.
 const findProviderAccountWithSameSlot = async (
   database: Database,
   input: Pick<UpsertProviderAccountInput, "provider" | "accountId" | "metadata">
-): Promise<typeof providerAccounts.$inferSelect | null> =>
-  input.accountId === null
-    ? null
-    : ((await database.query.providerAccounts.findFirst({
-        where: and(
-          eq(providerAccounts.provider, input.provider),
-          eq(providerAccounts.accountId, input.accountId),
-          eq(providerAccounts.accountUserId, accountUserId(input.metadata))
-        ),
-      })) ?? null);
+): Promise<typeof providerAccounts.$inferSelect | null> => {
+  const identity = claudeIdentity(input);
+  const slots = [
+    ...(input.accountId === null
+      ? []
+      : [
+          and(
+            eq(providerAccounts.provider, input.provider),
+            eq(providerAccounts.accountId, input.accountId),
+            eq(providerAccounts.accountUserId, accountUserId(input.metadata))
+          ),
+        ]),
+    ...(identity === null
+      ? []
+      : [eq(providerAccounts.claudeIdentity, identity)]),
+  ];
+  return slots.length
+    ? ((await database.query.providerAccounts.findFirst({
+        where: or(...slots),
+      })) ?? null)
+    : null;
+};
 
 export const isUniqueConstraintError = (error: unknown): boolean => {
   let current = error;
@@ -355,6 +375,13 @@ const accountIdConflict = () =>
     "Another Kleis account already uses this provider account ID and user"
   );
 
+export class ProviderAccountIdentityMissingError extends Error {
+  constructor() {
+    super("The sign-in names no complete provider identity");
+    this.name = "ProviderAccountIdentityMissingError";
+  }
+}
+
 export const signedInUser = ({
   metadata,
 }: {
@@ -459,16 +486,18 @@ const openLink = (linkId: string, accountId: string | null, now: number) =>
   );
 
 // Adds the account a connect link is for and uses up the link, in one
-// transaction; returns null when the link is no longer open. The account is
-// never made primary, so no key starts routing to it.
+// transaction; returns null when the link is no longer open. The unique
+// indexes refuse an account that is already connected, which only works for a
+// complete identity. The account is never made primary, so no key starts
+// routing to it.
 export const connectProviderAccount = withInvalidation(
   async (
     database: Database,
     linkId: string,
     input: UpsertProviderAccountInput
   ): Promise<ProviderAccountRecord | null> => {
-    if ((await findProviderAccountsWithIdentity(database, input)).length) {
-      throw accountIdConflict();
+    if (!oauthIdentity(input).every(Boolean)) {
+      throw new ProviderAccountIdentityMissingError();
     }
     const sibling = await database.query.providerAccounts.findFirst({
       where: eq(providerAccounts.provider, input.provider),

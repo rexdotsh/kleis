@@ -45,6 +45,12 @@ export const providerAccounts = sqliteTable(
         sql`coalesce(case when json_valid(metadata_json) then json_extract(metadata_json, '$.chatgptUserId') end, '')`,
         { mode: "virtual" }
       ),
+    // The Claude user and organization, null unless both are known. Older rows
+    // kept the user in account_id.
+    claudeIdentity: text("claude_identity").generatedAlwaysAs(
+      sql`case when provider = 'claude' and json_valid(metadata_json) then coalesce(nullif(json_extract(metadata_json, '$.accountUuid'), ''), nullif(account_id, '')) || '/' || nullif(json_extract(metadata_json, '$.organizationUuid'), '') end`,
+      { mode: "virtual" }
+    ),
   },
   (table) => [
     index("provider_accounts_provider_idx").on(table.provider),
@@ -56,6 +62,9 @@ export const providerAccounts = sqliteTable(
     uniqueIndex("provider_accounts_provider_account_unique")
       .on(table.provider, table.accountId, table.accountUserId)
       .where(sql`${table.accountId} is not null`),
+    uniqueIndex("provider_accounts_claude_identity_unique").on(
+      table.claudeIdentity
+    ),
   ]
 );
 
