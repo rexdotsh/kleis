@@ -4,7 +4,10 @@ import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
-import { listDailyUsage } from "../../src/db/repositories/daily-usage";
+import {
+  listDailyAccountUsage,
+  listDailyUsage,
+} from "../../src/db/repositories/daily-usage";
 import {
   apiKeys,
   providerAccounts,
@@ -103,9 +106,7 @@ describe("daily usage", () => {
       totalTokens: 2,
     });
 
-    const {
-      accounts: [account],
-    } = await listDailyUsage(database, {
+    const [account] = await listDailyAccountUsage(database, {
       days: 30,
       now: NOW,
       accountIds: ["claude-a"],
@@ -146,9 +147,7 @@ describe("daily usage", () => {
     await insertBucket({ bucketStart: firstDay, totalTokens: 7 });
     await insertBucket({ bucketStart: TODAY + DAY_MS, totalTokens: 5000 });
 
-    const {
-      accounts: [thirty],
-    } = await listDailyUsage(database, {
+    const [thirty] = await listDailyAccountUsage(database, {
       days: 30,
       now: NOW,
       accountIds: ["claude-a"],
@@ -156,9 +155,7 @@ describe("daily usage", () => {
     expect(thirty?.daily[0]?.totalTokens).toBe(7);
     expect(thirty?.totals.totalTokens).toBe(7);
 
-    const {
-      accounts: [one],
-    } = await listDailyUsage(database, {
+    const [one] = await listDailyAccountUsage(database, {
       days: 1,
       now: NOW,
       accountIds: ["claude-a"],
@@ -176,9 +173,7 @@ describe("daily usage", () => {
       cacheWriteTokens: 3,
     });
 
-    const {
-      accounts: [account],
-    } = await listDailyUsage(database, {
+    const [account] = await listDailyAccountUsage(database, {
       days: 30,
       now: NOW,
       accountIds: ["claude-a"],
@@ -208,7 +203,7 @@ describe("daily usage", () => {
       totalTokens: 30,
     });
 
-    const { accounts: all } = await listDailyUsage(database, {
+    const all = await listDailyAccountUsage(database, {
       days: 7,
       now: NOW,
     });
@@ -223,7 +218,7 @@ describe("daily usage", () => {
       ["codex-a", 30],
     ]);
 
-    const { accounts: claude } = await listDailyUsage(database, {
+    const claude = await listDailyAccountUsage(database, {
       days: 7,
       now: NOW,
       provider: "claude",
@@ -233,7 +228,7 @@ describe("daily usage", () => {
       "claude-b",
     ]);
 
-    const { accounts: picked } = await listDailyUsage(database, {
+    const picked = await listDailyAccountUsage(database, {
       days: 7,
       now: NOW,
       accountIds: ["claude-b", "missing"],

@@ -56,7 +56,7 @@ import {
 } from "../../providers/metadata";
 import { readCodexAccessTokenUserId } from "../../providers/codex";
 import {
-  readDailyUsage,
+  readDailyAccountUsage,
   readProviderAccountUsageDetail,
   readUsageGroups,
 } from "../../usage/usage-cache";
@@ -269,7 +269,7 @@ export const adminAccountsRoutes = new Hono()
     async (context) => {
       const { days, ids, provider } = context.req.valid("query");
       const now = Date.now();
-      const { accounts } = await readDailyUsage(db, {
+      const accounts = await readDailyAccountUsage(db, {
         days,
         now,
         ...(ids ? { accountIds: ids } : {}),
@@ -286,9 +286,7 @@ export const adminAccountsRoutes = new Hono()
       const { id } = context.req.valid("param");
       const { days } = context.req.valid("query");
       const now = Date.now();
-      const {
-        accounts: [account],
-      } = await readDailyUsage(db, {
+      const [account] = await readDailyAccountUsage(db, {
         days,
         now,
         accountIds: [id],

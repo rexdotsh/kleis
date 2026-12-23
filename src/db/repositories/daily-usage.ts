@@ -52,97 +52,152 @@ export const resolveDailyWindow = (input: DailyWindow) => {
   return { since: until - input.days * DAY_MS, until, offsetMs };
 };
 
+type DailyFilter = DailyWindow & {
+  apiKeyIds?: readonly string[];
+  accountIds?: readonly string[];
+  provider?: Provider;
+};
+
+const oneOf = (column: SQLiteColumn, ids: readonly string[] | undefined) =>
+  ids ? inArray(column, [...ids]) : undefined;
+
+const accountsQuery = (database: Database, input: DailyFilter) =>
+  database
+    .select({ id: providerAccounts.id, provider: providerAccounts.provider })
+    .from(providerAccounts)
+    .where(
+      and(
+        oneOf(providerAccounts.id, input.accountIds),
+        input.provider
+          ? eq(providerAccounts.provider, input.provider)
+          : undefined
+      )
+    )
+    .orderBy(asc(providerAccounts.createdAt), asc(providerAccounts.id));
+
+type DayRow = Record<keyof DailyUsageCounts | "dayStart", unknown>;
+
+// Adds the rows up per ID. IDs without usage get zeros, and so do days.
+const foldDays = <Row extends DayRow>(
+  rows: readonly Row[],
+  idOf: (row: Row) => string,
+  input: DailyWindow
+): ((id: string) => DailyUsage) => {
+  const { since, offsetMs } = resolveDailyWindow(input);
+  const emptyUsage = (): DailyUsage => ({
+    totals: emptyCounts(),
+    daily: Array.from({ length: input.days }, (_, index) => {
+      const dayStart = since + index * DAY_MS;
+      return {
+        date: new Date(dayStart + offsetMs).toISOString().slice(0, 10),
+        dayStart,
+        ...emptyCounts(),
+      };
+    }),
+  });
+
+  const usageById = new Map<string, DailyUsage>();
+  for (const row of rows) {
+    const id = idOf(row);
+    const usageOfId = usageById.get(id) ?? emptyUsage();
+    usageById.set(id, usageOfId);
+    const { totals, daily } = usageOfId;
+    const day = daily[(toNonNegativeInteger(row.dayStart) - since) / DAY_MS];
+    for (const field of COUNT_FIELDS) {
+      const count = toNonNegativeInteger(row[field]);
+      totals[field] += count;
+      if (day) day[field] += count;
+    }
+  }
+  return (id) => usageById.get(id) ?? emptyUsage();
+};
+
+const readWindow = async (database: Database, input: DailyFilter) => {
+  const { since, until, offsetMs } = resolveDailyWindow(input);
+  const ranges = await resolveUsageRanges(database, { from: since, until });
+  const dayStart = usageBucketOf(DAY_MS, offsetMs);
+  return {
+    dayStart,
+    counts: {
+      dayStart,
+      requestCount: usageTotals.requestCount,
+      ...usageTokenSums,
+    },
+    rows: usageRows(ranges, (table) =>
+      and(
+        oneOf(table.apiKeyId, input.apiKeyIds),
+        oneOf(table.providerAccountId, input.accountIds),
+        input.provider ? eq(table.provider, input.provider) : undefined
+      )
+    ),
+  };
+};
+
+type AccountDays = {
+  providerAccountId: string;
+  provider: Provider;
+} & DailyUsage;
+
+export const listDailyAccountUsage = async (
+  database: Database,
+  input: Omit<DailyFilter, "apiKeyIds">
+): Promise<AccountDays[]> => {
+  const { dayStart, counts, rows } = await readWindow(database, input);
+  const [accounts, days] = await database.batch([
+    accountsQuery(database, input),
+    database
+      .select({ providerAccountId: usage.providerAccountId, ...counts })
+      .from(rows)
+      .groupBy(groupByUnindexed(usage.providerAccountId), dayStart),
+  ]);
+  const usageOf = foldDays(days, (row) => row.providerAccountId, input);
+  return accounts.map(({ id, provider }) => ({
+    providerAccountId: id,
+    provider,
+    ...usageOf(id),
+  }));
+};
+
 export const listDailyUsage = async (
   database: Database,
-  input: DailyWindow & {
-    apiKeyIds?: readonly string[];
-    accountIds?: readonly string[];
-    provider?: Provider;
-  }
+  input: Omit<DailyFilter, "provider">
 ): Promise<{
   keys: ({ apiKeyId: string; label: string | null } & DailyUsage)[];
-  accounts: ({ providerAccountId: string; provider: Provider } & DailyUsage)[];
+  accounts: AccountDays[];
 }> => {
-  const { since, until, offsetMs } = resolveDailyWindow(input);
-  const dayStart = usageBucketOf(DAY_MS, offsetMs);
-  const ranges = await resolveUsageRanges(database, { from: since, until });
-  const oneOf = (column: SQLiteColumn, ids: readonly string[] | undefined) =>
-    ids ? inArray(column, [...ids]) : undefined;
-
-  const [keyRows, accountRows, usageByDay] = await database.batch([
+  const { dayStart, counts, rows } = await readWindow(database, input);
+  const [keys, accounts, days] = await database.batch([
     database
       .select({ id: apiKeys.id, label: apiKeys.label })
       .from(apiKeys)
       .where(oneOf(apiKeys.id, input.apiKeyIds))
       .orderBy(asc(apiKeys.createdAt), asc(apiKeys.id)),
-    database
-      .select({ id: providerAccounts.id, provider: providerAccounts.provider })
-      .from(providerAccounts)
-      .where(
-        and(
-          oneOf(providerAccounts.id, input.accountIds),
-          input.provider
-            ? eq(providerAccounts.provider, input.provider)
-            : undefined
-        )
-      )
-      .orderBy(asc(providerAccounts.createdAt), asc(providerAccounts.id)),
+    accountsQuery(database, input),
     database
       .select({
         apiKeyId: usage.apiKeyId,
         providerAccountId: usage.providerAccountId,
-        dayStart,
-        requestCount: usageTotals.requestCount,
-        ...usageTokenSums,
+        ...counts,
       })
-      .from(
-        usageRows(ranges, (table) =>
-          and(
-            oneOf(table.apiKeyId, input.apiKeyIds),
-            oneOf(table.providerAccountId, input.accountIds),
-            input.provider ? eq(table.provider, input.provider) : undefined
-          )
-        )
-      )
+      .from(rows)
       .groupBy(
         groupByUnindexed(usage.apiKeyId),
         groupByUnindexed(usage.providerAccountId),
         dayStart
       ),
   ]);
-
-  // Every day is present, including those without usage.
-  const dailyUsage = (rows: typeof usageByDay): DailyUsage => {
-    const totals = emptyCounts();
-    const daily = Array.from({ length: input.days }, (_, index) => {
-      const start = since + index * DAY_MS;
-      return {
-        date: new Date(start + offsetMs).toISOString().slice(0, 10),
-        dayStart: start,
-        ...emptyCounts(),
-      };
-    });
-    for (const row of rows) {
-      const day = daily[(toNonNegativeInteger(row.dayStart) - since) / DAY_MS];
-      for (const field of COUNT_FIELDS) {
-        const count = toNonNegativeInteger(row[field]);
-        totals[field] += count;
-        if (day) day[field] += count;
-      }
-    }
-    return { totals, daily };
-  };
-
+  const usageOfKey = foldDays(days, (row) => row.apiKeyId, input);
+  const usageOfAccount = foldDays(days, (row) => row.providerAccountId, input);
   return {
-    keys: keyRows.map(({ id, label }) => ({
+    keys: keys.map(({ id, label }) => ({
       apiKeyId: id,
       label,
-      ...dailyUsage(usageByDay.filter((row) => row.apiKeyId === id)),
+      ...usageOfKey(id),
     })),
-    accounts: accountRows.map(({ id, provider }) => ({
+    accounts: accounts.map(({ id, provider }) => ({
       providerAccountId: id,
       provider,
-      ...dailyUsage(usageByDay.filter((row) => row.providerAccountId === id)),
+      ...usageOfAccount(id),
     })),
   };
 };

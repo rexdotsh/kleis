@@ -2,6 +2,7 @@ import type { Database } from "../db";
 import { createLookupCache } from "../db/lookup-cache";
 import { getProviderAccountUsageDetail } from "../db/repositories/account-usage";
 import {
+  listDailyAccountUsage,
   listDailyUsage,
   resolveDailyWindow,
 } from "../db/repositories/daily-usage";
@@ -64,7 +65,15 @@ export const readDailyUsage = cacheUsage(
     resolveDailyWindow(input),
     input.apiKeyIds ?? null,
     input.accountIds ?? null,
-    input.provider ?? null,
   ],
   listDailyUsage
+);
+
+export const readDailyAccountUsage = cacheUsage(
+  (input: Parameters<typeof listDailyAccountUsage>[1]) => [
+    resolveDailyWindow(input),
+    input.accountIds ?? null,
+    input.provider ?? null,
+  ],
+  listDailyAccountUsage
 );
