@@ -874,6 +874,17 @@ export const deleteProviderAccount = withInvalidation(
   }
 );
 
+export const setProviderAccountPooling = withInvalidation(
+  async (database: Database, id: string, pooled: boolean, now: number) => {
+    const [updated] = await database
+      .update(providerAccounts)
+      .set({ pooled, updatedAt: now })
+      .where(eq(providerAccounts.id, id))
+      .returning();
+    return updated ? toProviderAccountRecord(updated) : null;
+  }
+);
+
 export const setPrimaryProviderAccount = withInvalidation(
   async (
     database: Database,

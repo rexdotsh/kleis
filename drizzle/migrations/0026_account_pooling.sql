@@ -1,0 +1,1 @@
+ALTER TABLE `provider_accounts` ADD `pooled` integer DEFAULT true NOT NULL;
