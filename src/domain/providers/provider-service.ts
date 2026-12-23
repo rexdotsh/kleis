@@ -749,6 +749,7 @@ export const importProviderAccount = (
     refreshToken?: string | null;
     expiresAt: number;
     accountId: string | null;
+    // Left out, a renewed account keeps its label.
     label?: string | null;
     metadata: ProviderAccountMetadata | null;
   },
@@ -763,7 +764,7 @@ export const importProviderAccount = (
   return upsertProviderAccount(database, {
     provider,
     accountId: input.accountId,
-    label: input.label ?? null,
+    ...(input.label === undefined ? {} : { label: input.label }),
     accessToken,
     refreshToken,
     expiresAt: assertExpiresAt(input.expiresAt, now),

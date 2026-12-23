@@ -729,7 +729,7 @@ export const adminAccountsRoutes = new Hono()
             refreshToken: body.refreshToken ?? null,
             expiresAt,
             accountId,
-            label: body.label ?? null,
+            ...(body.label === undefined ? {} : { label: body.label }),
             metadata,
           },
           now

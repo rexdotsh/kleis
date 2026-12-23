@@ -335,6 +335,35 @@ test.each([
   }
 );
 
+test.each([existingClaude, existingCodex("fake-team", "fake-user-a")])(
+  "importing tokens without a label keeps a connected $provider account's label",
+  async (existing) => {
+    await insertExisting(existing);
+
+    const response = await postJson(
+      `/admin/accounts/${existing.provider}/import`,
+      {
+        accessToken: "fake-imported-access",
+        ...(existing.refreshToken
+          ? { refreshToken: "fake-imported-refresh" }
+          : {}),
+        expiresAt: Date.now() + 3_600_000,
+        ...(existing.accountId ? { accountId: existing.accountId } : {}),
+        metadata: JSON.parse(existing.metadataJson) as unknown,
+      }
+    );
+
+    expect(response.status).toBe(200);
+    expect(await db.select().from(providerAccounts)).toMatchObject([
+      {
+        id: EXISTING_ID,
+        label: "Fake custom label",
+        accessToken: "fake-imported-access",
+      },
+    ]);
+  }
+);
+
 test("imports of two users into a workspace whose row has no user add an account each", async () => {
   await insertExisting(existingCodex("fake-team", null));
   const importUser = (chatgptUserId: string) =>
