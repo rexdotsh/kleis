@@ -233,6 +233,7 @@ export const deleteRevokedApiKey = async (
     await tx
       .delete(requestUsageBuckets)
       .where(eq(requestUsageBuckets.apiKeyId, id));
+    // Its quarter hours go with it through their foreign key.
     await tx.delete(apiKeys).where(eq(apiKeys.id, id));
 
     return "deleted" as const;
