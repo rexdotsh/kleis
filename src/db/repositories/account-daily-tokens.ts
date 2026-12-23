@@ -7,12 +7,12 @@ import {
   requestUsageBuckets,
   type Provider,
 } from "../schema";
-import { groupByUnindexed, selectUsageTokenSums } from "./usage-shared";
-
-const DAY_MS = 86_400_000;
-
-export const toUtcDayStart = (timestampMs: number): number =>
-  timestampMs - (timestampMs % DAY_MS);
+import {
+  DAY_MS,
+  groupByUnindexed,
+  selectUsageTokenSums,
+  toUtcDayStart,
+} from "./usage-shared";
 
 type DailyTokenCounts = {
   requestCount: number;

@@ -289,6 +289,16 @@ export const usageQuarterHours = sqliteTable(
   ]
 );
 
+// How far usage_quarter_hours has been recomputed from request_usage_buckets.
+// It misses usage until completed_at is set.
+export const usageRollupState = sqliteTable("usage_rollup_state", {
+  id: text("id").primaryKey(),
+  recomputedThrough: integer("recomputed_through", {
+    mode: "number",
+  }).notNull(),
+  completedAt: integer("completed_at", { mode: "number" }),
+});
+
 // The last usage batch each server process committed, so a batch sent again
 // after a lost response isn't counted twice.
 export const usageWriters = sqliteTable("usage_writers", {

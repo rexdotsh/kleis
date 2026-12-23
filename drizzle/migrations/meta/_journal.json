@@ -183,6 +183,13 @@
       "when": 1797987061194,
       "tag": "0025_usage_writers",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797986113748,
+      "tag": "0026_usage_rollup_state",
+      "breakpoints": true
     }
   ]
 }
