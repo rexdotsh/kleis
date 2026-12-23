@@ -3,7 +3,7 @@ import { and, eq, gt, lte } from "drizzle-orm";
 import type { Database } from "../index";
 import { oauthStates, type Provider } from "../schema";
 
-type OAuthStateRecord = typeof oauthStates.$inferSelect;
+export type OAuthStateRecord = typeof oauthStates.$inferSelect;
 
 // Expired states are cleared whenever a new one is created.
 export const createOAuthState = async (

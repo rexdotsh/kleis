@@ -28,12 +28,14 @@ import {
 } from "../../domain/providers/reset-spends";
 import {
   reauthLinkUnsupportedReason,
+  shareConnectLink,
   shareReauthLink,
-} from "../../domain/providers/reauth-links";
+} from "../../domain/providers/account-links";
 import {
-  listProviderAccountsWithReauthLinks,
+  listProviderAccountsWithLinks,
+  revokeConnectLink,
   revokeReauthLink,
-} from "../../db/repositories/reauth-links";
+} from "../../db/repositories/account-links";
 import { summarizeProviderAccountUsage } from "../../db/repositories/account-usage";
 import {
   deleteProviderAccount,
@@ -80,6 +82,10 @@ const oauthProviderParamsSchema = z.strictObject({
 
 const updateProviderStatusBodySchema = z.strictObject({
   enabled: z.boolean(),
+});
+
+const connectLinkBodySchema = oauthProviderParamsSchema.extend({
+  label: z.string().trim().min(1).max(160),
 });
 
 const oauthStartBodySchema = z.strictObject({
@@ -189,8 +195,8 @@ const toAdminAccountView = (account: ProviderAccountRecord) => ({
 
 export const adminAccountsRoutes = new Hono()
   .get("/", async (context) => {
-    const [{ accounts, reauthLinks }] = await Promise.all([
-      listProviderAccountsWithReauthLinks(db, Date.now()),
+    const [{ accounts, reauthLinks, connectLinks }] = await Promise.all([
+      listProviderAccountsWithLinks(db, Date.now()),
       providerAccountSnapshotsRestored(),
     ]);
     const quotas = peekProviderAccountQuotas(db, accounts);
@@ -205,6 +211,7 @@ export const adminAccountsRoutes = new Hono()
         codexResets: describeCodexResets(account),
       })),
       providers: summarizeProviderStatuses(accounts),
+      connectLinks,
     });
   })
   .get("/quotas", async (context) => {
@@ -559,6 +566,30 @@ export const adminAccountsRoutes = new Hono()
     }
   )
   .post(
+    "/connect-links",
+    zValidator("json", connectLinkBodySchema),
+    async (context) => {
+      const { token, ...link } = await shareConnectLink(
+        db,
+        context.req.valid("json"),
+        Date.now()
+      );
+      const origin = resolveExternalRequestUrl(context.req.raw).origin;
+      return context.json({
+        connectLink: { ...link, url: `${origin}/connect/${token}` },
+      });
+    }
+  )
+  .delete(
+    "/connect-links/:id",
+    zValidator("param", accountIdParamsSchema),
+    async (context) => {
+      const { id } = context.req.valid("param");
+      const revoked = await revokeConnectLink(db, id, Date.now());
+      return context.json({ revoked });
+    }
+  )
+  .post(
     "/:provider/oauth/start",
     zValidator("param", oauthProviderParamsSchema),
     zValidator("json", oauthStartBodySchema),
@@ -698,7 +729,7 @@ export const adminAccountsRoutes = new Hono()
             refreshToken: body.refreshToken ?? null,
             expiresAt,
             accountId,
-            label: body.label ?? null,
+            ...(body.label === undefined ? {} : { label: body.label }),
             metadata,
           },
           now

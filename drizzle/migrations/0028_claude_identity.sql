@@ -1,0 +1,2 @@
+ALTER TABLE `provider_accounts` ADD `claude_identity` text GENERATED ALWAYS AS (case when provider = 'claude' and json_valid(metadata_json) then coalesce(nullif(json_extract(metadata_json, '$.accountUuid'), ''), nullif(account_id, '')) || '/' || nullif(json_extract(metadata_json, '$.organizationUuid'), '') end) VIRTUAL;--> statement-breakpoint
+CREATE UNIQUE INDEX `provider_accounts_claude_identity_unique` ON `provider_accounts` (`claude_identity`);

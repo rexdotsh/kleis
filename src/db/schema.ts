@@ -45,6 +45,12 @@ export const providerAccounts = sqliteTable(
         sql`coalesce(case when json_valid(metadata_json) then json_extract(metadata_json, '$.chatgptUserId') end, '')`,
         { mode: "virtual" }
       ),
+    // The Claude user and organization, null unless both are known. Older rows
+    // kept the user in account_id.
+    claudeIdentity: text("claude_identity").generatedAlwaysAs(
+      sql`case when provider = 'claude' and json_valid(metadata_json) then coalesce(nullif(json_extract(metadata_json, '$.accountUuid'), ''), nullif(account_id, '')) || '/' || nullif(json_extract(metadata_json, '$.organizationUuid'), '') end`,
+      { mode: "virtual" }
+    ),
   },
   (table) => [
     index("provider_accounts_provider_idx").on(table.provider),
@@ -56,6 +62,9 @@ export const providerAccounts = sqliteTable(
     uniqueIndex("provider_accounts_provider_account_unique")
       .on(table.provider, table.accountId, table.accountUserId)
       .where(sql`${table.accountId} is not null`),
+    uniqueIndex("provider_accounts_claude_identity_unique").on(
+      table.claudeIdentity
+    ),
   ]
 );
 
@@ -331,21 +340,30 @@ export const resetSpends = sqliteTable(
   ]
 );
 
-// A link an account's owner can open to sign the account in again without an
-// admin. Only the SHA-256 of the token is stored. oauth_state is the sign-in
-// flow the link last started; completion only ever uses that flow.
-export const reauthLinks = sqliteTable(
+// A link someone without admin access can open to sign in: a reauthorize link
+// renews the account in provider_account_id, and a connect link, which has
+// none, adds a new account with its provider and label. Only the SHA-256 of
+// the token is stored. oauth_state is the sign-in flow the link last started;
+// completion only ever uses that flow.
+export const accountLinks = sqliteTable(
   "reauth_links",
   {
     id: text("id").primaryKey(),
-    providerAccountId: text("provider_account_id")
-      .notNull()
-      .references(() => providerAccounts.id, { onDelete: "cascade" }),
+    providerAccountId: text("provider_account_id").references(
+      () => providerAccounts.id,
+      { onDelete: "cascade" }
+    ),
+    provider: text("provider", { enum: providers }),
+    label: text("label"),
     tokenHash: text("token_hash").notNull(),
     oauthState: text("oauth_state"),
+    // Until then, one server process is polling this link's device sign-in.
+    pollingUntil: integer("polling_until", { mode: "number" }),
     failedAttempts: integer("failed_attempts", { mode: "number" })
       .notNull()
       .default(0),
+    // Why the last sign-in failed, as shown on the link's page.
+    lastError: text("last_error"),
     expiresAt: integer("expires_at", { mode: "number" }).notNull(),
     usedAt: integer("used_at", { mode: "number" }),
     revokedAt: integer("revoked_at", { mode: "number" }),

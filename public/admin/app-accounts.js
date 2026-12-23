@@ -104,6 +104,11 @@ async function loadAccounts() {
       if (!state.accountsById.get(id)?.reauthLink)
         state.sharedReauthLinks.delete(id);
     }
+    state.connectLinks = accountsResult.value.connectLinks || [];
+    const openLinkIds = new Set(state.connectLinks.map((link) => link.id));
+    for (const id of state.sharedConnectLinks.keys()) {
+      if (!openLinkIds.has(id)) state.sharedConnectLinks.delete(id);
+    }
     settleLimitsUpdating();
     pruneUsageDetails("account", state.accountsById);
     pruneUsageDetails("daily", state.accountsById);
@@ -354,6 +359,36 @@ async function revokeReauthLinkAction(request, id) {
   await loadAccounts();
 }
 
+async function createConnectLinkAction(request) {
+  const input = $("#connect-link-label");
+  const data = await request("/admin/accounts/connect-links", {
+    method: "POST",
+    body: JSON.stringify({
+      provider: $("#connect-link-provider").value,
+      label: input.value.trim(),
+    }),
+  });
+  state.sharedConnectLinks.set(data.connectLink.id, data.connectLink.url);
+  input.value = "";
+  toast("Connect link created");
+  await loadAccounts();
+}
+
+async function revokeConnectLinkAction(request, id) {
+  const link = state.connectLinks.find((candidate) => candidate.id === id);
+  const confirmed = await request.confirm(
+    "Revoke connect link?",
+    `The link for "${link?.label ?? id}" stops working immediately.`,
+    "Revoke",
+    { danger: true }
+  );
+  if (!confirmed) return;
+
+  await request(`/admin/accounts/connect-links/${id}`, { method: "DELETE" });
+  toast("Connect link revoked");
+  await loadAccounts();
+}
+
 async function refreshAccountAction(request, id) {
   await request(`/admin/accounts/${id}/refresh`, { method: "POST" });
   toast("Token refreshed");
@@ -503,6 +538,15 @@ const deleteAccount = mutation("delete-account", deleteAccountAction);
 const refreshAccount = mutation("refresh-account", refreshAccountAction);
 const shareReauthLink = mutation("share-reauth-link", shareReauthLinkAction);
 const revokeReauthLink = mutation("revoke-reauth-link", revokeReauthLinkAction);
+const createConnectLink = mutation(
+  "create-connect-link",
+  createConnectLinkAction,
+  () => null
+);
+const revokeConnectLink = mutation(
+  "revoke-connect-link",
+  revokeConnectLinkAction
+);
 const redeemResetCredit = mutation(
   "redeem-reset-credit",
   redeemResetCreditAction
@@ -530,6 +574,8 @@ export {
   refreshAccount,
   shareReauthLink,
   revokeReauthLink,
+  createConnectLink,
+  revokeConnectLink,
   redeemResetCredit,
   saveAccountEdits,
   importAccount,

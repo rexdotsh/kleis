@@ -44,6 +44,8 @@ const CODEX_DEVICE_TOKEN_URL = `${CODEX_ISSUER}/api/accounts/deviceauth/token`;
 const CODEX_OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
 const CODEX_POLLING_SAFETY_MARGIN_MS = 3000;
 const CODEX_SLOW_DOWN_INCREMENT_MS = 5000;
+const CODEX_SIGN_IN_TIMEOUT_MS = 15_000;
+const CODEX_DEVICE_VERIFICATION_URL = `${CODEX_ISSUER}/codex/device`;
 
 const codexStartOptionsSchema = z.object({
   mode: z.enum(["browser", "headless"]).optional(),
@@ -192,6 +194,7 @@ const exchangeAuthorizationCodeForTokens = async (input: {
       client_id: CODEX_CLIENT_ID,
       code_verifier: input.codeVerifier,
     }).toString(),
+    signal: AbortSignal.timeout(CODEX_SIGN_IN_TIMEOUT_MS),
   });
 
   await requireOkResponse(response, "Codex token exchange failed");
@@ -210,6 +213,7 @@ const requestDeviceAuthorization = async (): Promise<{
     body: JSON.stringify({
       client_id: CODEX_CLIENT_ID,
     }),
+    signal: AbortSignal.timeout(CODEX_SIGN_IN_TIMEOUT_MS),
   });
 
   await requireOkResponse(response, "Codex device authorization start failed");
@@ -236,14 +240,12 @@ const requestDeviceAuthorization = async (): Promise<{
   };
 };
 
-const pollDeviceAuthorizationCode = async (input: {
+// Null when the connection fails, including while the body arrives.
+const requestDeviceToken = async (input: {
   deviceAuthId: string;
   userCode: string;
-  intervalMs: number;
-  expiresAt: number;
-}): Promise<{ authorizationCode: string; codeVerifier: string }> => {
-  let intervalMs = input.intervalMs;
-  while (Date.now() < input.expiresAt) {
+}): Promise<Response | null> => {
+  try {
     const response = await fetch(CODEX_DEVICE_TOKEN_URL, {
       method: "POST",
       headers: codexAuthHeaders("application/json"),
@@ -251,9 +253,32 @@ const pollDeviceAuthorizationCode = async (input: {
         device_auth_id: input.deviceAuthId,
         user_code: input.userCode,
       }),
+      signal: AbortSignal.timeout(CODEX_SIGN_IN_TIMEOUT_MS),
     });
+    return new Response(await response.arrayBuffer(), {
+      status: response.status,
+      headers: response.headers,
+    });
+  } catch {
+    return null;
+  }
+};
 
-    if (response.ok) {
+// A dropped connection or an upstream outage only delays the next poll, since
+// the code stays valid until it expires.
+const pollDeviceAuthorizationCode = async (input: {
+  deviceAuthId: string;
+  userCode: string;
+  intervalMs: number;
+  expiresAt: number;
+  beforePoll: (() => Promise<void>) | undefined;
+}): Promise<{ authorizationCode: string; codeVerifier: string }> => {
+  let intervalMs = input.intervalMs;
+  while (Date.now() < input.expiresAt) {
+    await input.beforePoll?.();
+    const response = await requestDeviceToken(input);
+
+    if (response?.ok) {
       const body = (await readResponseJson(
         response,
         "Codex device token response"
@@ -268,15 +293,18 @@ const pollDeviceAuthorizationCode = async (input: {
       };
     }
 
-    const errorCode = await readOAuthErrorCode(response);
+    const errorCode = response ? await readOAuthErrorCode(response) : null;
     if (errorCode === "slow_down") {
       intervalMs += CODEX_SLOW_DOWN_INCREMENT_MS;
     }
     if (
+      !response ||
       errorCode === "slow_down" ||
       errorCode === "deviceauth_authorization_pending" ||
       response.status === 403 ||
-      response.status === 404
+      response.status === 404 ||
+      response.status === 429 ||
+      response.status >= 500
     ) {
       await waitForCodexDevicePoll({ intervalMs, expiresAt: input.expiresAt });
       continue;
@@ -382,6 +410,23 @@ const buildTokenResult = (
   };
 };
 
+// What to show someone finishing this sign-in; null for browser sign-ins.
+export const readCodexDeviceCode = (
+  metadataJson: string | null
+): { verificationUrl: string; userCode: string } | null => {
+  const metadata = parseOAuthStateMetadata(
+    "Codex",
+    metadataJson,
+    codexOAuthStateMetadataSchema
+  );
+  return metadata.mode === "headless"
+    ? {
+        verificationUrl: CODEX_DEVICE_VERIFICATION_URL,
+        userCode: metadata.userCode,
+      }
+    : null;
+};
+
 export const codexAdapter: ProviderAdapter = {
   provider: "codex",
   async startOAuth(
@@ -410,7 +455,7 @@ export const codexAdapter: ProviderAdapter = {
       });
 
       return {
-        authorizationUrl: `${CODEX_ISSUER}/codex/device`,
+        authorizationUrl: CODEX_DEVICE_VERIFICATION_URL,
         state,
         method: "auto",
         instructions: `Enter code: ${deviceAuth.userCode}`,
@@ -469,6 +514,7 @@ export const codexAdapter: ProviderAdapter = {
         userCode: metadata.userCode,
         intervalMs: metadata.intervalMs,
         expiresAt: pendingState.expiresAt,
+        beforePoll: input.beforePoll,
       });
 
       code = deviceAuthorization.authorizationCode;

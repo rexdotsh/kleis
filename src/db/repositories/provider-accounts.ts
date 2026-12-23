@@ -7,15 +7,16 @@ import {
   inArray,
   isNull,
   lte,
+  notExists,
   or,
   sql,
 } from "drizzle-orm";
 
 import type { Database } from "../index";
 import {
+  accountLinks,
   providerAccounts,
   providers,
-  reauthLinks,
   type Provider,
 } from "../schema";
 import {
@@ -142,21 +143,41 @@ export const findPrimaryProviderAccount = async (
 const accountUserId = (metadata: ProviderAccountMetadata | null): string =>
   (metadata?.provider === "codex" ? metadata.chatgptUserId : null) || "";
 
-// The row holding the unique (provider, accountId, user) slot this input
-// would take.
+// Mirrors the generated claude_identity column.
+const claudeIdentity = (input: OAuthIdentityInput): string | null => {
+  const identity = oauthIdentity(input);
+  return input.provider === "claude" && identity.every(Boolean)
+    ? identity.join("/")
+    : null;
+};
+
+// The row holding a unique slot this input would take: its (provider,
+// accountId, user) or its Claude identity.
 const findProviderAccountWithSameSlot = async (
   database: Database,
   input: Pick<UpsertProviderAccountInput, "provider" | "accountId" | "metadata">
-): Promise<typeof providerAccounts.$inferSelect | null> =>
-  input.accountId === null
-    ? null
-    : ((await database.query.providerAccounts.findFirst({
-        where: and(
-          eq(providerAccounts.provider, input.provider),
-          eq(providerAccounts.accountId, input.accountId),
-          eq(providerAccounts.accountUserId, accountUserId(input.metadata))
-        ),
-      })) ?? null);
+): Promise<typeof providerAccounts.$inferSelect | null> => {
+  const identity = claudeIdentity(input);
+  const slots = [
+    ...(input.accountId === null
+      ? []
+      : [
+          and(
+            eq(providerAccounts.provider, input.provider),
+            eq(providerAccounts.accountId, input.accountId),
+            eq(providerAccounts.accountUserId, accountUserId(input.metadata))
+          ),
+        ]),
+    ...(identity === null
+      ? []
+      : [eq(providerAccounts.claudeIdentity, identity)]),
+  ];
+  return slots.length
+    ? ((await database.query.providerAccounts.findFirst({
+        where: or(...slots),
+      })) ?? null)
+    : null;
+};
 
 export const isUniqueConstraintError = (error: unknown): boolean => {
   let current = error;
@@ -273,6 +294,28 @@ export const upsertProviderAccount = withInvalidation(
   }
 );
 
+const newAccountValues = (
+  input: UpsertProviderAccountInput,
+  { isPrimary, enabled }: { isPrimary: boolean; enabled: boolean }
+): typeof providerAccounts.$inferInsert => ({
+  id: crypto.randomUUID(),
+  provider: input.provider,
+  label: input.label ?? null,
+  accountId: input.accountId,
+  isPrimary,
+  enabled,
+  accessToken: input.accessToken,
+  refreshToken: input.refreshToken,
+  refreshLockToken: null,
+  refreshLockExpiresAt: null,
+  expiresAt: input.expiresAt,
+  metadataJson: serializeProviderAccountMetadata(input.metadata),
+  lastRefreshAt: null,
+  lastRefreshStatus: null,
+  createdAt: input.now,
+  updatedAt: input.now,
+});
+
 // Returns no account when the insert hit a unique index.
 const tryInsertAccount = async (
   database: Database,
@@ -289,24 +332,10 @@ const tryInsertAccount = async (
       where: eq(providerAccounts.provider, input.provider),
     }),
   ]);
-  const insertValues: typeof providerAccounts.$inferInsert = {
-    id: crypto.randomUUID(),
-    provider: input.provider,
-    label: input.label ?? null,
-    accountId: input.accountId,
+  const insertValues = newAccountValues(input, {
     isPrimary: !primary,
     enabled: providerAccount?.enabled ?? true,
-    accessToken: input.accessToken,
-    refreshToken: input.refreshToken,
-    refreshLockToken: null,
-    refreshLockExpiresAt: null,
-    expiresAt: input.expiresAt,
-    metadataJson: serializeProviderAccountMetadata(input.metadata),
-    lastRefreshAt: null,
-    lastRefreshStatus: null,
-    createdAt: input.now,
-    updatedAt: input.now,
-  };
+  });
 
   const attemptInsert = async (
     values: typeof providerAccounts.$inferInsert
@@ -345,6 +374,13 @@ const accountIdConflict = () =>
   new ProviderAccountReauthorizationConflict(
     "Another Kleis account already uses this provider account ID and user"
   );
+
+export class ProviderAccountIdentityMissingError extends Error {
+  constructor() {
+    super("The sign-in names no complete provider identity");
+    this.name = "ProviderAccountIdentityMissingError";
+  }
+}
 
 export const signedInUser = ({
   metadata,
@@ -437,14 +473,70 @@ export const findProviderAccountsWithIdentity = async (
     );
 };
 
-const openReauthLink = (linkId: string, accountId: string, now: number) =>
+// The link as long as it is still open. A connect link has no account.
+const openLink = (linkId: string, accountId: string | null, now: number) =>
   and(
-    eq(reauthLinks.id, linkId),
-    eq(reauthLinks.providerAccountId, accountId),
-    isNull(reauthLinks.usedAt),
-    isNull(reauthLinks.revokedAt),
-    gt(reauthLinks.expiresAt, now)
+    eq(accountLinks.id, linkId),
+    accountId === null
+      ? isNull(accountLinks.providerAccountId)
+      : eq(accountLinks.providerAccountId, accountId),
+    isNull(accountLinks.usedAt),
+    isNull(accountLinks.revokedAt),
+    gt(accountLinks.expiresAt, now)
   );
+
+// Adds the account a connect link is for and uses up the link, in one
+// transaction; returns null when the link is no longer open. The unique
+// indexes refuse an account that is already connected, which only works for a
+// complete identity. The account is never made primary, so no key starts
+// routing to it.
+export const connectProviderAccount = withInvalidation(
+  async (
+    database: Database,
+    linkId: string,
+    input: UpsertProviderAccountInput
+  ): Promise<ProviderAccountRecord | null> => {
+    if (!oauthIdentity(input).every(Boolean)) {
+      throw new ProviderAccountIdentityMissingError();
+    }
+    const sibling = await database.query.providerAccounts.findFirst({
+      where: eq(providerAccounts.provider, input.provider),
+    });
+    const values = newAccountValues(input, {
+      isPrimary: false,
+      enabled: sibling?.enabled ?? true,
+    });
+    const isOpen = openLink(linkId, null, input.now);
+    try {
+      const [, , , [created]] = await database.batch([
+        database.insert(providerAccounts).values(values),
+        database.delete(providerAccounts).where(
+          and(
+            eq(providerAccounts.id, values.id),
+            notExists(
+              database
+                .select({ one: sql`1` })
+                .from(accountLinks)
+                .where(isOpen)
+            )
+          )
+        ),
+        database.update(accountLinks).set({ usedAt: input.now }).where(isOpen),
+        database
+          .select()
+          .from(providerAccounts)
+          .where(eq(providerAccounts.id, values.id)),
+      ]);
+      return created ? toProviderAccountRecord(created) : null;
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw accountIdConflict();
+      }
+      // The query error lists its parameters, including the tokens.
+      throw new Error(errorLogFields(error).errorMessage);
+    }
+  }
+);
 
 // With a reauthorize link, the credential write and the link's use commit in
 // one transaction: the write needs the link open, and the link is only marked
@@ -510,17 +602,17 @@ export const replaceProviderAccountCredentials = withInvalidation(
               exists(
                 database
                   .select({ one: sql`1` })
-                  .from(reauthLinks)
-                  .where(openReauthLink(reauthLinkId, id, input.now))
+                  .from(accountLinks)
+                  .where(openLink(reauthLinkId, id, input.now))
               )
             )
           ),
           database
-            .update(reauthLinks)
+            .update(accountLinks)
             .set({ usedAt: input.now })
             .where(
               and(
-                openReauthLink(reauthLinkId, id, input.now),
+                openLink(reauthLinkId, id, input.now),
                 exists(
                   database
                     .select({ one: sql`1` })
@@ -555,9 +647,9 @@ export const replaceProviderAccountCredentials = withInvalidation(
       if (
         reauthLinkId &&
         !(await database
-          .select({ id: reauthLinks.id })
-          .from(reauthLinks)
-          .where(openReauthLink(reauthLinkId, id, Date.now()))
+          .select({ id: accountLinks.id })
+          .from(accountLinks)
+          .where(openLink(reauthLinkId, id, Date.now()))
           .get())
       ) {
         return "reauth_link_unavailable";

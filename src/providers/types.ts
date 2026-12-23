@@ -20,6 +20,8 @@ export type ProviderOAuthCompleteInput = {
   database: Database;
   state: string;
   code?: string;
+  // Runs before every device sign-in poll; throwing stops the polling.
+  beforePoll?: () => Promise<void>;
   now: number;
 };
 

@@ -1,6 +1,7 @@
 import type { Database } from "../../db";
 import {
   addProviderAccount,
+  connectProviderAccount,
   extendProviderAccountRefreshLock,
   findProviderAccountById,
   findProviderAccountsByIds,
@@ -550,6 +551,11 @@ export class ProviderReauthorizationClaimedError extends Error {
   }
 }
 
+const linkClaimed = () =>
+  new ProviderReauthorizationClaimedError(
+    "This sign-in can no longer be completed"
+  );
+
 export class ProviderAccountNeedsReauthorizationError extends Error {
   constructor(message: string) {
     super(message);
@@ -616,7 +622,7 @@ const identityLocks = new Map<string, Promise<unknown>>();
 
 // Serializes the find-then-write for one sign-in identity so concurrent
 // completions renew one account instead of each adding it. The lock is per
-// process; separate processes can still race.
+// process; across processes the unique indexes refuse the second account.
 const withIdentityLock = async <T>(
   key: string,
   run: () => Promise<T>
@@ -643,8 +649,10 @@ export const completeProviderOAuth = async (
   input: {
     state: string;
     code?: string;
-    // The single-use link the sign-in uses up, for the account it renews.
-    reauthLink?: { id: string; accountId: string };
+    // The single-use link the sign-in uses up: it renews the link's account,
+    // or adds a new one with the link's label.
+    link?: { id: string; accountId: string } | { id: string; label: string };
+    beforePoll?: () => Promise<void>;
   },
   now: number
 ): Promise<ProviderAccountRecord> => {
@@ -653,6 +661,7 @@ export const completeProviderOAuth = async (
     database,
     state: input.state,
     ...(input.code ? { code: input.code } : {}),
+    ...(input.beforePoll ? { beforePoll: input.beforePoll } : {}),
     now,
   });
 
@@ -661,10 +670,12 @@ export const completeProviderOAuth = async (
   if (!accessToken) {
     throw new Error("Provider OAuth response is missing required tokens");
   }
-  const { reauthLink } = input;
-  if (reauthLink && tokens.replaceAccountId !== reauthLink.accountId) {
+  const { link } = input;
+  const linkedAccountId =
+    link && "accountId" in link ? link.accountId : undefined;
+  if (link && tokens.replaceAccountId !== linkedAccountId) {
     throw new ProviderReauthorizationTargetError(
-      "Sign-in flow does not reauthorize this account"
+      "Sign-in flow does not belong to this link"
     );
   }
 
@@ -674,6 +685,22 @@ export const completeProviderOAuth = async (
     metadata: tokens.metadata,
   });
   return withIdentityLock(identityKey, async () => {
+    if (link && "label" in link) {
+      const connected = await connectProviderAccount(database, link.id, {
+        provider,
+        accountId: tokens.accountId,
+        label: link.label,
+        accessToken,
+        refreshToken,
+        expiresAt: assertExpiresAt(tokens.expiresAt, Date.now()),
+        metadata: tokens.metadata,
+        now: Date.now(),
+      });
+      if (!connected) {
+        throw linkClaimed();
+      }
+      return connected;
+    }
     const replaceAccountId =
       tokens.replaceAccountId ??
       (await findAccountToRenew(database, provider, tokens));
@@ -689,13 +716,11 @@ export const completeProviderOAuth = async (
           expiresAt: assertExpiresAt(tokens.expiresAt, Date.now()),
           metadata: tokens.metadata,
           now: Date.now(),
-          ...(reauthLink ? { reauthLinkId: reauthLink.id } : {}),
+          ...(link ? { reauthLinkId: link.id } : {}),
         }
       );
       if (updated === "reauth_link_unavailable") {
-        throw new ProviderReauthorizationClaimedError(
-          "This sign-in can no longer be completed"
-        );
+        throw linkClaimed();
       }
       if (!updated) {
         throw new Error("Provider account to reauthorize no longer exists");
@@ -724,6 +749,7 @@ export const importProviderAccount = (
     refreshToken?: string | null;
     expiresAt: number;
     accountId: string | null;
+    // Left out, a renewed account keeps its label.
     label?: string | null;
     metadata: ProviderAccountMetadata | null;
   },
@@ -738,7 +764,7 @@ export const importProviderAccount = (
   return upsertProviderAccount(database, {
     provider,
     accountId: input.accountId,
-    label: input.label ?? null,
+    ...(input.label === undefined ? {} : { label: input.label }),
     accessToken,
     refreshToken,
     expiresAt: assertExpiresAt(input.expiresAt, now),

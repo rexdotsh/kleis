@@ -183,6 +183,27 @@
       "when": 1797987061194,
       "tag": "0025_usage_writers",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1798034955589,
+      "tag": "0026_links_without_account",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1798034956125,
+      "tag": "0027_connect_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1798035578517,
+      "tag": "0028_claude_identity",
+      "breakpoints": true
     }
   ]
 }
