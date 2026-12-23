@@ -1,12 +1,36 @@
-import { desc, sql, type SQL } from "drizzle-orm";
+import { gte, sql, type SQL } from "drizzle-orm";
+import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 
+import type { PromptCacheMissGroup } from "../../usage/prompt-cache";
 import { calculateSuccessRate } from "../../usage/request-outcome";
 import { toNonNegativeInteger } from "../../utils/number";
 import type { Database } from "../index";
 import { providers, requestUsageBuckets, type Provider } from "../schema";
 
 const USAGE_BUCKET_MS = 60_000;
-export const DETAIL_BUCKET_LIMIT = 60;
+
+export const CACHE_REPAID_COLUMNS = {
+  main: {
+    account: "cacheRepaidMainAccountTokens",
+    expired: "cacheRepaidMainExpiredTokens",
+    changed: "cacheRepaidMainChangedTokens",
+    unknown: "cacheRepaidMainUnknownTokens",
+  },
+  side: {
+    account: "cacheRepaidSideAccountTokens",
+    expired: "cacheRepaidSideExpiredTokens",
+    changed: "cacheRepaidSideChangedTokens",
+    unknown: "cacheRepaidSideUnknownTokens",
+  },
+} as const;
+
+export type CacheRepaidColumn =
+  (typeof CACHE_REPAID_COLUMNS)[keyof typeof CACHE_REPAID_COLUMNS][PromptCacheMissGroup];
+
+export const CACHE_REPAID_GROUP_COLUMNS = [
+  ...Object.values(CACHE_REPAID_COLUMNS.main),
+  ...Object.values(CACHE_REPAID_COLUMNS.side),
+] as const;
 
 export const toUsageBucketStart = (timestampMs: number): number =>
   timestampMs - (timestampMs % USAGE_BUCKET_MS);
@@ -30,7 +54,7 @@ const parseProvider = (value: string): Provider | null => {
 
 type UsageBucketsTable = typeof requestUsageBuckets;
 
-export const selectUsageCounterSums = (table: UsageBucketsTable) => ({
+const selectUsageCounterSums = (table: UsageBucketsTable) => ({
   requestCount: sql<number>`sum(${table.requestCount})`,
   successCount: sql<number>`sum(${table.successCount})`,
   clientErrorCount: sql<number>`sum(${table.clientErrorCount})`,
@@ -41,7 +65,7 @@ export const selectUsageCounterSums = (table: UsageBucketsTable) => ({
   upstreamErrorCount: sql<number>`sum(${table.upstreamErrorCount})`,
 });
 
-export const selectUsageLatencySums = (table: UsageBucketsTable) => ({
+const selectUsageLatencySums = (table: UsageBucketsTable) => ({
   totalLatencyMs: sql<number>`sum(${table.totalLatencyMs})`,
   maxLatencyMs: sql<number>`max(${table.maxLatencyMs})`,
 });
@@ -56,7 +80,7 @@ export const selectUsageTokenSums = (table: UsageBucketsTable) => ({
   cacheWriteTokens: sql<number>`sum(${table.cacheWriteTokens})`,
 });
 
-export const selectUsageLastRequestAtMax = (table: UsageBucketsTable) => ({
+const selectUsageLastRequestAtMax = (table: UsageBucketsTable) => ({
   lastRequestAt: sql<number>`max(${table.lastRequestAt})`,
 });
 
@@ -67,46 +91,53 @@ export const selectUsageTotals = (table: UsageBucketsTable) => ({
   ...selectUsageLastRequestAtMax(table),
 });
 
-export const usageDetailQueries = (
+const selectCacheRepaidSums = Object.fromEntries(
+  CACHE_REPAID_GROUP_COLUMNS.map((column) => [
+    column,
+    sql<number>`sum(${requestUsageBuckets[column]})`,
+  ])
+) as Record<CacheRepaidColumn, SQL<number>>;
+
+// SQLite prefers walking a whole index already in GROUP BY order over seeking
+// to the time range. The unary + keeps an index from supplying that order.
+export const groupByUnindexed = (column: SQLiteColumn): SQL => sql`+${column}`;
+
+// Every usage breakdown is folded from these rows, so a view reads its time
+// range once however many breakdowns it shows.
+export const usageGroupsQuery = (database: Database, filter: SQL | undefined) =>
+  database
+    .select({
+      apiKeyId: requestUsageBuckets.apiKeyId,
+      providerAccountId: requestUsageBuckets.providerAccountId,
+      provider: requestUsageBuckets.provider,
+      endpoint: requestUsageBuckets.endpoint,
+      model: requestUsageBuckets.model,
+      ...selectUsageTotals(requestUsageBuckets),
+      ...selectCacheRepaidSums,
+    })
+    .from(requestUsageBuckets)
+    .where(filter)
+    .groupBy(
+      groupByUnindexed(requestUsageBuckets.apiKeyId),
+      groupByUnindexed(requestUsageBuckets.providerAccountId),
+      requestUsageBuckets.provider,
+      requestUsageBuckets.endpoint,
+      requestUsageBuckets.model
+    );
+
+export type UsageGroup = Awaited<ReturnType<typeof usageGroupsQuery>>[number];
+
+export const listUsageGroups = (
   database: Database,
-  filter: SQL | undefined
-) =>
-  [
-    database
-      .select({
-        provider: requestUsageBuckets.provider,
-        endpoint: requestUsageBuckets.endpoint,
-        ...selectUsageTotals(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(filter)
-      .groupBy(requestUsageBuckets.provider, requestUsageBuckets.endpoint),
-    database
-      .select({
-        provider: requestUsageBuckets.provider,
-        endpoint: requestUsageBuckets.endpoint,
-        model: requestUsageBuckets.model,
-        ...selectUsageTotals(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(filter)
-      .groupBy(
-        requestUsageBuckets.provider,
-        requestUsageBuckets.endpoint,
-        requestUsageBuckets.model
-      ),
-    database
-      .select({
-        bucketStart: requestUsageBuckets.bucketStart,
-        ...selectUsageCounterSums(requestUsageBuckets),
-        ...selectUsageTokenSums(requestUsageBuckets),
-      })
-      .from(requestUsageBuckets)
-      .where(filter)
-      .groupBy(requestUsageBuckets.bucketStart)
-      .orderBy(desc(requestUsageBuckets.bucketStart))
-      .limit(DETAIL_BUCKET_LIMIT),
-  ] as const;
+  sinceMs: number
+): Promise<UsageGroup[]> =>
+  usageGroupsQuery(
+    database,
+    gte(
+      requestUsageBuckets.bucketStart,
+      toUsageBucketStart(toNonNegativeInteger(sinceMs))
+    )
+  );
 
 export type UsageTotals = {
   requestCount: number;
@@ -134,7 +165,7 @@ export type AveragedUsageTotals = Omit<UsageTotals, "totalLatencyMs"> & {
   avgLatencyMs: number;
 };
 
-export const emptyUsageTotals = (): UsageTotals => ({
+const emptyUsageTotals = (): UsageTotals => ({
   requestCount: 0,
   successCount: 0,
   clientErrorCount: 0,
@@ -176,10 +207,7 @@ type UsageTotalsRow = {
   lastRequestAt: unknown;
 };
 
-export const applyTotalsRow = (
-  target: UsageTotals,
-  row: UsageTotalsRow
-): void => {
+const applyTotalsRow = (target: UsageTotals, row: UsageTotalsRow): void => {
   target.requestCount += toNonNegativeInteger(row.requestCount);
   target.successCount += toNonNegativeInteger(row.successCount);
   target.clientErrorCount += toNonNegativeInteger(row.clientErrorCount);
@@ -228,11 +256,43 @@ export const toAveragedTotals = (totals: UsageTotals): AveragedUsageTotals => ({
   lastRequestAt: totals.lastRequestAt,
 });
 
-export const averageUsageRow = (row?: UsageTotalsRow): AveragedUsageTotals => {
+export const sumUsage = (
+  rows: readonly UsageTotalsRow[]
+): AveragedUsageTotals => {
   const totals = emptyUsageTotals();
-  if (row) applyTotalsRow(totals, row);
+  for (const row of rows) {
+    applyTotalsRow(totals, row);
+  }
   return toAveragedTotals(totals);
 };
+
+// Groups come back in key order, so rows that tie in a later sort keep a
+// stable order.
+export const groupUsageBy = <Row>(
+  rows: readonly Row[],
+  keyOf: (row: Row) => readonly string[]
+): [Row, ...Row[]][] => {
+  const groups = new Map<string, [Row, ...Row[]]>();
+  for (const row of rows) {
+    const key = keyOf(row).join("\u0000");
+    const group = groups.get(key);
+    if (group) {
+      group.push(row);
+    } else {
+      groups.set(key, [row]);
+    }
+  }
+  return Array.from(groups)
+    .sort(([left], [right]) => (left < right ? -1 : 1))
+    .map(([, group]) => group);
+};
+
+export const byRequestsThenRecency = (
+  left: Pick<UsageTotals, "requestCount" | "lastRequestAt">,
+  right: Pick<UsageTotals, "requestCount" | "lastRequestAt">
+): number =>
+  right.requestCount - left.requestCount ||
+  (right.lastRequestAt ?? 0) - (left.lastRequestAt ?? 0);
 
 export type UsageProviderSummary = Omit<
   UsageTotals,
@@ -241,136 +301,38 @@ export type UsageProviderSummary = Omit<
   provider: Provider;
 };
 
-type UsageProviderSummaryRow = Omit<
-  UsageTotalsRow,
-  "totalLatencyMs" | "maxLatencyMs" | "lastRequestAt"
-> & {
-  provider: string;
+export const countUsage = (
+  rows: readonly UsageTotalsRow[]
+): Omit<UsageProviderSummary, "provider"> => {
+  const {
+    successRate: _successRate,
+    avgLatencyMs: _avgLatencyMs,
+    maxLatencyMs: _maxLatencyMs,
+    lastRequestAt: _lastRequestAt,
+    ...counts
+  } = sumUsage(rows);
+  return counts;
 };
 
-const ensureProviderSummary = (
-  providersByName: Map<Provider, UsageProviderSummary>,
-  provider: Provider
-): UsageProviderSummary => {
-  const existing = providersByName.get(provider);
-  if (existing) {
-    return existing;
-  }
-
-  const created: UsageProviderSummary = {
-    provider,
-    requestCount: 0,
-    successCount: 0,
-    clientErrorCount: 0,
-    serverErrorCount: 0,
-    authErrorCount: 0,
-    rateLimitCount: 0,
-    proxyErrorCount: 0,
-    upstreamErrorCount: 0,
-    inputTokens: 0,
-    inputTotalTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
-    totalTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-  };
-  providersByName.set(provider, created);
-  return created;
-};
-
-const applyProviderSummaryRow = (
-  target: UsageProviderSummary,
-  row: UsageProviderSummaryRow
-): void => {
-  target.requestCount += toNonNegativeInteger(row.requestCount);
-  target.successCount += toNonNegativeInteger(row.successCount);
-  target.clientErrorCount += toNonNegativeInteger(row.clientErrorCount);
-  target.serverErrorCount += toNonNegativeInteger(row.serverErrorCount);
-  target.authErrorCount += toNonNegativeInteger(row.authErrorCount);
-  target.rateLimitCount += toNonNegativeInteger(row.rateLimitCount);
-  target.proxyErrorCount += toNonNegativeInteger(row.proxyErrorCount);
-  target.upstreamErrorCount += toNonNegativeInteger(row.upstreamErrorCount);
-  target.inputTokens += toNonNegativeInteger(row.inputTokens);
-  target.inputTotalTokens += toNonNegativeInteger(row.inputTotalTokens);
-  target.outputTokens += toNonNegativeInteger(row.outputTokens);
-  target.reasoningTokens += toNonNegativeInteger(row.reasoningTokens);
-  target.totalTokens += toNonNegativeInteger(row.totalTokens);
-  target.cacheReadTokens += toNonNegativeInteger(row.cacheReadTokens);
-  target.cacheWriteTokens += toNonNegativeInteger(row.cacheWriteTokens);
-};
-
-type MutableGroupedUsageSummary = {
-  totals: UsageTotals;
-  providers: Map<Provider, UsageProviderSummary>;
-};
-
-type GroupedUsageTotalsRow = UsageTotalsRow & {
+export const summarizeUsageBy = (
+  groups: readonly UsageGroup[],
+  column: "apiKeyId" | "providerAccountId"
+): (AveragedUsageTotals & {
   groupKey: string;
-};
-
-type GroupedUsageProviderRow = UsageProviderSummaryRow & {
-  groupKey: string;
-};
-
-export const summarizeGroupedUsageRows = (input: {
-  totalsRows: readonly GroupedUsageTotalsRow[];
-  providerRows: readonly GroupedUsageProviderRow[];
-}): Array<{
-  groupKey: string;
-  totals: AveragedUsageTotals;
   providers: UsageProviderSummary[];
-}> => {
-  const summariesByGroup = new Map<string, MutableGroupedUsageSummary>();
-
-  const ensureSummary = (groupKey: string): MutableGroupedUsageSummary => {
-    const existing = summariesByGroup.get(groupKey);
-    if (existing) {
-      return existing;
-    }
-
-    const created: MutableGroupedUsageSummary = {
-      totals: emptyUsageTotals(),
-      providers: new Map(),
-    };
-    summariesByGroup.set(groupKey, created);
-    return created;
-  };
-
-  for (const row of input.totalsRows) {
-    const summary = ensureSummary(row.groupKey);
-    applyTotalsRow(summary.totals, row);
-  }
-
-  for (const row of input.providerRows) {
-    const provider = parseProvider(row.provider);
-    if (!provider) {
-      continue;
-    }
-
-    const summary = ensureSummary(row.groupKey);
-    const providerSummary = ensureProviderSummary(summary.providers, provider);
-    applyProviderSummaryRow(providerSummary, row);
-  }
-
-  const summaries = Array.from(summariesByGroup.entries()).map(
-    ([groupKey, summary]) => ({
-      groupKey,
-      totals: toAveragedTotals(summary.totals),
-      providers: Array.from(summary.providers.values()).sort(
-        (left, right) => right.requestCount - left.requestCount
-      ),
-    })
-  );
-
-  summaries.sort(
-    (left, right) =>
-      right.totals.requestCount - left.totals.requestCount ||
-      (right.totals.lastRequestAt ?? 0) - (left.totals.lastRequestAt ?? 0)
-  );
-
-  return summaries;
-};
+})[] =>
+  groupUsageBy(groups, (row) => [row[column]])
+    .map((rows) => ({
+      groupKey: rows[0][column],
+      ...sumUsage(rows),
+      providers: groupUsageBy(rows, (row) => [row.provider])
+        .flatMap((providerRows) => {
+          const provider = parseProvider(providerRows[0].provider);
+          return provider ? [{ provider, ...countUsage(providerRows) }] : [];
+        })
+        .sort((left, right) => right.requestCount - left.requestCount),
+    }))
+    .sort(byRequestsThenRecency);
 
 export type UsageEndpointBreakdown = Omit<
   AveragedUsageTotals,
@@ -380,117 +342,46 @@ export type UsageEndpointBreakdown = Omit<
   endpoint: string;
 };
 
-type UsageEndpointRow = UsageTotalsRow & {
-  provider: string;
-  endpoint: string;
+const breakdownTotals = (rows: readonly UsageGroup[]) => {
+  const { successRate: _, ...totals } = sumUsage(rows);
+  return totals;
 };
 
-const mapBreakdownTotals = (row: UsageTotalsRow) => {
-  const { successRate: _, ...totals } = averageUsageRow(row);
-  return {
-    ...totals,
-    lastRequestAt:
-      row.lastRequestAt === null
-        ? null
-        : toNonNegativeInteger(row.lastRequestAt),
-  };
-};
-
-export const mapEndpointUsageRows = (
-  rows: readonly UsageEndpointRow[]
-): UsageEndpointBreakdown[] => {
-  const endpoints: UsageEndpointBreakdown[] = [];
-
-  for (const row of rows) {
-    const provider = parseProvider(row.provider);
-    if (!provider) {
-      continue;
-    }
-
-    endpoints.push({
-      provider,
-      endpoint: row.endpoint,
-      ...mapBreakdownTotals(row),
-    });
-  }
-
-  endpoints.sort((left, right) => right.requestCount - left.requestCount);
-  return endpoints;
-};
-
-export type UsageBucketRow = Omit<UsageProviderSummary, "provider"> & {
-  bucketStart: number;
-};
-
-type UsageBucketSummaryRow = Omit<UsageProviderSummaryRow, "provider"> & {
-  bucketStart: unknown;
-};
-
-export const mapUsageBucketRows = (
-  rows: readonly UsageBucketSummaryRow[]
-): UsageBucketRow[] =>
-  rows
-    .map((row): UsageBucketRow => ({
-      bucketStart: toNonNegativeInteger(row.bucketStart),
-      requestCount: toNonNegativeInteger(row.requestCount),
-      successCount: toNonNegativeInteger(row.successCount),
-      clientErrorCount: toNonNegativeInteger(row.clientErrorCount),
-      serverErrorCount: toNonNegativeInteger(row.serverErrorCount),
-      authErrorCount: toNonNegativeInteger(row.authErrorCount),
-      rateLimitCount: toNonNegativeInteger(row.rateLimitCount),
-      proxyErrorCount: toNonNegativeInteger(row.proxyErrorCount),
-      upstreamErrorCount: toNonNegativeInteger(row.upstreamErrorCount),
-      inputTokens: toNonNegativeInteger(row.inputTokens),
-      inputTotalTokens: toNonNegativeInteger(row.inputTotalTokens),
-      outputTokens: toNonNegativeInteger(row.outputTokens),
-      reasoningTokens: toNonNegativeInteger(row.reasoningTokens),
-      totalTokens: toNonNegativeInteger(row.totalTokens),
-      cacheReadTokens: toNonNegativeInteger(row.cacheReadTokens),
-      cacheWriteTokens: toNonNegativeInteger(row.cacheWriteTokens),
-    }))
-    .reverse();
+export const summarizeEndpoints = (
+  groups: readonly UsageGroup[]
+): UsageEndpointBreakdown[] =>
+  groupUsageBy(groups, (row) => [row.provider, row.endpoint])
+    .flatMap((rows) => {
+      const provider = parseProvider(rows[0].provider);
+      return provider
+        ? [{ provider, endpoint: rows[0].endpoint, ...breakdownTotals(rows) }]
+        : [];
+    })
+    .sort((left, right) => right.requestCount - left.requestCount);
 
 export type UsageModelBreakdown = UsageEndpointBreakdown & {
   model: string;
 };
 
-type UsageModelRow = UsageEndpointRow & {
-  model: string;
-};
+const modelQuality = (row: UsageModelBreakdown): number =>
+  (row.model.trim().length > 0 ? 2 : 0) + (row.successCount > 0 ? 1 : 0);
 
-export const mapModelUsageRows = (
-  rows: readonly UsageModelRow[]
-): UsageModelBreakdown[] => {
-  const models: UsageModelBreakdown[] = [];
-
-  for (const row of rows) {
-    const provider = parseProvider(row.provider);
-    if (!provider) {
-      continue;
-    }
-
-    models.push({
-      provider,
-      endpoint: row.endpoint,
-      model: row.model,
-      ...mapBreakdownTotals(row),
-    });
-  }
-
-  models.sort((left, right) => {
-    const leftQuality =
-      (left.model.trim().length > 0 ? 2 : 0) + (left.successCount > 0 ? 1 : 0);
-    const rightQuality =
-      (right.model.trim().length > 0 ? 2 : 0) +
-      (right.successCount > 0 ? 1 : 0);
-    return (
-      rightQuality - leftQuality ||
-      right.requestCount - left.requestCount ||
-      right.outputTokens - left.outputTokens ||
-      right.inputTokens - left.inputTokens ||
-      (right.lastRequestAt ?? 0) - (left.lastRequestAt ?? 0)
+export const summarizeModels = (
+  groups: readonly UsageGroup[]
+): UsageModelBreakdown[] =>
+  groupUsageBy(groups, (row) => [row.provider, row.endpoint, row.model])
+    .flatMap((rows) => {
+      const [{ endpoint, model }] = rows;
+      const provider = parseProvider(rows[0].provider);
+      return provider
+        ? [{ provider, endpoint, model, ...breakdownTotals(rows) }]
+        : [];
+    })
+    .sort(
+      (left, right) =>
+        modelQuality(right) - modelQuality(left) ||
+        right.requestCount - left.requestCount ||
+        right.outputTokens - left.outputTokens ||
+        right.inputTokens - left.inputTokens ||
+        (right.lastRequestAt ?? 0) - (left.lastRequestAt ?? 0)
     );
-  });
-
-  return models;
-};

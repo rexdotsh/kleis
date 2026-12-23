@@ -7,7 +7,7 @@ import {
   requestUsageBuckets,
   type Provider,
 } from "../schema";
-import { selectUsageTokenSums } from "./usage-shared";
+import { groupByUnindexed, selectUsageTokenSums } from "./usage-shared";
 
 const DAY_MS = 86_400_000;
 
@@ -106,7 +106,10 @@ export const listProviderAccountDailyTokens = async (
             : undefined
         )
       )
-      .groupBy(requestUsageBuckets.providerAccountId, dayStart),
+      .groupBy(
+        groupByUnindexed(requestUsageBuckets.providerAccountId),
+        dayStart
+      ),
   ]);
 
   const rowsByAccount = new Map<string, Map<number, DailyTokenCounts>>();
