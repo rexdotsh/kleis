@@ -273,6 +273,24 @@ describe("usage buffer", () => {
     expect(await readBuckets(database)).toMatchObject([{ requestCount: 3 }]);
   });
 
+  test("keeps writing after an expired batch was all there was", async () => {
+    const { client, database, apiKeyId } = await openDatabase();
+    const buffer = createUsageBuffer(database, { flushIntervalMs: 60_000 });
+    setSystemTime(anchor);
+    buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    loseResponses(client).remaining = 1;
+    await buffer.flush();
+
+    setSystemTime(anchor + 2 * 86_400_000);
+    await buffer.flush();
+    expect(buffer.pendingRows()).toBe(0);
+
+    buffer.add(buildRequestUsageRow({ ...okRequest, apiKeyId }));
+    await buffer.flush();
+    expect(buffer.pendingRows()).toBe(0);
+    expect(await readBuckets(database)).toMatchObject([{ requestCount: 2 }]);
+  });
+
   test("drops buffered requests and late stream tokens only for permanently deleted keys", async () => {
     // Keep the in-memory database alive across the deletion transaction.
     const url = "file::memory:?cache=shared";

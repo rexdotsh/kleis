@@ -107,8 +107,6 @@ export const createUsageBuffer = (
         return;
       }
       logWarn("usage_flush_failed", failed);
-    } finally {
-      flushing = null;
     }
   };
 
@@ -117,7 +115,10 @@ export const createUsageBuffer = (
   const flush = async (): Promise<void> => {
     await flushing;
     if (!flushing && pendingRows()) {
-      flushing = writeAll();
+      // Cleared here, because writeAll can finish before it is assigned.
+      flushing = writeAll().finally(() => {
+        flushing = null;
+      });
     }
     await flushing;
   };
