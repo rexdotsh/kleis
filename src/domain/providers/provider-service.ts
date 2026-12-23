@@ -188,15 +188,19 @@ type RefreshedTokens = Pick<
   | "refreshRetryAt"
 >;
 
-// Tokens the database hasn't confirmed yet, by the spent refresh token they
-// replace. They stop applying once the account is stored with another one.
+// Tokens the database hasn't confirmed yet, by account and the spent refresh
+// token they replace. They stop applying once the account is stored with
+// another one. Imported accounts can share a refresh token.
 const unsavedTokens = new Map<string, RefreshedTokens>();
+
+const unsavedTokensKey = (
+  account: Pick<ProviderAccountRecord, "id" | "refreshToken">
+): string => JSON.stringify([account.id, account.refreshToken]);
 
 const withUnsavedTokens = (
   account: ProviderAccountRecord
 ): ProviderAccountRecord | null => {
-  const tokens =
-    account.refreshToken && unsavedTokens.get(account.refreshToken);
+  const tokens = unsavedTokens.get(unsavedTokensKey(account));
   return tokens ? { ...account, ...tokens } : null;
 };
 
@@ -231,7 +235,6 @@ const saveUntilConfirmed = async (
   onUsable: (account: ProviderAccountRecord) => void
 ): Promise<ProviderAccountRecord | null> => {
   const startedAt = Date.now();
-  const spentToken = account.refreshToken ?? "";
   const logFields = {
     provider: account.provider,
     providerAccountId: account.id,
@@ -265,7 +268,7 @@ const saveUntilConfirmed = async (
     });
   }
 
-  unsavedTokens.set(spentToken, tokens);
+  unsavedTokens.set(unsavedTokensKey(account), tokens);
   onUsable({ ...account, ...tokens });
   try {
     let delay = TOKEN_SAVE_RETRY_MIN_MS;
@@ -289,7 +292,7 @@ const saveUntilConfirmed = async (
       }
     }
   } finally {
-    unsavedTokens.delete(spentToken);
+    unsavedTokens.delete(unsavedTokensKey(account));
   }
 };
 

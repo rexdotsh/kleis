@@ -319,3 +319,35 @@ test.each([
     });
   }
 );
+
+test("unsaved tokens are not used for another account with the same refresh token", async () => {
+  const other = await importProviderAccount(
+    database,
+    "codex",
+    {
+      ...signedIn(),
+      accountId: "other-workspace",
+      metadata: { ...identity.metadata, chatgptAccountId: "other-workspace" },
+      accessToken: "other-access",
+      refreshToken: "old-refresh",
+    },
+    Date.now()
+  );
+  let databaseWorks = false;
+  onTokenWrite(() => Promise.resolve(databaseWorks));
+  await forceRefresh();
+
+  try {
+    expect(
+      await getRoutableProviderAccount(database, "codex", Date.now(), {
+        allowedAccountIds: [other.id],
+      })
+    ).toMatchObject({
+      id: other.id,
+      accessToken: "other-access",
+      accountId: "other-workspace",
+    });
+  } finally {
+    databaseWorks = true;
+  }
+});
