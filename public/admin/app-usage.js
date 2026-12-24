@@ -1,6 +1,5 @@
 import {
   $,
-  $$,
   DAILY_TOKEN_DAYS,
   USAGE_DETAIL_TTL_MS,
   accountById,
@@ -9,7 +8,6 @@ import {
   escapeHtml,
   prefetchTimers,
   state,
-  syncDashboardWindowButtons,
   toast,
   usageForKey,
 } from "./app-core.js";
@@ -106,44 +104,16 @@ function hideDailyTokensTip() {
     bar.classList.remove("on");
 }
 
-function switchToTab(name) {
-  if (name !== "accounts") {
-    state.pendingExpandedAccountId = null;
-    scheduleUsagePrefetch("account", null);
-  }
-  if (name !== "keys") {
-    state.pendingExpandedKeyId = null;
-    scheduleUsagePrefetch("key", null);
-  }
-  for (const t of $$(".tab")) {
-    const active = t.dataset.tab === name;
-    t.classList.toggle("active", active);
-    t.setAttribute("aria-selected", String(active));
-    t.tabIndex = active ? 0 : -1;
-  }
-  for (const p of $$(".tab-panel"))
-    p.classList.toggle("active", p.id === `panel-${name}`);
-  for (const control of $$(".top-ctl")) {
-    control.hidden = control.dataset.for !== name;
-  }
-  history.replaceState(null, "", `#${name}`);
-  // The chart is sized to its container, which has no width while hidden.
-  if (name === "usage" && state.dashboardData && !state.dashboardLoading) {
-    renderDashboard(state.dashboardData);
-  }
-}
-
 async function loadDashboard() {
   const el = $("#dash-content");
-  const refreshButton = $("#btn-refresh-dash");
   const requestSeq = state.dashboardRequestSeq + 1;
 
   state.dashboardRequestSeq = requestSeq;
+  state.loadedWindows.usage = state.windowMs;
   state.dashboardLoading = true;
   state.dashboardAbort?.abort();
   const controller = new AbortController();
   state.dashboardAbort = controller;
-  if (refreshButton) refreshButton.disabled = true;
   if (state.dashboardData) el.classList.add("is-loading");
   else {
     const loading = $("#overview-loading");
@@ -155,16 +125,11 @@ async function loadDashboard() {
 
   try {
     const data = await api(
-      `/admin/usage/dashboard?windowMs=${state.dashboardWindowMs}`,
+      `/admin/usage/dashboard?windowMs=${state.windowMs}`,
       { signal: controller.signal }
     );
 
     if (requestSeq !== state.dashboardRequestSeq) return;
-
-    if (typeof data.windowMs === "number") {
-      state.dashboardWindowMs = data.windowMs;
-      syncDashboardWindowButtons();
-    }
 
     state.dashboardData = data;
     state.dashboardError = null;
@@ -177,7 +142,6 @@ async function loadDashboard() {
     if (requestSeq === state.dashboardRequestSeq) {
       state.dashboardLoading = false;
       el.classList.remove("is-loading");
-      if (refreshButton) refreshButton.disabled = false;
       renderOverviewWhenReady();
     }
   }
@@ -253,8 +217,7 @@ function requestCachedDetail(cacheKey, path, render, notify) {
 }
 
 function requestUsageDetail(kind, id, { notify = true } = {}) {
-  const windowMs =
-    kind === "account" ? state.accountUsageWindowMs : state.keyUsageWindowMs;
+  const { windowMs } = state;
   return requestCachedDetail(
     `${kind}:${id}:${windowMs}`,
     `/admin/${kind === "account" ? "accounts" : "keys"}/${id}/usage?windowMs=${windowMs}`,
@@ -304,8 +267,7 @@ function usageHasTraffic(kind, id) {
 
 async function waitForUsageDetail(kind, id, timeoutMs = 300) {
   if (!usageHasTraffic(kind, id)) return;
-  const windowMs =
-    kind === "account" ? state.accountUsageWindowMs : state.keyUsageWindowMs;
+  const { windowMs } = state;
   const cached = state.usageDetails.get(`${kind}:${id}:${windowMs}`);
   const pending = requestUsageDetail(kind, id);
   if (cached?.data) return;
@@ -333,7 +295,6 @@ export {
   dailyTokensBodyHtml,
   showDailyTokensTip,
   hideDailyTokensTip,
-  switchToTab,
   loadDashboard,
   renderOverviewWhenReady,
   invalidateUsageDetails,

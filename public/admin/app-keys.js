@@ -1,3 +1,4 @@
+import { renderAccounts } from "./app-accounts-render.js";
 import {
   $,
   api,
@@ -8,7 +9,6 @@ import {
   runMutation,
   sessionRequest,
   state,
-  syncKeyWindowButtons,
   toast,
   trimmedOrNull,
   usageMapFromList,
@@ -35,15 +35,10 @@ import { renderDashboard } from "./app-usage-render.js";
 
 async function loadKeyUsage() {
   const requestSeq = ++state.keyUsageRequestSeq;
+  state.loadedWindows.keys = state.windowMs;
   try {
-    const usage = await api(
-      `/admin/keys/usage?windowMs=${state.keyUsageWindowMs}`
-    );
+    const usage = await api(`/admin/keys/usage?windowMs=${state.windowMs}`);
     if (requestSeq !== state.keyUsageRequestSeq) return;
-    if (typeof usage.windowMs === "number") {
-      state.keyUsageWindowMs = usage.windowMs;
-      syncKeyWindowButtons();
-    }
     const byId = usageMapFromList(usage.usage, "apiKeyId");
     const expanded = state.expandedKeyId;
     if (expanded && normalizeUsage(byId.get(expanded)).requestCount > 0)
@@ -59,12 +54,13 @@ async function loadKeyUsage() {
 
 async function loadKeys() {
   const requestSeq = ++state.keysRequestSeq;
+  state.loadedWindows.keys = state.windowMs;
   invalidateUsageDetails("key");
   if (!state.keysLoaded) showLoading("keys-list");
   try {
     const [keysResult, usageResult] = await Promise.allSettled([
       api("/admin/keys"),
-      api(`/admin/keys/usage?windowMs=${state.keyUsageWindowMs}`),
+      api(`/admin/keys/usage?windowMs=${state.windowMs}`),
     ]);
 
     if (keysResult.status !== "fulfilled") {
@@ -79,9 +75,6 @@ async function loadKeys() {
     state.keysLoaded = true;
 
     if (usageResult.status === "fulfilled") {
-      if (typeof usageResult.value.windowMs === "number") {
-        state.keyUsageWindowMs = usageResult.value.windowMs;
-      }
       state.keyUsageById = usageMapFromList(
         usageResult.value.usage,
         "apiKeyId"
@@ -93,8 +86,8 @@ async function loadKeys() {
       );
     }
 
-    syncKeyWindowButtons();
     renderKeys();
+    renderAccounts();
     if (state.dashboardData && !state.dashboardLoading) {
       renderDashboard(state.dashboardData);
     }

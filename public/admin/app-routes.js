@@ -1,9 +1,20 @@
 import { accountById, isKeyActive, state } from "./app-core.js";
+import {
+  accountIssues,
+  providerName,
+  providerStatusMap,
+} from "./app-render-shared.js";
 
 // Mirrors findRoutingCandidates and selectRoutedAccount on the server: a key's
 // pins for a provider win over its primary account, even while disabled.
 function keyRoutes(key) {
-  const pins = (key.accountScopes || []).map(accountById).filter(Boolean);
+  const pins = (key.accountScopes || [])
+    .map(accountById)
+    .filter(Boolean)
+    .sort(
+      (a, b) =>
+        Number(b.isPrimary) - Number(a.isPrimary) || b.createdAt - a.createdAt
+    );
   return Object.keys(key.reachableModels).map((provider) => {
     const pinned = pins.filter((account) => account.provider === provider);
     const account = pinned.length
@@ -13,6 +24,16 @@ function keyRoutes(key) {
         );
     return { provider, account: account ?? null, pinned: pinned.length > 0 };
   });
+}
+
+// The worst thing a request on this route runs into now, or null.
+function routeIssue({ provider, account }) {
+  const failing = (text) => ({ severity: "err", text, when: "" });
+  if (providerStatusMap().get(provider)?.enabled === false)
+    return failing(`${providerName(provider)} is off`);
+  if (!account) return failing("no account");
+  if (account.enabled === false) return failing("account disabled");
+  return accountIssues(account)[0] ?? null;
 }
 
 const keysUsing = (accountId) =>
@@ -35,4 +56,4 @@ function issueAffects({ scope }, key, provider) {
   );
 }
 
-export { issueAffects, keyRoutes, keysUsing };
+export { issueAffects, keyRoutes, keysUsing, routeIssue };

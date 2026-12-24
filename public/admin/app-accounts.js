@@ -9,7 +9,6 @@ import {
   parseOptionalJsonObject,
   runAction,
   state,
-  syncAccountWindowButtons,
   toast,
   trimmedOrNull,
   usageMapFromList,
@@ -32,7 +31,6 @@ import {
   pruneUsageDetails,
   renderOverviewWhenReady,
   requestUsageDetail,
-  switchToTab,
 } from "./app-usage.js";
 
 const RESET_CONFIRM_RELOAD_MS = 6000;
@@ -69,13 +67,14 @@ function awaitLimitsAfterReset(accountId, respondedAt) {
 
 async function loadAccounts() {
   const requestSeq = ++state.accountsRequestSeq;
+  state.loadedWindows.accounts = state.windowMs;
   invalidateUsageDetails("account");
   invalidateUsageDetails("daily");
   if (!state.accounts.length) showLoading("accounts-list");
   try {
     const [accountsResult, usageResult] = await Promise.allSettled([
       api("/admin/accounts"),
-      api(`/admin/accounts/usage?windowMs=${state.accountUsageWindowMs}`),
+      api(`/admin/accounts/usage?windowMs=${state.windowMs}`),
     ]);
 
     if (accountsResult.status !== "fulfilled") {
@@ -112,9 +111,6 @@ async function loadAccounts() {
     state.providerStatuses = accountsResult.value.providers || [];
 
     if (usageResult.status === "fulfilled") {
-      if (typeof usageResult.value.windowMs === "number") {
-        state.accountUsageWindowMs = usageResult.value.windowMs;
-      }
       state.accountUsageById = usageMapFromList(
         usageResult.value.usage,
         "providerAccountId"
@@ -125,8 +121,6 @@ async function loadAccounts() {
         "error"
       );
     }
-
-    syncAccountWindowButtons();
 
     renderAccounts();
     if (state.keysLoaded) {
@@ -193,15 +187,10 @@ async function loadMissingQuotas(requestSeq, missingQuotas) {
 
 async function loadAccountUsage() {
   const requestSeq = ++state.accountUsageRequestSeq;
+  state.loadedWindows.accounts = state.windowMs;
   try {
-    const usage = await api(
-      `/admin/accounts/usage?windowMs=${state.accountUsageWindowMs}`
-    );
+    const usage = await api(`/admin/accounts/usage?windowMs=${state.windowMs}`);
     if (requestSeq !== state.accountUsageRequestSeq) return;
-    if (typeof usage.windowMs === "number") {
-      state.accountUsageWindowMs = usage.windowMs;
-      syncAccountWindowButtons();
-    }
     const byId = usageMapFromList(usage.usage, "providerAccountId");
     const expanded = state.expandedAccountId;
     if (expanded && normalizeUsage(byId.get(expanded)).requestCount > 0)
@@ -354,7 +343,7 @@ async function createConnectLinkAction(request) {
   const data = await request("/admin/accounts/connect-links", {
     method: "POST",
     body: JSON.stringify({
-      provider: $("#connect-link-provider").value,
+      provider: state.signIn.provider,
       label: input.value.trim(),
     }),
   });
@@ -471,7 +460,7 @@ async function saveAccountEditsAction(request) {
 }
 
 async function importAccountAction(request) {
-  const provider = $("#import-provider").value;
+  const { provider } = state.signIn;
   const accessToken = $("#import-access-token").value.trim();
   const refreshToken = $("#import-refresh-token").value.trim();
   const expiresAtRaw = $("#import-expires-at").value.trim();
@@ -522,7 +511,6 @@ async function importAccountAction(request) {
   });
   toast("Account imported");
   clearImportFields();
-  switchToTab("accounts");
   await loadAccounts();
 }
 
