@@ -396,3 +396,35 @@ export const providerAccountSnapshots = sqliteTable(
     updatedAt: integer("updated_at", { mode: "number" }).notNull(),
   }
 );
+
+export type WeeklyWindow = {
+  family: string;
+  used: number;
+  reset: number | null;
+};
+
+// One observation holds all the weekly windows reported together by an account.
+export const capacitySamples = sqliteTable(
+  "capacity_samples",
+  {
+    providerAccountId: text("provider_account_id")
+      .notNull()
+      .references(() => providerAccounts.id, { onDelete: "cascade" }),
+    accountIdentity: text("account_identity").notNull(),
+    bucketStart: integer("bucket_start").notNull(),
+    observedAt: integer("observed_at").notNull(),
+    windows: text("windows", { mode: "json" })
+      .$type<WeeklyWindow[]>()
+      .notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [
+        table.providerAccountId,
+        table.accountIdentity,
+        table.bucketStart,
+      ],
+    }),
+    index("capacity_samples_expiry_idx").on(table.bucketStart),
+  ]
+);

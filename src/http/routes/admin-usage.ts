@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 
 import { db } from "../../db";
+import { readCapacity } from "../../domain/providers/capacity";
 import { readDailyUsage, readDashboardUsage } from "../../usage/usage-cache";
 import {
   idListSchema,
@@ -20,6 +21,9 @@ const dailyUsageQuerySchema = z.strictObject({
 });
 
 export const adminUsageRoutes = new Hono()
+  .get("/capacity", async (context) =>
+    context.json(await readCapacity(db, Date.now()))
+  )
   .get(
     "/dashboard",
     zValidator("query", usageWindowQuerySchema),
