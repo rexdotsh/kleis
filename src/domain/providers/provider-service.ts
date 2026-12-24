@@ -8,6 +8,7 @@ import {
   findProviderAccountsWithIdentity,
   findPrimaryProviderAccount,
   hasActiveProviderAccountRefreshLock,
+  isConstraintError,
   isUniqueConstraintError,
   markProviderAccountNeedsReauthorization,
   oauthIdentityKey,
@@ -50,6 +51,7 @@ const CODEX_EARLY_REFRESH_MS = 5 * 60_000;
 const CODEX_EARLY_REFRESH_MIN_LIFETIME_MS = 2 * CODEX_EARLY_REFRESH_MS;
 const REFRESH_RETRY_MIN_MS = 60_000;
 const REFRESH_RETRY_MAX_MS = 30 * 60_000;
+const TOKEN_SAVE_RETRY_DELAYS_MS = [250, 1000, 3000];
 
 // A successful write records the token's issue time in lastRefreshAt, and a
 // new account has never been refreshed. A failed refresh overwrites it, so the
@@ -208,6 +210,34 @@ const startRefreshLockHeartbeat = (
   };
 };
 
+// A failed save may still have committed. It only replaces the credentials the
+// refresh started from, so it is safe to repeat.
+const retryTokenSave = async <T>(
+  account: ProviderAccountRecord,
+  save: () => Promise<T>
+): Promise<T> => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await save();
+    } catch (error) {
+      const delay = TOKEN_SAVE_RETRY_DELAYS_MS[attempt];
+      if (
+        delay === undefined ||
+        isConstraintError(error) ||
+        error instanceof ProviderAccountNeedsReauthorizationError
+      ) {
+        throw error;
+      }
+      logWarn("provider_token_save_retried", {
+        provider: account.provider,
+        providerAccountId: account.id,
+        ...errorLogFields(error),
+      });
+      await sleep(delay);
+    }
+  }
+};
+
 const waitForInFlightRefresh = async (
   database: Database,
   accountId: string,
@@ -315,10 +345,7 @@ const refreshProviderAccountWithLock = async (
         refreshToken,
         expiresAt: assertExpiresAt(tokens.expiresAt, refreshNow),
         accountId: tokens.accountId,
-        refreshLockToken: lockToken,
-        ...(account.refreshToken
-          ? { expectedRefreshToken: account.refreshToken }
-          : {}),
+        replaces: account,
         lastRefreshStatus: "success" as const,
         now: refreshNow,
       };
@@ -338,60 +365,66 @@ const refreshProviderAccountWithLock = async (
               }
             : tokens.metadata;
         try {
-          try {
-            return await updateProviderAccountTokens(database, account.id, {
-              ...updateInput,
-              metadata,
-              expectedAccountUserId: rowUser,
-            });
-          } catch (error) {
-            // A refresh naming a user another account already holds leaves
-            // this account's user unknown, so the rotated tokens are kept.
-            if (
-              !isUniqueConstraintError(error) ||
-              rowUser ||
-              metadata?.provider !== "codex"
-            ) {
-              throw error;
-            }
-            return await updateProviderAccountTokens(database, account.id, {
-              ...updateInput,
-              metadata: { ...metadata, chatgptUserId: null },
-              expectedAccountUserId: rowUser,
-            });
-          }
+          return await updateProviderAccountTokens(database, account.id, {
+            ...updateInput,
+            metadata,
+            expectedAccountUserId: rowUser,
+          });
         } catch (error) {
-          // Credential-write errors also reach admin responses, without SQL parameters.
-          throw new Error(errorLogFields(error).errorMessage);
+          // A refresh naming a user another account already holds leaves
+          // this account's user unknown, so the rotated tokens are kept.
+          if (
+            !isUniqueConstraintError(error) ||
+            rowUser ||
+            metadata?.provider !== "codex"
+          ) {
+            throw error;
+          }
+          return await updateProviderAccountTokens(database, account.id, {
+            ...updateInput,
+            metadata: { ...metadata, chatgptUserId: null },
+            expectedAccountUserId: rowUser,
+          });
         }
       };
 
-      let rowUser = account.accountUserId;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const updated = await writeTokens(rowUser);
-        if (updated) {
-          return updated;
+      const saveTokens = async () => {
+        let rowUser = account.accountUserId;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const updated = await writeTokens(rowUser);
+          if (updated) {
+            return updated;
+          }
+          // Either an earlier attempt landed after all, or a reauthorization
+          // or another refresh replaced the old credentials first.
+          const current = await findProviderAccountById(database, account.id);
+          if (
+            !current ||
+            current.accessToken !== account.accessToken ||
+            current.refreshToken !== account.refreshToken
+          ) {
+            return current;
+          }
+          rowUser = current.accountUserId;
         }
-        const current = await findProviderAccountById(database, account.id);
-        if (
-          current &&
-          isNewerUnexpiredCredential(current, account.accessToken)
-        ) {
-          return current;
+        throw new Error("Provider account changed while saving its tokens");
+      };
+
+      try {
+        return await retryTokenSave(account, saveTokens);
+      } catch (error) {
+        if (error instanceof ProviderAccountNeedsReauthorizationError) {
+          throw error;
         }
-        // Only a write that failed on the user alone is checked again against
-        // the row's current user.
-        const ownsRefresh =
-          current?.refreshLockToken === lockToken &&
-          (current.refreshLockExpiresAt ?? 0) > Date.now() &&
-          (!account.refreshToken ||
-            current.refreshToken === account.refreshToken);
-        if (!ownsRefresh || current.accountUserId === rowUser) {
-          break;
+        // This also reaches admin responses, so it leaves out SQL parameters.
+        const { errorMessage } = errorLogFields(error);
+        if (refreshToken === account.refreshToken) {
+          throw new Error(errorMessage);
         }
-        rowUser = current.accountUserId;
+        throw new ProviderAccountNeedsReauthorizationError(
+          `Refreshed Codex tokens could not be saved; reauthorize the account (${errorMessage})`
+        );
       }
-      throw new Error("Codex refresh lost its credential lock");
     } catch (error) {
       const status =
         error instanceof ProviderAccountNeedsReauthorizationError
@@ -408,14 +441,20 @@ const refreshProviderAccountWithLock = async (
       });
       await recordProviderAccountRefreshFailure(
         database,
-        account.id,
+        account,
         refreshNow,
         lockToken,
         status,
         status === "reauthorize"
           ? null
           : nextRefreshRetryAt(account, error, refreshNow)
-      );
+      ).catch((recordError: unknown) => {
+        logWarn("provider_refresh_failure_not_recorded", {
+          provider: account.provider,
+          providerAccountId: account.id,
+          ...errorLogFields(recordError),
+        });
+      });
       throw error;
     } finally {
       stopRefreshLockHeartbeat();

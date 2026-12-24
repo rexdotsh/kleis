@@ -12,7 +12,6 @@ import {
   listProviderStatuses,
   setPrimaryProviderAccount,
   setProviderAccountsEnabled,
-  tryAcquireProviderAccountRefreshLock,
   updateProviderAccountTokens,
   upsertProviderAccount,
 } from "../../src/db/repositories/provider-accounts";
@@ -86,39 +85,30 @@ describe("provider account enablement", () => {
     anchor.close();
   });
 
-  test.each([
-    ["another lock owner", "other-lock", "refresh-codex", 60_000],
-    ["a changed refresh token", "held-lock", "stale-refresh", 60_000],
-    ["an expired lease", "held-lock", "refresh-codex", -1],
-  ] as const)(
-    "rejects credential writes with %s",
-    async (_name, token, expected, leaseMs) => {
-      const now = Date.now();
-      await tryAcquireProviderAccountRefreshLock(database, "codex-primary", {
-        token: "held-lock",
+  test("rejects a credential write once the credentials it replaces have changed", async () => {
+    const now = Date.now();
+    expect(
+      await updateProviderAccountTokens(database, "codex-primary", {
+        accessToken: "stale-access",
+        refreshToken: "stale-refresh",
+        expiresAt: now + 3_600_000,
+        replaces: {
+          id: "codex-primary",
+          accessToken: "access-codex",
+          refreshToken: "older-refresh",
+        },
+        lastRefreshStatus: "success",
         now,
-        expiresAt: now + leaseMs,
-      });
-      expect(
-        await updateProviderAccountTokens(database, "codex-primary", {
-          accessToken: "stale-access",
-          refreshToken: "stale-refresh",
-          expiresAt: now + 3_600_000,
-          refreshLockToken: token,
-          expectedRefreshToken: expected,
-          lastRefreshStatus: "success",
-          now,
-        })
-      ).toBeNull();
-      const current = await database.query.providerAccounts.findFirst({
-        where: eq(providerAccounts.id, "codex-primary"),
-      });
-      expect(current).toMatchObject({
-        accessToken: "access-codex",
-        refreshToken: "refresh-codex",
-      });
-    }
-  );
+      })
+    ).toBeNull();
+    const current = await database.query.providerAccounts.findFirst({
+      where: eq(providerAccounts.id, "codex-primary"),
+    });
+    expect(current).toMatchObject({
+      accessToken: "access-codex",
+      refreshToken: "refresh-codex",
+    });
+  });
 
   test("hides Codex tokens in errors when the credential update fails", async () => {
     await client?.execute(`CREATE TRIGGER reject_codex_refresh
@@ -145,16 +135,14 @@ describe("provider account enablement", () => {
     if (!(failure instanceof Error)) {
       throw new Error("Expected a Codex credential update failure");
     }
-    expect(failure.message).toBe(
-      "SQLITE_CONSTRAINT_TRIGGER: credential write blocked"
-    );
+    expect(failure.message).toContain("credential write blocked");
     expect(failure.message).not.toContain("new-access-secret");
     expect(failure.message).not.toContain("new-refresh-secret");
     const current = await database.query.providerAccounts.findFirst({
       where: eq(providerAccounts.id, "codex-primary"),
     });
     expect(current?.refreshToken).toBe("refresh-codex");
-    expect(current?.lastRefreshStatus).toBe("failed");
+    expect(current?.lastRefreshStatus).toBe("reauthorize");
   });
 
   test("waits for a slow in-flight auth refresh instead of returning the rejected token", async () => {
@@ -365,7 +353,7 @@ describe("provider account enablement", () => {
     ]);
   });
 
-  test("Codex adopts only a newer unexpired credential after losing its lock", async () => {
+  test("a Codex refresh that lost its lock saves its tokens unless newer ones are stored", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
     try {
       codexAdapter.refreshAccount = async (account, now) => {
@@ -383,11 +371,9 @@ describe("provider account enablement", () => {
         };
       };
 
-      await expect(
-        refreshProviderAccount(database, "codex-primary", Date.now(), {
-          force: true,
-        })
-      ).rejects.toThrow("Codex refresh lost its credential lock");
+      await refreshProviderAccount(database, "codex-primary", Date.now(), {
+        force: true,
+      });
       expect(
         warn.mock.calls.map(
           (call) => JSON.parse(String(call[0])) as { event: string }
@@ -400,7 +386,10 @@ describe("provider account enablement", () => {
         })
       );
       expect(await findPrimaryProviderAccount(database, "codex")).toMatchObject(
-        { accessToken: "access-codex", refreshToken: "refresh-codex" }
+        {
+          accessToken: "access-without-lock",
+          refreshToken: "refresh-without-lock",
+        }
       );
 
       codexAdapter.refreshAccount = async (account, now) => {
@@ -414,8 +403,8 @@ describe("provider account enablement", () => {
           })
           .where(eq(providerAccounts.id, "codex-primary"));
         return {
-          accessToken: "access-without-lock",
-          refreshToken: "refresh-without-lock",
+          accessToken: "access-too-late",
+          refreshToken: "refresh-too-late",
           expiresAt: now + 60_000,
           accountId: account.accountId,
           metadata: account.metadata,
