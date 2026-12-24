@@ -12,7 +12,6 @@ import {
 } from "./app-core.js";
 import {
   CODEX_PLAN_LABELS,
-  DAY_MS,
   PROVIDERS,
   accountColumnsHtml,
   accountIssues,
@@ -42,6 +41,7 @@ import {
   renderPreservingForm,
   renderWithMotion,
   requestsCellHtml,
+  resetCountdown,
   shortDate,
   syncFailureText,
   tokenStatus,
@@ -57,11 +57,7 @@ import {
   requestUsageDetail,
 } from "./app-usage.js";
 import { renderAttention, usageSlotHtml } from "./app-usage-render.js";
-import {
-  expiringResets,
-  resetCreditsDetail,
-  resetOfferFor,
-} from "./app-reset-credits.js";
+import { canUseReset, resetTagHtml, resetsLineHtml } from "./app-resets.js";
 
 // Rows show the main windows (5h, 7d); model-specific windows stay in the
 // expanded row.
@@ -83,18 +79,6 @@ function bindingWindow(windows) {
     }
   }
   return binding;
-}
-
-function resetCountdown(timestamp, now = Date.now()) {
-  if (!Number.isFinite(timestamp)) return "\u2014";
-  const diff = timestamp - now;
-  if (diff <= 0) return "now";
-  if (diff < 60_000) return "in <1m";
-  const minutes = Math.floor(diff / 60_000);
-  if (diff < 3_600_000) return `in ${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (diff < DAY_MS) return `in ${hours}h ${minutes % 60}m`;
-  return `in ${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
 function limitMetersHtml(account, windows) {
@@ -172,16 +156,9 @@ function accountRowHtml(account, serving, grouped = false) {
       : limitParts.join(" \u00b7 "),
   ].filter(Boolean);
   const cursor = state.cursorAccountId === account.id ? " cursor" : "";
-  const credits = resetOfferFor(account);
-  const expiring = serving ? expiringResets(account) : null;
-  const creditHint = expiring
-    ? `<span class="tag resets-tag${expiring.actionable ? " warn" : ""}" title="${escapeHtml(expiring.text)}">${escapeHtml(expiring.tag)}</span>`
-    : serving && credits?.useful
-      ? `<span class="tag">${credits.count} ${credits.noun}${credits.count === 1 ? "" : "s"}</span>`
-      : "";
 
   return `<div class="row t-acc${open ? " open" : ""}${serving ? "" : " dim"}${cursor}" data-account-id="${account.id}" data-flip="account:${account.id}" tabindex="0" role="button" aria-expanded="${open}">
-    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${account.isPrimary ? '<span class="tag tag-primary">Primary</span>' : ""}${isFreeTierAccount(account) ? `<span class="tag">${grouped ? escapeHtml(providerName(account.provider)) : "Free"}</span>` : ""}${account.enabled === false ? '<span class="tag">Disabled</span>' : ""}${creditHint}${wait?.timedOut ? UNCONFIRMED_TAG : ""}${tokenNote ? `<span class="token-note err small d">${tokenNote}</span>` : ""}</span>
+    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${account.isPrimary ? '<span class="tag tag-primary">Primary</span>' : ""}${isFreeTierAccount(account) ? `<span class="tag">${grouped ? escapeHtml(providerName(account.provider)) : "Free"}</span>` : ""}${account.enabled === false ? '<span class="tag">Disabled</span>' : ""}${serving ? resetTagHtml(account) : ""}${wait?.timedOut ? UNCONFIRMED_TAG : ""}${tokenNote ? `<span class="token-note err small d">${tokenNote}</span>` : ""}</span>
     <span class="meters d${updating ? " stale" : ""}">${limitMetersHtml(account, windows)}</span>
     ${updating ? `<span class="num d reset muted">${UPDATING_HTML}</span>` : `<span class="num d reset ${resetSeverity || "muted"}">${reset ? `<small>${escapeHtml(reset.label)}</small> ` : ""}${escapeHtml(countdown)}</span>`}
     <span class="num">${requestsCellHtml(usage)}</span>
@@ -438,7 +415,7 @@ function accountDetailHtml(account) {
       tokensFact(accountUsageForId(account.id)),
       accountFact(account),
     ].join("")}</div>
-    ${resetCreditsDetail(account)}
+    ${resetsLineHtml(account)}
     ${hasDailyTokens(account.id) ? `<div class="daily-tokens" data-daily-for="${account.id}">${dailyTokensBodyHtml(account.id)}</div>` : ""}
     ${hasTraffic(accountUsageForId(account.id)) ? `<div class="usage-slot usage-grid" data-usage-for="account:${account.id}">${usageSlotHtml("account", account.id)}</div>` : ""}
     <div class="actions">
@@ -577,13 +554,12 @@ function renderAccounts() {
 }
 
 function accountMenuItems(account) {
-  const reset = resetOfferFor(account);
   const supportsOAuth =
     account.provider === "codex" || account.provider === "claude";
   return [
-    reset?.canUse && {
-      label: `Use ${reset.noun}`,
-      action: "redeem-reset-credit",
+    canUseReset(account) && {
+      label: "Use reset",
+      action: "use-reset",
       shortcut: "U",
     },
     !account.isPrimary && {
@@ -672,10 +648,4 @@ function renderReauthorizeList() {
   el.innerHTML = rows.join("");
 }
 
-export {
-  renderAccounts,
-  renderConnectLinks,
-  accountMenuItems,
-  bindingWindow,
-  resetCountdown,
-};
+export { renderAccounts, renderConnectLinks, accountMenuItems };

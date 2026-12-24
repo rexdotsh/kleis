@@ -21,12 +21,7 @@ import {
   providerLabel,
   showLoading,
 } from "./app-render-shared.js";
-import {
-  resetConfirmation,
-  resetFeedback,
-  resetOfferFor,
-  resetProviders,
-} from "./app-reset-credits.js";
+import { canUseReset, resetConfirmation, resetToast } from "./app-resets.js";
 import {
   invalidateUsageDetails,
   pruneUsageDetails,
@@ -92,12 +87,9 @@ async function loadAccounts() {
       ...account,
       quota: account.quota || state.accountsById.get(account.id)?.quota,
       profile: account.profile || state.accountsById.get(account.id)?.profile,
-      claudeResets: account.quota
-        ? account.claudeResets
-        : state.accountsById.get(account.id)?.claudeResets,
-      codexResets: account.quota
-        ? account.codexResets
-        : state.accountsById.get(account.id)?.codexResets,
+      resets: account.quota
+        ? (account.claudeResets ?? account.codexResets)
+        : state.accountsById.get(account.id)?.resets,
     }));
     state.accountsById = usageMapFromList(state.accounts, "id");
     for (const id of state.sharedReauthLinks.keys()) {
@@ -181,14 +173,7 @@ async function loadMissingQuotas(requestSeq, missingQuotas) {
         account.profile = profile;
         changed = true;
       }
-      if (claudeResets && account.id in claudeResets) {
-        account.claudeResets = claudeResets[account.id];
-        changed = true;
-      }
-      if (codexResets && account.id in codexResets) {
-        account.codexResets = codexResets[account.id];
-        changed = true;
-      }
+      account.resets = claudeResets[account.id] ?? codexResets[account.id];
     }
     settleLimitsUpdating();
     if (changed) {
@@ -395,41 +380,26 @@ async function refreshAccountAction(request, id) {
   await loadAccounts();
 }
 
-async function redeemResetCreditAction(request, accountId) {
+async function useResetAction(request, accountId) {
   const account = accountById(accountId);
-  const offer = resetOfferFor(account);
-  if (!offer?.canUse) return;
-  const confirmation = resetConfirmation(account, offer);
-  const confirmed = await request.confirm(
-    confirmation.title,
-    confirmation.message,
-    confirmation.action,
-    { extrasHtml: confirmation.extrasHtml, danger: confirmation.danger }
-  );
+  if (!canUseReset(account)) return;
+  const { title, ...options } = resetConfirmation(account);
+  const confirmed = await request.confirm(title, "", "Use reset", options);
   if (!confirmed) return;
-
-  let feedback;
-  let respondedAt = Date.now();
   try {
-    const response = await request(
+    const used = await request(
       `/admin/accounts/${accountId}/tracking/${account.provider}/reset-credits/consume`,
-      { method: "POST", body: JSON.stringify({ resetId: offer.resetId }) }
+      {
+        method: "POST",
+        body: JSON.stringify({ resetId: account.resets.offer.grantId }),
+      }
     );
-    feedback = resetProviders[account.provider].resultToast(response.result);
-    respondedAt = response.respondedAt ?? respondedAt;
-  } catch (error) {
-    feedback = { message: error.message, type: "error" };
+    toast(...resetToast(used));
+    if (["used", "already_used"].includes(used.outcome))
+      awaitLimitsAfterReset(accountId, used.respondedAt);
+  } finally {
+    if (request.isCurrent()) await loadAccounts();
   }
-  if (!request.isCurrent()) return;
-  if (feedback.changed) awaitLimitsAfterReset(accountId, respondedAt);
-  const refreshed = await loadAccounts();
-  if (!request.isCurrent()) return;
-  const { message, type } = resetFeedback(
-    feedback,
-    offer,
-    refreshed?.find((entry) => entry.id === accountId)
-  );
-  toast(message, type);
 }
 
 function startEditAccount(id) {
@@ -547,10 +517,7 @@ const revokeConnectLink = mutation(
   "revoke-connect-link",
   revokeConnectLinkAction
 );
-const redeemResetCredit = mutation(
-  "redeem-reset-credit",
-  redeemResetCreditAction
-);
+const useReset = mutation("use-reset", useResetAction);
 const saveAccountEdits = mutation(
   "save-account",
   saveAccountEditsAction,
@@ -576,7 +543,7 @@ export {
   revokeReauthLink,
   createConnectLink,
   revokeConnectLink,
-  redeemResetCredit,
+  useReset,
   saveAccountEdits,
   importAccount,
 };
