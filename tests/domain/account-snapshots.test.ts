@@ -13,9 +13,14 @@ import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
+import {
+  sampleBucket,
+  writeCapacitySamples,
+} from "../../src/db/repositories/capacity";
 import { upsertProviderAccountSnapshots } from "../../src/db/repositories/provider-account-snapshots";
 import {
   listProviderAccounts,
+  markProviderAccountNeedsReauthorization,
   setProviderAccountsEnabled,
 } from "../../src/db/repositories/provider-accounts";
 import {
@@ -79,6 +84,7 @@ describe("account snapshots", () => {
     provider: "claude" | "codex",
     input: {
       accountId?: string | null;
+      expiresAt?: number;
       metadata?: Record<string, unknown>;
     } = {}
   ): Promise<string> => {
@@ -90,7 +96,7 @@ describe("account snapshots", () => {
       accountId: input.accountId ?? null,
       accessToken: `${provider}-access`,
       refreshToken: `${provider}-refresh`,
-      expiresAt: now + 3 * 24 * HOUR_MS,
+      expiresAt: input.expiresAt ?? now + 3 * 24 * HOUR_MS,
       metadataJson: input.metadata ? JSON.stringify(input.metadata) : null,
       createdAt: now,
       updatedAt: now,
@@ -180,6 +186,94 @@ describe("account snapshots", () => {
       createAccountSnapshotStore(database)
     );
   };
+
+  test("capacity carries an idle account's last pre-window balance through a busy account's history", async () => {
+    const now = Date.UTC(2026, 11, 20);
+    setSystemTime(now);
+    const busy = await insertAccount("claude");
+    const idle = await insertAccount("claude");
+    const sample = (
+      providerAccountId: string,
+      hoursAgo: number,
+      used: number
+    ) => {
+      const observedAt = now - hoursAgo * HOUR_MS;
+      return {
+        providerAccountId,
+        accountIdentity: "",
+        observedAt,
+        bucketStart: sampleBucket(observedAt),
+        windows: [{ family: "All models", used, reset: null }],
+      };
+    };
+    await writeCapacitySamples(
+      database,
+      [
+        sample(busy, 72, 20),
+        sample(busy, 12, 40),
+        sample(idle, 120, 10),
+        sample(idle, 96, 25),
+      ],
+      null
+    );
+    for (const [id, utilization] of [
+      [busy, 60],
+      [idle, 30],
+    ] as const) {
+      await restoreQuota(id, now, {
+        provider: "claude",
+        subscription: { sevenDay: { utilization } },
+      });
+    }
+    const pool = (await readCapacity(database, now)).pools[0]?.families[0];
+    expect(pool?.history).toEqual([
+      { at: now - 72 * HOUR_MS, remaining: 155 },
+      { at: now - 12 * HOUR_MS, remaining: 135 },
+      { at: now, remaining: 110 },
+    ]);
+  });
+
+  test("Claude capacity drops expired sign-ins even with warm history", async () => {
+    const now = Date.now();
+    const expired = await insertAccount("claude", { expiresAt: now + 60_000 });
+    const healthy = await insertAccount("claude");
+    for (const [id, utilization] of [
+      [expired, 10],
+      [healthy, 60],
+    ] as const) {
+      await restoreQuota(id, now, {
+        provider: "claude",
+        subscription: { sevenDay: { utilization } },
+      });
+    }
+    expect(
+      (await readCapacity(database, now)).pools[0]?.families[0]?.remaining
+    ).toBe(130);
+    const pool = (await readCapacity(database, now + 60_000)).pools[0];
+    expect(pool?.families[0]?.remaining).toBe(40);
+    expect(pool?.needsSignIn).toBe(1);
+  });
+
+  test("Codex capacity keeps refreshable accounts until reauthorization is required", async () => {
+    const now = Date.now();
+    const id = await insertAccount("codex", { expiresAt: now - 1 });
+    await restoreQuota(id, now, {
+      provider: "codex",
+      status: { secondaryWindow: { usedPercent: 15 } },
+    });
+    expect(
+      (await readCapacity(database, now)).pools[0]?.families[0]?.remaining
+    ).toBe(85);
+    await markProviderAccountNeedsReauthorization(
+      database,
+      id,
+      "codex-access",
+      now
+    );
+    const pool = (await readCapacity(database, now)).pools[0];
+    expect(pool?.families).toBeEmpty();
+    expect(pool?.needsSignIn).toBe(1);
+  });
 
   test("capacity uses live readings between samples, without contacting providers or pooling duplicate limits", async () => {
     const id = await insertAccount("claude");

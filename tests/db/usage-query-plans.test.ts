@@ -124,6 +124,11 @@ describe("usage views read only their time range", () => {
     expect(plans.join()).toMatch(
       /SEARCH capacity_samples .*provider_account_id=\?.*account_identity=\?.*bucket_start>\?.*bucket_start<\?/u
     );
+    expect(plans).toContainEqual(
+      expect.stringMatching(
+        /SEARCH capacity_samples .*provider_account_id=\? AND account_identity=\? AND bucket_start<\?/u
+      )
+    );
   });
 
   test.each(Object.entries(views))("%s", async (_name, read) => {
