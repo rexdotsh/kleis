@@ -14,13 +14,17 @@ import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
 import { upsertProviderAccountSnapshots } from "../../src/db/repositories/provider-account-snapshots";
-import { listProviderAccounts } from "../../src/db/repositories/provider-accounts";
+import {
+  listProviderAccounts,
+  setProviderAccountsEnabled,
+} from "../../src/db/repositories/provider-accounts";
 import {
   providerAccounts,
   providerAccountSnapshots,
 } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 import { createAccountSnapshotStore } from "../../src/domain/providers/account-snapshot-store";
+import { readCapacity } from "../../src/domain/providers/capacity";
 import {
   expireProviderAccountTracking,
   listProviderAccountQuotas,
@@ -116,6 +120,127 @@ describe("account snapshots", () => {
     setSystemTime();
     setAccountSnapshotStore(null);
     client.close();
+  });
+
+  test("samples weekly limits once per half hour across restarts and expires old history", async () => {
+    const start = Date.UTC(2026, 8, 1);
+    setSystemTime(start);
+    const id = await insertAccount("claude");
+    const [account] = await accountsById(id);
+    if (!account) throw new Error("Missing test account");
+    const record = async (minutes: number, used: number) => {
+      setSystemTime(start + minutes * 60_000);
+      const store = createAccountSnapshotStore(database);
+      setAccountSnapshotStore(store);
+      recordProviderAccountLiveLimits(account, {
+        provider: "claude",
+        windows: {
+          five_hour: { utilization: 96 },
+          seven_day: { utilization: used },
+          seven_day_overage_included: { utilization: 3 },
+        },
+      });
+      await store.flush();
+    };
+    await record(1, 20);
+    await record(8, 21);
+    await record(33, 23);
+    const rows = await database
+      .select()
+      .from(schema.capacitySamples)
+      .orderBy(schema.capacitySamples.observedAt);
+    expect(rows.map((row) => row.windows.map((w) => w.used))).toEqual([
+      [20, 3],
+      [23, 3],
+    ]);
+    await record(30 * 24 * 60 + 32, 42);
+    expect(
+      (await database.select().from(schema.capacitySamples))
+        .map((row) => row.observedAt)
+        .sort()
+    ).toEqual([start + 33 * 60_000, Date.now()]);
+  });
+
+  const restoreQuota = async (id: string, now: number, data: object) => {
+    await upsertProviderAccountSnapshots(database, [
+      {
+        providerAccountId: id,
+        accountIdentity: "",
+        updatedAt: now,
+        quota: {
+          json: JSON.stringify(data),
+          fetchedAt: now,
+          error: null,
+          errorStatus: null,
+        },
+      },
+    ]);
+    await restoreProviderAccountSnapshots(
+      database,
+      createAccountSnapshotStore(database)
+    );
+  };
+
+  test("capacity uses live readings between samples, without contacting providers or pooling duplicate limits", async () => {
+    const id = await insertAccount("claude");
+    const [account] = await accountsById(id);
+    if (!account) throw new Error("Missing test account");
+    const now = Date.now();
+    const upstream = spyOn(globalThis, "fetch").mockRejectedValue(
+      new Error("Unexpected upstream request")
+    );
+    await restoreQuota(id, now, {
+      provider: "claude",
+      subscription: {
+        sevenDay: { utilization: 50 },
+        modelWindows: { seven_day_overage_included: { utilization: 12 } },
+        limits: [
+          {
+            kind: "weekly_scoped",
+            modelDisplayName: "Fable",
+            percent: 98,
+            resetsAt: new Date(now - HOUR_MS).toISOString(),
+          },
+        ],
+      },
+    });
+    setAccountSnapshotStore(null);
+    const initial = await readCapacity(database, now);
+    expect(initial.pools[0]?.families.map((f) => f.remaining)).toEqual([
+      50, 88,
+    ]);
+    recordProviderAccountLiveLimits(account, {
+      provider: "claude",
+      windows: { seven_day: { utilization: 55 } },
+    });
+    const refreshed = await readCapacity(database, Date.now());
+    expect(refreshed.pools[0]?.families.map((f) => f.remaining)).toEqual([
+      45, 88,
+    ]);
+    expect(upstream).not.toHaveBeenCalled();
+    upstream.mockRestore();
+  });
+
+  test("Codex capacity separates weekly feature limits and drops disabled accounts from cached history", async () => {
+    const id = await insertAccount("codex");
+    const now = Date.now();
+    const status = {
+      primaryWindow: { usedPercent: 90, windowSeconds: 18_000 },
+      secondaryWindow: { usedPercent: 15, windowSeconds: 604_800 },
+      additionalRateLimits: [
+        {
+          limitName: "Spark",
+          primaryWindow: { usedPercent: 70, windowSeconds: 604_800 },
+        },
+      ],
+    };
+    await restoreQuota(id, now, { provider: "codex", status });
+    const initial = await readCapacity(database, now);
+    expect(initial.pools[0]?.families.map((f) => f.remaining)).toEqual([
+      85, 30,
+    ]);
+    await setProviderAccountsEnabled(database, "codex", false, now);
+    expect((await readCapacity(database, now)).pools).toBeEmpty();
   });
 
   test("writes a quota at most every five minutes unless the plan changes or a window resets", async () => {

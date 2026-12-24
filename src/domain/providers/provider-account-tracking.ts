@@ -559,7 +559,7 @@ const toQuota = (
 
 // Quotas belong to the provider identity, so a row whose OAuth identity changes
 // never reuses another identity's snapshot or pending lookup.
-const quotaKey = (account: TrackingAccount): string =>
+const quotaKey = (account: Pick<TrackingAccount, "id" | "accountId">): string =>
   `${account.id}:${account.accountId ?? ""}`;
 
 const nextGeneration = (key: string): number => {
@@ -939,7 +939,7 @@ export const peekProviderAccountProfiles = (
   );
 
 export const getCachedProviderAccountQuota = (
-  account: ProviderAccountRecord
+  account: Pick<ProviderAccountRecord, "id" | "accountId">
 ): AccountQuota | null => cache.get(quotaKey(account))?.quota ?? null;
 
 // Returns whatever snapshot is cached, without waiting on providers, and
