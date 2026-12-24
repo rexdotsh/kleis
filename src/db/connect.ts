@@ -5,14 +5,44 @@ import { DrizzleQueryError } from "drizzle-orm/errors";
 import { drizzle } from "drizzle-orm/libsql";
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { errorLogFields, logWarn } from "../utils/log";
 import * as schema from "./schema";
 
 class TransactionReentryError extends Error {}
+
+const isRead = (statement: unknown): boolean =>
+  typeof statement === "object" &&
+  statement !== null &&
+  "sql" in statement &&
+  typeof statement.sql === "string" &&
+  /^\s*select\b/iu.test(statement.sql);
+
+// Bun reports a connection that closed before the response as ECONNRESET. The
+// statement may already have run, so only reads are safe to send again.
+const retryDroppedRead =
+  <Args extends unknown[], Result>(run: (...args: Args) => Promise<Result>) =>
+  async (...args: Args): Promise<Result> => {
+    try {
+      return await run(...args);
+    } catch (error) {
+      const dropped =
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ECONNRESET";
+      if (!dropped || ![args[0]].flat().every(isRead)) {
+        throw error;
+      }
+      logWarn("database_read_retried", errorLogFields(error));
+      return run(...args);
+    }
+  };
 
 export const connectDatabase = (url: string, authToken: string) => {
   const client = createClient({ url, authToken });
   const database = drizzle(client, { schema });
   if (!(client instanceof Sqlite3Client)) {
+    client.execute = retryDroppedRead(client.execute.bind(client));
+    client.batch = retryDroppedRead(client.batch.bind(client));
     return database;
   }
   // Reopening a temporary or in-memory database would lose its contents.

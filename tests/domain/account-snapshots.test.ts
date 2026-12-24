@@ -4,6 +4,7 @@ import {
   beforeEach,
   describe,
   expect,
+  jest,
   setSystemTime,
   spyOn,
   test,
@@ -522,11 +523,84 @@ describe("account snapshots", () => {
       quotaFetchedAt: 1000,
     });
     expect(await readSnapshot(removed)).toBeUndefined();
+    const batch = spyOn(client, "batch");
+    await store.flush();
+    expect(batch).not.toHaveBeenCalled();
 
     await database
       .delete(providerAccounts)
       .where(eq(providerAccounts.id, kept));
     expect(await readSnapshot(kept)).toBeUndefined();
+  });
+
+  test("a snapshot that failed to write is written later, under anything newer", async () => {
+    const store = createAccountSnapshotStore(database);
+    const id = await insertAccount("claude");
+    const account = { id, accountId: null };
+    const quota = (used: number) => ({
+      fetchedAt: used,
+      error: null,
+      errorStatus: null,
+      data: { used },
+    });
+    const signature = { plan: "max", resets: [] };
+    const failing = Promise.withResolvers<never>();
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const batch = spyOn(client, "batch").mockReturnValue(failing.promise);
+    try {
+      store.seed(id, Date.now(), signature);
+      store.recordQuota(account, quota(1), signature);
+      store.recordProfile(account, { displayName: "Dev" }, 1);
+      store.recordQuota(account, quota(2), signature);
+      failing.reject(new Error("ECONNRESET"));
+      await store.settled();
+    } finally {
+      batch.mockRestore();
+      error.mockRestore();
+    }
+    expect(await readSnapshot(id)).toBeUndefined();
+
+    await store.flush();
+    expect(await readSnapshot(id)).toMatchObject({
+      profileJson: '{"displayName":"Dev"}',
+      quotaJson: '{"used":2}',
+    });
+  });
+
+  test("work that arrives during a stalled write does not pile up retries", async () => {
+    const store = createAccountSnapshotStore(database);
+    const id = await insertAccount("claude");
+    const account = { id, accountId: null };
+    const stalled = Promise.withResolvers<never>();
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const batch = spyOn(client, "batch").mockReturnValue(stalled.promise);
+    jest.useFakeTimers();
+    try {
+      store.seed(id, Date.now(), null);
+      store.recordQuota(
+        account,
+        { fetchedAt: 1, error: null, errorStatus: null, data: {} },
+        { plan: "max", resets: [] }
+      );
+      store.recordProfile(account, { displayName: "Dev" }, 1);
+      jest.advanceTimersByTime(3 * 30_000);
+      for (const fetchedAt of [2, 3, 4]) {
+        store.recordProfile(account, { displayName: "Dev" }, fetchedAt);
+      }
+      stalled.reject(new Error("ECONNRESET"));
+      await store.settled();
+      // The stalled write, then one for the profiles recorded meanwhile.
+      expect(batch).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+      batch.mockRestore();
+      error.mockRestore();
+    }
+    await store.flush();
+    expect(await readSnapshot(id)).toMatchObject({
+      profileFetchedAt: 4,
+      quotaFetchedAt: 1,
+    });
   });
 
   test.each(["quota", "profile"])(
