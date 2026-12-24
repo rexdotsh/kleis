@@ -109,6 +109,7 @@ const updateAccountBodySchema = z.strictObject({
   accountId: z.string().trim().max(200).nullable().optional(),
   label: z.string().trim().max(160).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+  autoUseResets: z.boolean().optional(),
 });
 
 const codexThreadUsageBodySchema = z.strictObject({
@@ -184,6 +185,7 @@ const toAdminAccountView = (account: ProviderAccountRecord) => ({
   accountId: account.accountId,
   isPrimary: account.isPrimary,
   enabled: account.enabled,
+  autoUseResets: account.autoUseResets,
   metadata: account.metadata,
   expiresAt: account.expiresAt,
   lastRefreshAt: account.lastRefreshAt,
@@ -429,6 +431,7 @@ export const adminAccountsRoutes = new Hono()
         label,
         accountId,
         metadata,
+        autoUseResets: body.autoUseResets ?? existing.autoUseResets,
         now: Date.now(),
       });
 

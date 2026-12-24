@@ -423,6 +423,30 @@ async function useResetAction(request, accountId) {
   }
 }
 
+async function toggleAutoResetsAction(request, id) {
+  const account = accountById(id);
+  if (!account) return;
+  const autoUseResets = !account.autoUseResets;
+  if (autoUseResets) {
+    const early =
+      account.provider === "claude"
+        ? "or in the last 2 hours before one expires"
+        : "or one expires within 2 hours while any limit is full";
+    const confirmed = await request.confirm(
+      `Use resets on ${accountName(account)} automatically?`,
+      `Kleis uses a saved reset by itself when the weekly limit is full with over 6 hours left, ${early}. At most one an hour.`,
+      "Turn on"
+    );
+    if (!confirmed) return;
+  }
+  await request(`/admin/accounts/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ autoUseResets }),
+  });
+  account.autoUseResets = autoUseResets;
+  renderAccounts();
+}
+
 function startEditAccount(id) {
   if (!accountById(id)) {
     toast("Account was not found", "error");
@@ -538,6 +562,7 @@ const revokeConnectLink = mutation(
   revokeConnectLinkAction
 );
 const useReset = mutation("use-reset", useResetAction);
+const toggleAutoResets = mutation("toggle-auto-resets", toggleAutoResetsAction);
 const saveAccountEdits = mutation(
   "save-account",
   saveAccountEditsAction,
@@ -564,6 +589,7 @@ export {
   createConnectLink,
   revokeConnectLink,
   useReset,
+  toggleAutoResets,
   saveAccountEdits,
   importAccount,
 };

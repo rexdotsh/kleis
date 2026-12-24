@@ -24,6 +24,10 @@ export const providerAccounts = sqliteTable(
       .notNull()
       .default(false),
     enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    // Whether Kleis may use the account's saved limit resets by itself.
+    autoUseResets: integer("auto_use_resets", { mode: "boolean" })
+      .notNull()
+      .default(false),
     accessToken: text("access_token").notNull(),
     refreshToken: text("refresh_token"),
     refreshLockToken: text("refresh_lock_token"),
@@ -56,6 +60,9 @@ export const providerAccounts = sqliteTable(
     index("provider_accounts_provider_idx").on(table.provider),
     index("provider_accounts_enabled_idx").on(table.provider, table.enabled),
     index("provider_accounts_primary_idx").on(table.provider, table.isPrimary),
+    index("provider_accounts_auto_resets_idx")
+      .on(table.enabled)
+      .where(sql`${table.autoUseResets} = 1`),
     uniqueIndex("provider_accounts_primary_unique")
       .on(table.provider)
       .where(sql`${table.isPrimary} = 1`),
@@ -334,6 +341,10 @@ export const resetSpends = sqliteTable(
     updatedAt: integer("updated_at", { mode: "number" }).notNull(),
   },
   (table) => [
+    index("reset_spends_account_idx").on(
+      table.providerAccountId,
+      table.updatedAt
+    ),
     uniqueIndex("reset_spends_pending_unique")
       .on(table.providerAccountId)
       .where(sql`${table.status} = 'pending'`),

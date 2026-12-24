@@ -8,6 +8,7 @@ import {
   shareReauthLink,
   setPrimary,
   startEditAccount,
+  toggleAutoResets,
   useReset,
 } from "./app-accounts.js";
 import { renderAccounts } from "./app-accounts-render.js";
@@ -75,6 +76,7 @@ const accountActions = {
     renderAccounts();
   },
   "use-reset": (id) => useReset(id),
+  "toggle-auto-resets": (id) => toggleAutoResets(id),
   "delete-account": (id) => deleteAccount(id),
   "show-keys": (id) => showKeysOf(id),
   "toggle-free-tier": (_id, button) => toggleFreeTier(button),

@@ -25,6 +25,7 @@ import {
   restoreProviderAccountSnapshots,
   warmProviderAccountQuotas,
 } from "./domain/providers/provider-account-tracking";
+import { scheduleAutoResets } from "./domain/providers/auto-resets";
 import { scheduleProviderAccountRefresh } from "./domain/providers/scheduled-refresh";
 import { gracefulShutdown } from "./http/graceful-shutdown";
 import { resolveRequestIdleTimeout } from "./http/utils/request-timeout";
@@ -63,12 +64,14 @@ const accountSnapshots = createAccountSnapshotStore(db);
 const restoredAccounts = restoreProviderAccountSnapshots(db, accountSnapshots);
 const stopProviderAccountRefresh = scheduleProviderAccountRefresh(db);
 const stopUsageRollups = scheduleUsageRollups(db);
+const stopAutoResets = scheduleAutoResets(db);
 
 gracefulShutdown.beforeExit(flushProxyUsage);
 gracefulShutdown.beforeExit(accountSnapshots.flush);
 gracefulShutdown.beforeExit(flushProxyFailureLogs);
 gracefulShutdown.beforeExit(stopProviderAccountRefresh);
 gracefulShutdown.beforeExit(stopUsageRollups);
+gracefulShutdown.beforeExit(stopAutoResets);
 gracefulShutdown.install();
 
 setTimeout(() => {

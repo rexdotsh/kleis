@@ -99,6 +99,7 @@ function expiringReset(account) {
   const next = knownExpiries(resets).find(({ at }) => at === nextEndsAt);
   if (!next || next.at - Date.now() > EXPIRING_SOON_MS) return null;
   const usable = canUseReset(account);
+  if (usable && account.autoUseResets) return null;
   if (!usable && resets.unavailable !== "requires_limit") return null;
   return {
     usable,
@@ -125,7 +126,7 @@ function resetsLineHtml(account) {
   const { resets } = account;
   if (!resets) return "";
   const note = unavailableNote(resets);
-  if (!(resets.saved || note)) return "";
+  const auto = Boolean(account.autoUseResets);
   const cleared = clearedWindows(account).map((window) => window.label);
   const details = [
     resets.saved > 0 && cleared.length && `clears ${cleared.join(" + ")}`,
@@ -139,12 +140,13 @@ function resetsLineHtml(account) {
     action = `<a class="link small" href="${CLAUDE_USAGE_URL}" target="_blank" rel="noopener">Open Claude settings</a>`;
   }
   return `<div class="resets"><span class="fact-label">Saved resets</span><span class="resets-copy">${[
-    resets.saved > 0 &&
-      `<span class="resets-value">${resets.saved} left</span>`,
+    `<span class="resets-value">${resets.saved || "None"} left</span>`,
     ...details.map(escapeHtml),
   ]
     .filter(Boolean)
-    .join(" \u00b7 ")}</span>${action}</div>`;
+    .join(
+      " \u00b7 "
+    )}</span><span class="auto-reset"><button class="switch" type="button" role="switch" aria-checked="${auto}" aria-label="Use resets automatically" data-action="toggle-auto-resets" data-account-id="${account.id}" ${mutationAttributes("toggle-auto-resets", account.id)}></button>Use automatically</span>${action}</div>`;
 }
 
 // Whether using a reset now beats waiting. `warn` marks a poor trade.

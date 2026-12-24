@@ -69,6 +69,23 @@ export const listProviderAccounts = async (
 ): Promise<ProviderAccountRecord[]> =>
   (await selectProviderAccounts(database)).map(toProviderAccountRecord);
 
+// Checked every minute; the literal condition lets SQLite use the index that
+// holds only these accounts.
+export const listAutoResetAccounts = async (
+  database: Database
+): Promise<ProviderAccountRecord[]> =>
+  (
+    await database
+      .select()
+      .from(providerAccounts)
+      .where(
+        and(
+          sql`${providerAccounts.autoUseResets} = 1`,
+          eq(providerAccounts.enabled, true)
+        )
+      )
+  ).map(toProviderAccountRecord);
+
 export const listConfiguredProviders = async (
   database: Database
 ): Promise<Provider[]> => {
@@ -893,6 +910,7 @@ export const updateProviderAccountProfile = withInvalidation(
       label: string | null;
       accountId: string | null;
       metadata: ProviderAccountMetadata | null;
+      autoUseResets: boolean;
       now: number;
     }
   ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
@@ -903,6 +921,7 @@ export const updateProviderAccountProfile = withInvalidation(
           label: input.label,
           accountId: input.accountId,
           metadataJson: serializeProviderAccountMetadata(input.metadata),
+          autoUseResets: input.autoUseResets,
           updatedAt: input.now,
         })
         .where(eq(providerAccounts.id, id));

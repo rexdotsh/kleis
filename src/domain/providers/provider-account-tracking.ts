@@ -25,6 +25,7 @@ import {
   fetchClaudeSubscriptionUsage,
 } from "../../providers/account-tracking/claude";
 import {
+  type ClaudeResetLimitType,
   type ClaudeResetLimitUsage,
   type ClaudeResetStatus,
   claudeResetLimitTypes,
@@ -1103,13 +1104,27 @@ export const peekClaudeResetCredits = (
   return credits?.credential === credentialBinding(account) ? credits : null;
 };
 
-// Current use of each limit a reset could refill, from the latest polled and
-// live limits. A window whose reset time has passed counts as unused.
-export const claudeResetLimitUsage = (
+type ResetLimit = { percent: number; resetsAt: number | null };
+
+// A window whose reset time has passed counts as unused.
+const toResetLimit = (
+  percent: number | null | undefined,
+  resetsAt: number | null,
+  now: number
+): ResetLimit | null => {
+  const used = resetsAt !== null && resetsAt <= now ? 0 : percent;
+  return typeof used === "number" && Number.isFinite(used) && used >= 0
+    ? { percent: Math.min(100, used), resetsAt }
+    : null;
+};
+
+// Each Claude limit a reset could refill, from the latest polled and live
+// limits.
+const claudeResetLimits = (
   account: TrackingAccount,
   credits: ClaudeResetCredits,
   now: number
-): ClaudeResetLimitUsage => {
+): Map<ClaudeResetLimitType, ResetLimit> => {
   const entry = cache.get(quotaKey(account));
   const data =
     entry &&
@@ -1125,15 +1140,58 @@ export const claudeResetLimitUsage = (
     five_hour: usage?.fiveHour,
     seven_day: usage?.sevenDay,
   };
-  const used: ClaudeResetLimitUsage = {};
+  const limits = new Map<ClaudeResetLimitType, ResetLimit>();
   for (const type of claudeResetLimitTypes) {
     const window = windows[type];
-    const reset = toResetTimestamp(window?.resetsAt);
-    const percent = reset !== null && reset <= now ? 0 : window?.utilization;
-    if (typeof percent === "number" && Number.isFinite(percent) && percent >= 0)
-      used[type] = Math.min(100, percent);
+    const limit = toResetLimit(
+      window?.utilization,
+      toResetTimestamp(window?.resetsAt),
+      now
+    );
+    if (limit) limits.set(type, limit);
   }
-  return used;
+  return limits;
+};
+
+export const claudeResetLimitUsage = (
+  account: TrackingAccount,
+  credits: ClaudeResetCredits,
+  now: number
+): ClaudeResetLimitUsage =>
+  Object.fromEntries(
+    [...claudeResetLimits(account, credits, now)].map(([type, limit]) => [
+      type,
+      limit.percent,
+    ])
+  );
+
+// The account-wide limits a reset clears. Limits on a single model are left
+// out: the account still works while one is full.
+export const limitsClearedBy = (
+  account: TrackingAccount,
+  clears: readonly string[],
+  now: number
+): ResetLimit[] => {
+  if (account.provider === "claude") {
+    const credits = peekClaudeResetCredits(account);
+    if (!credits) return [];
+    const limits = claudeResetLimits(account, credits, now);
+    return (["five_hour", "seven_day"] as const)
+      .filter((type) => clears.includes(type))
+      .map((type) => limits.get(type))
+      .filter((limit) => limit !== undefined);
+  }
+  const data = cache.get(quotaKey(account))?.quota.data;
+  const status = data?.provider === "codex" ? data.status : null;
+  return Object.entries({
+    primary: status?.primaryWindow,
+    secondary: status?.secondaryWindow,
+  })
+    .filter(([name]) => clears.includes(name))
+    .map(([, window]) =>
+      toResetLimit(window?.usedPercent, toResetTimestamp(window?.resetAt), now)
+    )
+    .filter((limit) => limit !== null);
 };
 
 // A spend invalidates reset credits and earlier reads without moving the next

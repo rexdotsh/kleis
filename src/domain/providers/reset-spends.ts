@@ -35,6 +35,9 @@ import {
 
 // Resets are only offered, or refused, on reads this recent.
 const READ_MAX_AGE_MS = 10 * 60_000;
+// Any spend on the account within this time, by hand or by any process, holds
+// back an automatic one.
+const AUTOMATIC_SPACING_MS = 60 * 60_000;
 
 export class ResetSpendConflict extends Error {
   constructor(message: string) {
@@ -196,10 +199,17 @@ export const describeCodexResets = (account: ProviderAccountRecord) => {
   };
 };
 
+// The spend record refuses a spend when another settled after this time.
+const spentSince = (observedAt: number, automatic: boolean): number =>
+  automatic
+    ? Math.min(observedAt, Date.now() - AUTOMATIC_SPACING_MS)
+    : observedAt;
+
 const redeemCodexResetCredit = async (
   database: Database,
   account: TrackingAccount,
-  creditId: string
+  creditId: string,
+  automatic: boolean
 ) => {
   const credits = peekCodexResetCredits(account);
   if (!credits) throw conflict("stale");
@@ -217,7 +227,7 @@ const redeemCodexResetCredit = async (
     database,
     account,
     creditId,
-    credits.observedAt ?? 0,
+    spentSince(credits.observedAt ?? 0, automatic),
     (redeemRequestId) =>
       retryAfter401(database, account, (current) =>
         consumeCodexResetCredit({
@@ -242,11 +252,12 @@ const redeemCodexResetCredit = async (
 
 const claudeSummary = (
   account: TrackingAccount,
-  now = Date.now()
+  now = Date.now(),
+  maxAgeMs = READ_MAX_AGE_MS
 ): ClaudeResetSummary | "checking" | null => {
   const credits = peekClaudeResetCredits(account);
   if (!credits) return null;
-  if (credits.observedAt < now - READ_MAX_AGE_MS) return "checking";
+  if (credits.observedAt < now - maxAgeMs) return "checking";
   return summarizeClaudeResets(
     credits.status,
     claudeResetLimitUsage(account, credits, now),
@@ -285,10 +296,21 @@ const UNCONFIRMED_REASONS = new Set([
 const isConfirmed = ({ result, reason }: ClaudeResetClaimResult): boolean =>
   result !== "unavailable" && !UNCONFIRMED_REASONS.has(reason ?? "");
 
+// The reset an automatic spend would use. Claude is only polled while someone
+// looks at the admin, so its last known resets count however old they are:
+// Claude refuses one that is gone, and the spend record knows of Kleis's own.
+export const offeredReset = (account: TrackingAccount, now: number) => {
+  if (account.provider === "codex")
+    return describeCodexResets(account)?.offer ?? null;
+  const summary = claudeSummary(account, now, Number.POSITIVE_INFINITY);
+  return summary === "checking" ? null : (summary?.offer ?? null);
+};
+
 const claimClaudeReset = async (
   database: Database,
   account: TrackingAccount,
-  grantId: string
+  grantId: string,
+  automatic: boolean
 ) => {
   const organizationUuid =
     account.metadata?.provider === "claude"
@@ -300,14 +322,15 @@ const claimClaudeReset = async (
     );
   }
   const credits = peekClaudeResetCredits(account);
-  const summary = claudeSummary(account);
-  if (!credits || summary === "checking") throw conflict("stale");
-  if (summary?.offer?.grantId !== grantId) throw conflict("not_current");
+  if (!credits || (!automatic && claudeSummary(account) === "checking"))
+    throw conflict("stale");
+  if (offeredReset(account, Date.now())?.grantId !== grantId)
+    throw conflict("not_current");
   const claim = await spendReset(
     database,
     account,
     grantId,
-    credits.observedAt,
+    spentSince(credits.observedAt, automatic),
     (requestId) =>
       retryAfter401(database, account, (current) =>
         claimClaudeResetCredit({
@@ -355,7 +378,8 @@ const claudeOutcomes: Record<ClaudeResetClaimResult["result"], ResetOutcome> = {
 export const spendSavedReset = async (
   database: Database,
   providerAccountId: string,
-  resetId: string
+  resetId: string,
+  { automatic = false } = {}
 ) => {
   const stored = await findProviderAccountById(database, providerAccountId);
   const account =
@@ -364,14 +388,19 @@ export const spendSavedReset = async (
       : null;
   if (!account) return null;
   if (account.provider === "codex") {
-    const result = await redeemCodexResetCredit(database, account, resetId);
+    const result = await redeemCodexResetCredit(
+      database,
+      account,
+      resetId,
+      automatic
+    );
     return {
       outcome: codexOutcomes[result.code] ?? "unconfirmed",
       resetsLeft: describeCodexResets(account)?.saved ?? null,
       result,
     };
   }
-  const result = await claimClaudeReset(database, account, resetId);
+  const result = await claimClaudeReset(database, account, resetId, automatic);
   return {
     outcome: isConfirmed(result)
       ? claudeOutcomes[result.result]
