@@ -7,6 +7,7 @@ const clock = new Intl.DateTimeFormat("en-US", {
   minute: "2-digit",
 });
 const day = new Intl.DateTimeFormat("en-US", { weekday: "short" });
+const localTime = (at) => `${shortDate(at)} · ${clock.format(at)}`;
 const percent = (value) => `${Math.round(value * 10) / 10}%`;
 
 export async function loadCapacity() {
@@ -48,13 +49,16 @@ export function renderCapacity() {
 }
 
 function drawCard(card, pool, data) {
-  const { provider, enabled, families } = pool;
+  const { provider, enabled, families, needsSignIn } = pool;
   const chosen = state.capacityFamilies.get(provider) ?? "All models";
   const family = families.find((f) => f.name === chosen) ?? families[0];
-  const count = family?.accounts.length ?? enabled;
-  const title = `${providerName(provider)} <span class="muted">· ${count < enabled ? `${count} of ` : ""}${enabled} account${enabled === 1 ? "" : "s"}</span>`;
+  const count = family?.accounts.length ?? 0;
+  const warning = needsSignIn
+    ? ` <span class="warn">· ${needsSignIn} ${needsSignIn === 1 ? "needs" : "need"} sign-in</span>`
+    : "";
+  const title = `${providerName(provider)} <span class="muted">· ${count < enabled ? `${count} of ` : ""}${enabled} account${enabled === 1 ? "" : "s"}</span>${warning}`;
   if (!family) {
-    card.innerHTML = `<h3>${title}</h3><p class="muted">Waiting for weekly limits.</p>`;
+    card.innerHTML = `<h3>${title}</h3><p class="muted">${needsSignIn === enabled ? "Sign in to see weekly capacity." : "Waiting for weekly limits."}</p>`;
     return;
   }
   const buttons = families
@@ -97,10 +101,12 @@ function drawPlot(plot, family, { since, now, until }, provider) {
   const fill = `capacity-${provider}`;
   const summary =
     emptyAt !== null
-      ? `Empty ${clock.format(emptyAt)}`
-      : burn === null
-        ? "Gathering history"
-        : `Lasts past ${shortDate(until)}`;
+      ? `Empty ${localTime(emptyAt)}`
+      : family.stale
+        ? "No recent readings"
+        : burn === null
+          ? "Gathering history"
+          : `Lasts past ${shortDate(until)}`;
   let grid = "";
   for (const value of [0, max / 2, max]) {
     grid += `<line x2="${right}" y1="${y(value)}" y2="${y(value)}"/><text x="${width}" y="${y(value) + 4}" text-anchor="end">${value}%</text>`;
@@ -111,8 +117,8 @@ function drawPlot(plot, family, { since, now, until }, provider) {
   while (date.getTime() < until) {
     const tx = x(date.getTime());
     if (tx >= 0 && tx < right - 8 && tx - lastLabel >= 55) {
-      grid += `<text x="${Math.max(20, tx)}" y="${bottom + 20}" text-anchor="middle">${day.format(date)} ${date.getDate()}</text>`;
-      lastLabel = tx;
+      lastLabel = Math.max(20, tx);
+      grid += `<text x="${lastLabel}" y="${bottom + 20}" text-anchor="middle">${day.format(date)} ${date.getDate()}</text>`;
     }
     date.setDate(date.getDate() + 1);
   }
@@ -122,7 +128,7 @@ function drawPlot(plot, family, { since, now, until }, provider) {
       : `
     <line class="empty-guide" x1="${x(emptyAt)}" x2="${x(emptyAt)}" y1="18" y2="${bottom}"/>
     <circle class="empty-point" cx="${x(emptyAt)}" cy="${bottom}" r="3.5"/>
-    <text class="empty-time" x="${Math.min(right - 60, Math.max(x(now) + 80, x(emptyAt)))}" y="13" text-anchor="middle">${summary}</text>`;
+    <text class="empty-time" x="${Math.min(width - 93, Math.max(x(now) + 112, x(emptyAt)))}" y="13" text-anchor="middle">${summary}</text>`;
   const past = path(history);
   plot.innerHTML = `<svg class="plot-svg" width="${width}" height="${bottom + 24}" role="img" aria-label="${escapeHtml(family.name)} weekly capacity. ${summary}">
     <defs><linearGradient id="${fill}" x2="0" y2="1"><stop stop-color="var(--accent)" stop-opacity=".23"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".02"/></linearGradient></defs>
@@ -154,7 +160,7 @@ function drawPlot(plot, family, { since, now, until }, provider) {
     hover.setAttribute("visibility", "visible");
     hover.setAttribute("transform", `translate(${left} 0)`);
     hover.querySelector("circle").setAttribute("cy", y(value));
-    tip.textContent = `${shortDate(at)} · ${clock.format(at)} · ${percent(value)}${at > now ? " projected" : ""}`;
+    tip.textContent = `${localTime(at)} · ${percent(value)}${at > now ? " projected" : ""}`;
     tip.hidden = false;
     tip.style.left = `${Math.max(0, Math.min(width - tip.offsetWidth, left - tip.offsetWidth / 2))}px`;
   }
