@@ -31,7 +31,9 @@ import {
   isRateLimited,
   isRateLimitedWithData,
   kbd,
-  limitSeverity,
+  windowSeverity,
+  decidingWindow,
+  elapsedPercent,
   longDate,
   needsReauthorization,
   providerName,
@@ -59,26 +61,28 @@ import {
 import { renderAttention, usageSlotHtml } from "./app-usage-render.js";
 import { canUseReset, resetTagHtml, resetsLineHtml } from "./app-resets.js";
 
-// Rows show the main windows (5h, 7d); model-specific windows stay in the
-// expanded row.
-const mainWindows = (account) =>
-  accountWindows(account)
-    .filter((window) => !window.named)
-    .slice(0, 2);
+// Rows show the 5h and 7d windows, and a model's limit while it is the one in
+// the way. The rest stay in the expanded row.
+function rowWindows(account) {
+  const main = accountWindows(account).filter((window) => !window.named);
+  const deciding = decidingWindow(account);
+  return deciding?.named ? [...main, deciding] : main;
+}
 
-function bindingWindow(windows) {
-  let binding = null;
-  for (const window of windows) {
-    if (!Number.isFinite(window.resetsAt)) continue;
-    if (
-      !binding ||
-      window.percent > binding.percent ||
-      (window.percent === binding.percent && window.resetsAt > binding.resetsAt)
-    ) {
-      binding = window;
-    }
-  }
-  return binding;
+// The mark on a limit bar: where even use of the window would be by now.
+function paceMarkHtml(window) {
+  const elapsed = elapsedPercent(window);
+  return elapsed === null
+    ? ""
+    : `<b class="pace" style="left:${elapsed.toFixed(1)}%"></b>`;
+}
+
+function paceText(window) {
+  const elapsed = elapsedPercent(window);
+  if (elapsed === null || !window.percent) return "";
+  const ahead = Math.round(window.percent - elapsed);
+  if (Math.abs(ahead) < 5) return "on an even pace";
+  return `${Math.abs(ahead)}% ${ahead > 0 ? "ahead of" : "under"} an even pace`;
 }
 
 function limitMetersHtml(account, windows) {
@@ -92,13 +96,16 @@ function limitMetersHtml(account, windows) {
   }
   return windows
     .map((window) => {
-      const severity = limitSeverity(window.percent);
+      const severity = windowSeverity(window);
       const percent = Math.round(window.percent);
-      const reset =
-        window.resetsAt && window.resetsAt > Date.now()
-          ? `, resets ${untilText(window.resetsAt)}`
-          : "";
-      return `<span class="meter${severity ? ` ${severity}` : ""}" title="${escapeHtml(`${window.label} window at ${percent}%${reset}`)}"><span class="meter-label">${escapeHtml(window.label)}</span><span class="meter-bar"><i style="width:${window.percent}%"></i></span><span class="meter-pct">${percent}%</span></span>`;
+      const title = [
+        `${window.label} at ${percent}%`,
+        resetText(window),
+        paceText(window),
+      ]
+        .filter(Boolean)
+        .join(", ");
+      return `<span class="meter${severity ? ` ${severity}` : ""}${window.named ? " model" : ""}" title="${escapeHtml(title)}"><span class="meter-label">${escapeHtml(window.label)}</span><span class="meter-bar"><i style="width:${window.percent}%"></i>${paceMarkHtml(window)}</span><span class="meter-pct">${percent}%</span></span>`;
     })
     .join("");
 }
@@ -111,7 +118,7 @@ function limitSummaryText(account, windows) {
   }
   return windows
     .map((window) => {
-      const severity = limitSeverity(window.percent);
+      const severity = windowSeverity(window);
       const text = `${escapeHtml(window.label)} ${Math.round(window.percent)}%`;
       return severity ? `<span class="${severity}">${text}</span>` : text;
     })
@@ -136,10 +143,10 @@ function accountRowHtml(account, serving, grouped = false) {
   else if (tokenStatus(account.expiresAt).class === "expired")
     tokenNote = "Token expired";
   else if (hasTokenFailure(account)) tokenNote = "Reauthorize";
-  const windows = mainWindows(account);
-  const reset = bindingWindow(windows);
-  const resetSeverity = reset ? limitSeverity(reset.percent) : "";
-  const countdown = resetCountdown(reset?.resetsAt);
+  const windows = rowWindows(account);
+  const reset = decidingWindow(account);
+  const resetSeverity = reset ? windowSeverity(reset) : "";
+  const countdown = resetCountdown(reset?.resetsAt ?? undefined);
   const usage = accountUsageForId(account.id);
   const wait = state.limitsUpdating.get(account.id);
   const updating = wait && !wait.timedOut;
@@ -170,7 +177,7 @@ function accountRowHtml(account, serving, grouped = false) {
 function resetText(window) {
   if (window.resetsAt) {
     return window.resetsAt > Date.now()
-      ? `resets ${untilText(window.resetsAt)}`
+      ? `resets ${resetCountdown(window.resetsAt)}`
       : "reset, waiting for sync";
   }
   return window.percent === 0 ? "not started" : "";
@@ -188,12 +195,12 @@ function limitFacts(account) {
       ]),
     ];
   const facts = windows.map((window) => {
-    const severity = limitSeverity(window.percent);
+    const severity = windowSeverity(window);
     return fact(
       escapeHtml(window.named ? window.label : `${window.label} window`),
       `<span class="${severity}${stale}">${Math.round(window.percent)}%</span>`,
-      [escapeHtml(resetText(window))],
-      `<span class="bar${severity ? ` ${severity}` : ""}${stale}"><i style="width:${window.percent}%"></i></span>`
+      [escapeHtml(resetText(window)), paceText(window)],
+      `<span class="bar${severity ? ` ${severity}` : ""}${stale}"><i style="width:${window.percent}%"></i>${paceMarkHtml(window)}</span>`
     );
   });
   if (isRateLimitedWithData(quota))

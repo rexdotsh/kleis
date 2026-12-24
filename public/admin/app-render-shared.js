@@ -96,8 +96,6 @@ function normalizeUsage(rawUsage) {
     "rateLimitCount",
     "proxyErrorCount",
     "upstreamErrorCount",
-    "avgLatencyMs",
-    "maxLatencyMs",
     "inputTokens",
     "outputTokens",
     "reasoningTokens",
@@ -227,12 +225,21 @@ function disclosureHeadingHtml({
   return `<button class="disclosure-heading ${id}-heading${cursor === `${id}-group` ? " cursor" : ""}" type="button" data-cursor-id="${id}-group" data-action="${action}" aria-expanded="${open}" aria-controls="${id}-rows"><span class="group-name"><span class="cap">${escapeHtml(label)}</span><span class="muted small">${count}</span><span class="disclosure-chevron">${icon("chev")}</span></span>${note ? `<span class="disclosure-note">${escapeHtml(note)}</span>` : ""}</button>`;
 }
 
-function requestsCellHtml(usage) {
-  const metrics = normalizeUsage(usage);
-  const failed = failedCount(metrics);
-  const count = `<span${metrics.requestCount ? "" : ' class="muted"'}>${formatCount(metrics.requestCount)}</span>`;
-  return failed
-    ? `<span class="warn small">${formatCount(failed)} failed</span>&ensp;${count}`
+// Hitting a limit isn't an error, so the two are always counted apart.
+function failureParts(usage) {
+  const errors = errorCount(usage);
+  return [
+    usage.rateLimitCount && `${formatCount(usage.rateLimitCount)} rate-limited`,
+    errors && `${formatCount(errors)} error${errors === 1 ? "" : "s"}`,
+  ].filter(Boolean);
+}
+
+function requestsCellHtml(rawUsage) {
+  const usage = normalizeUsage(rawUsage);
+  const count = `<span${usage.requestCount ? "" : ' class="muted"'}>${formatCount(usage.requestCount)}</span>`;
+  const failures = failureParts(usage);
+  return failures.length
+    ? `<span class="warn small">${failures.join(" \u00b7 ")}</span>&ensp;${count}`
     : count;
 }
 
@@ -246,22 +253,18 @@ function fact(label, value, subs = [], extra = "") {
 
 function usageFact(rawUsage, windowMs) {
   const usage = normalizeUsage(rawUsage);
-  const failed = failedCount(usage);
   const label = `Last ${escapeHtml(usageWindowLabel(windowMs))}`;
   if (!usage.requestCount) return fact(label, "0 requests", ["no traffic"]);
-  const problems = [
-    failed && `${formatCount(failed)} failed`,
-    usage.rateLimitCount && `${formatCount(usage.rateLimitCount)} rate-limited`,
-  ].filter(Boolean);
+  const failures = failureParts(usage);
   return fact(
     label,
     `${formatCount(usage.requestCount)} request${usage.requestCount === 1 ? "" : "s"}`,
     [
-      `${successRateText(usage)} success \u00b7 ${formatCount(usage.avgLatencyMs)} ms avg`,
-      problems.length
-        ? `<span class="warn">${problems.join(" \u00b7 ")}</span>`
-        : usage.lastRequestAt &&
-          `last request ${escapeHtml(relativeTime(usage.lastRequestAt))}`,
+      failures.length
+        ? `<span class="warn">${failures.join(" \u00b7 ")}</span>`
+        : "no errors",
+      usage.lastRequestAt &&
+        `last request ${escapeHtml(relativeTime(usage.lastRequestAt))}`,
     ]
   );
 }
@@ -337,19 +340,11 @@ function showLoading(containerId) {
   }
 }
 
-function failedCount(metrics) {
-  return (
-    metrics.proxyErrorCount +
-    metrics.upstreamErrorCount +
-    metrics.unclassifiedFailureCount
-  );
-}
-
-function successRateText(metrics) {
-  if (!metrics.requestCount) return "\u2014";
-  const rate = (metrics.successCount / metrics.requestCount) * 100;
-  return rate >= 100 ? "100%" : `${(Math.floor(rate * 10) / 10).toFixed(1)}%`;
-}
+// Every failed request except the rate-limited ones.
+const errorCount = (usage) =>
+  usage.proxyErrorCount +
+  usage.upstreamErrorCount +
+  usage.unclassifiedFailureCount;
 
 const prefersMotion = () =>
   globalThis.matchMedia?.("(prefers-reduced-motion: no-preference)").matches ??
@@ -549,7 +544,7 @@ function spanLabel(seconds, fallback) {
   return hours >= 24 && hours % 24 === 0 ? `${hours / 24}d` : `${hours}h`;
 }
 
-function windowEntry(label, window, named = false, fetchedAt = null) {
+function windowEntry(label, window, { named, spanMs, fetchedAt }) {
   const percent = window?.usedPercent ?? window?.utilization;
   if (typeof percent !== "number" || !Number.isFinite(percent)) return null;
   let resetsAt = quotaTimestamp(window?.resetAt ?? window?.resetsAt);
@@ -564,6 +559,7 @@ function windowEntry(label, window, named = false, fetchedAt = null) {
   return {
     label,
     named,
+    spanMs: window.windowSeconds > 0 ? window.windowSeconds * 1000 : spanMs,
     percent: Math.max(0, Math.min(100, percent)),
     resetsAt,
   };
@@ -638,31 +634,69 @@ function accountWindows(account) {
           ]);
         })
       : claudeNamedWindows(data.subscription);
+  // Codex reports each window's length; Claude's are fixed.
+  const claude = data.provider === "claude";
+  const week = claude ? 7 * DAY_MS : null;
+  const { fetchedAt } = account.quota;
   return [
-    [spanLabel(primary?.windowSeconds, "5h"), primary, false],
-    [spanLabel(secondary?.windowSeconds, "7d"), secondary, false],
-    ...named.map(([label, window]) => [label, window, true]),
-  ]
-    .map(([label, window, named]) =>
-      windowEntry(label, window, named, account.quota.fetchedAt)
-    )
-    .filter(Boolean);
+    windowEntry(spanLabel(primary?.windowSeconds, "5h"), primary, {
+      named: false,
+      spanMs: claude ? 5 * 3_600_000 : null,
+      fetchedAt,
+    }),
+    windowEntry(spanLabel(secondary?.windowSeconds, "7d"), secondary, {
+      named: false,
+      spanMs: week,
+      fetchedAt,
+    }),
+    ...named.map(([label, window]) =>
+      windowEntry(label, window, { named: true, spanMs: week, fetchedAt })
+    ),
+  ].filter(Boolean);
 }
 
-function tightestWindow(account) {
-  let tightest = null;
-  for (const window of accountWindows(account)) {
-    if (!tightest || window.percent > tightest.percent) tightest = window;
-  }
-  return tightest;
-}
-
-const isWindowFull = (window) =>
-  window.percent >= 100 && !(window.resetsAt && window.resetsAt <= Date.now());
+const hasReset = (window) =>
+  window.resetsAt !== null && window.resetsAt <= Date.now();
+const isWindowFull = (window) => window.percent >= 100 && !hasReset(window);
 
 function limitSeverity(percent) {
   if (percent >= 100) return "err";
   return percent >= 80 ? "warn" : "";
+}
+
+// A window past its reset shows old usage until the next limits check.
+const windowSeverity = (window) =>
+  hasReset(window) ? "" : limitSeverity(window.percent);
+
+// The limit that decides when the account is usable: the last full one to
+// reset, or the fullest. Model limits only count once they are close to full,
+// and never ahead of a full limit on every model.
+function decidingWindow(account) {
+  const windows = accountWindows(account);
+  const full = windows.filter(isWindowFull);
+  const general = full.filter((window) => !window.named);
+  if (full.length) {
+    return (general.length ? general : full).reduce((last, window) =>
+      (window.resetsAt ?? Infinity) > (last.resetsAt ?? Infinity)
+        ? window
+        : last
+    );
+  }
+  return windows
+    .filter((window) => !window.named || windowSeverity(window))
+    .reduce(
+      (tightest, window) =>
+        !tightest || window.percent > tightest.percent ? window : tightest,
+      null
+    );
+}
+
+// How much of the window has passed, in percent; null when unknown.
+function elapsedPercent({ resetsAt, spanMs }) {
+  const left = resetsAt - Date.now();
+  return resetsAt && spanMs && left > 0 && left <= spanMs
+    ? (1 - left / spanMs) * 100
+    : null;
 }
 
 const REAUTHORIZE_WARNING_MS = 30 * DAY_MS;
@@ -702,11 +736,15 @@ const isRateLimitedWithData = (quota) =>
 const syncFailureText = (quota) =>
   isRateLimited(quota) ? "Rate limited" : "Sync failed";
 
+// Worst first.
+const ISSUE_GROUPS = ["broken", "blocked", "soon", "hot"];
+
 function accountIssues(account) {
   const issues = [];
   const claude = account.provider === "claude";
   if (tokenStatus(account.expiresAt).class === "expired") {
     issues.push({
+      group: "broken",
       severity: "err",
       text: claude ? "needs reauthorization" : "token expired, reauthorize",
       when: `expired ${relativeTime(account.expiresAt)}`,
@@ -716,6 +754,7 @@ function accountIssues(account) {
     account.lastRefreshStatus !== "success"
   ) {
     issues.push({
+      group: "broken",
       severity: "err",
       text: claude
         ? "needs reauthorization"
@@ -728,6 +767,7 @@ function accountIssues(account) {
   const deadline = reauthorizeDeadline(account);
   if (deadline) {
     issues.push({
+      group: "soon",
       severity: "warn",
       text: "sign-in ends soon, reauthorize",
       when: `by ${shortDate(deadline)}`,
@@ -736,31 +776,34 @@ function accountIssues(account) {
   const quota = tokenDead ? null : account.quota;
   if (quota?.errorStatus === 401 || quota?.errorStatus === 403) {
     issues.push({
+      group: "broken",
       severity: "err",
       text: `provider rejected the token (${quota.errorStatus}), reauthorize`,
       when: "",
     });
   } else if (quota?.error && !isRateLimitedWithData(quota)) {
     issues.push({
+      group: "soon",
       severity: "warn",
       text: isRateLimited(quota) ? "limits rate limited" : "limit sync failed",
       when: "",
     });
   }
-  const tightest = tightestWindow(account);
-  const severity = tightest ? limitSeverity(tightest.percent) : "";
+  const limit = decidingWindow(account);
+  const severity = limit ? windowSeverity(limit) : "";
   if (severity) {
     issues.push({
+      group: severity === "err" ? "blocked" : "hot",
       severity,
-      text: `${tightest.named ? tightest.label : `${tightest.label} window`} at ${Math.round(tightest.percent)}%`,
-      when:
-        tightest.resetsAt && tightest.resetsAt > Date.now()
-          ? `resets ${untilText(tightest.resetsAt)}`
-          : "",
+      text:
+        severity === "err"
+          ? `${limit.label} limit full`
+          : `${limit.label} at ${Math.round(limit.percent)}%`,
+      when: limit.resetsAt ? `resets ${resetCountdown(limit.resetsAt)}` : "",
     });
   }
   return issues.sort(
-    (a, b) => Number(b.severity === "err") - Number(a.severity === "err")
+    (a, b) => ISSUE_GROUPS.indexOf(a.group) - ISSUE_GROUPS.indexOf(b.group)
   );
 }
 
@@ -817,13 +860,16 @@ export {
   formFoot,
   renderPreservingForm,
   showLoading,
-  successRateText,
+  errorCount,
   renderWithMotion,
   quotaTimestamp,
   CODEX_PLAN_LABELS,
   accountWindows,
   isWindowFull,
   limitSeverity,
+  windowSeverity,
+  decidingWindow,
+  elapsedPercent,
   reauthorizeDeadline,
   needsReauthorization,
   hasTokenFailure,
