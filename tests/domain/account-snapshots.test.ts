@@ -13,14 +13,23 @@ import { drizzle } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
 
 import type { Database } from "../../src/db";
+import {
+  sampleBucket,
+  writeCapacitySamples,
+} from "../../src/db/repositories/capacity";
 import { upsertProviderAccountSnapshots } from "../../src/db/repositories/provider-account-snapshots";
-import { listProviderAccounts } from "../../src/db/repositories/provider-accounts";
+import {
+  listProviderAccounts,
+  markProviderAccountNeedsReauthorization,
+  setProviderAccountsEnabled,
+} from "../../src/db/repositories/provider-accounts";
 import {
   providerAccounts,
   providerAccountSnapshots,
 } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 import { createAccountSnapshotStore } from "../../src/domain/providers/account-snapshot-store";
+import { readCapacity } from "../../src/domain/providers/capacity";
 import {
   expireProviderAccountTracking,
   listProviderAccountQuotas,
@@ -75,6 +84,7 @@ describe("account snapshots", () => {
     provider: "claude" | "codex",
     input: {
       accountId?: string | null;
+      expiresAt?: number;
       metadata?: Record<string, unknown>;
     } = {}
   ): Promise<string> => {
@@ -86,7 +96,7 @@ describe("account snapshots", () => {
       accountId: input.accountId ?? null,
       accessToken: `${provider}-access`,
       refreshToken: `${provider}-refresh`,
-      expiresAt: now + 3 * 24 * HOUR_MS,
+      expiresAt: input.expiresAt ?? now + 3 * 24 * HOUR_MS,
       metadataJson: input.metadata ? JSON.stringify(input.metadata) : null,
       createdAt: now,
       updatedAt: now,
@@ -116,6 +126,215 @@ describe("account snapshots", () => {
     setSystemTime();
     setAccountSnapshotStore(null);
     client.close();
+  });
+
+  test("samples weekly limits once per half hour across restarts and expires old history", async () => {
+    const start = Date.UTC(2026, 8, 1);
+    setSystemTime(start);
+    const id = await insertAccount("claude");
+    const [account] = await accountsById(id);
+    if (!account) throw new Error("Missing test account");
+    const record = async (minutes: number, used: number) => {
+      setSystemTime(start + minutes * 60_000);
+      const store = createAccountSnapshotStore(database);
+      setAccountSnapshotStore(store);
+      recordProviderAccountLiveLimits(account, {
+        provider: "claude",
+        windows: {
+          five_hour: { utilization: 96 },
+          seven_day: { utilization: used },
+          seven_day_overage_included: { utilization: 3 },
+        },
+      });
+      await store.flush();
+    };
+    await record(1, 20);
+    await record(8, 21);
+    await record(33, 23);
+    const rows = await database
+      .select()
+      .from(schema.capacitySamples)
+      .orderBy(schema.capacitySamples.observedAt);
+    expect(rows.map((row) => row.windows.map((w) => w.used))).toEqual([
+      [20, 3],
+      [23, 3],
+    ]);
+    await record(30 * 24 * 60 + 32, 42);
+    expect(
+      (await database.select().from(schema.capacitySamples))
+        .map((row) => row.observedAt)
+        .sort()
+    ).toEqual([start + 33 * 60_000, Date.now()]);
+  });
+
+  const restoreQuota = async (id: string, now: number, data: object) => {
+    await upsertProviderAccountSnapshots(database, [
+      {
+        providerAccountId: id,
+        accountIdentity: "",
+        updatedAt: now,
+        quota: {
+          json: JSON.stringify(data),
+          fetchedAt: now,
+          error: null,
+          errorStatus: null,
+        },
+      },
+    ]);
+    await restoreProviderAccountSnapshots(
+      database,
+      createAccountSnapshotStore(database)
+    );
+  };
+
+  test("capacity carries an idle account's last pre-window balance through a busy account's history", async () => {
+    const now = Date.UTC(2026, 11, 20);
+    setSystemTime(now);
+    const busy = await insertAccount("claude");
+    const idle = await insertAccount("claude");
+    const sample = (
+      providerAccountId: string,
+      hoursAgo: number,
+      used: number
+    ) => {
+      const observedAt = now - hoursAgo * HOUR_MS;
+      return {
+        providerAccountId,
+        accountIdentity: "",
+        observedAt,
+        bucketStart: sampleBucket(observedAt),
+        windows: [{ family: "All models", used, reset: null }],
+      };
+    };
+    await writeCapacitySamples(
+      database,
+      [
+        sample(busy, 72, 20),
+        sample(busy, 12, 40),
+        sample(idle, 120, 10),
+        sample(idle, 96, 25),
+      ],
+      null
+    );
+    for (const [id, utilization] of [
+      [busy, 60],
+      [idle, 30],
+    ] as const) {
+      await restoreQuota(id, now, {
+        provider: "claude",
+        subscription: { sevenDay: { utilization } },
+      });
+    }
+    const pool = (await readCapacity(database, now)).pools[0]?.families[0];
+    expect(pool?.history).toEqual([
+      { at: now - 72 * HOUR_MS, remaining: 155 },
+      { at: now - 12 * HOUR_MS, remaining: 135 },
+      { at: now, remaining: 110 },
+    ]);
+  });
+
+  test("Claude capacity drops expired sign-ins even with warm history", async () => {
+    const now = Date.now();
+    const expired = await insertAccount("claude", { expiresAt: now + 60_000 });
+    const healthy = await insertAccount("claude");
+    for (const [id, utilization] of [
+      [expired, 10],
+      [healthy, 60],
+    ] as const) {
+      await restoreQuota(id, now, {
+        provider: "claude",
+        subscription: { sevenDay: { utilization } },
+      });
+    }
+    expect(
+      (await readCapacity(database, now)).pools[0]?.families[0]?.remaining
+    ).toBe(130);
+    const pool = (await readCapacity(database, now + 60_000)).pools[0];
+    expect(pool?.families[0]?.remaining).toBe(40);
+    expect(pool?.needsSignIn).toBe(1);
+  });
+
+  test("Codex capacity keeps refreshable accounts until reauthorization is required", async () => {
+    const now = Date.now();
+    const id = await insertAccount("codex", { expiresAt: now - 1 });
+    await restoreQuota(id, now, {
+      provider: "codex",
+      status: { secondaryWindow: { usedPercent: 15 } },
+    });
+    expect(
+      (await readCapacity(database, now)).pools[0]?.families[0]?.remaining
+    ).toBe(85);
+    await markProviderAccountNeedsReauthorization(
+      database,
+      id,
+      "codex-access",
+      now
+    );
+    const pool = (await readCapacity(database, now)).pools[0];
+    expect(pool?.families).toBeEmpty();
+    expect(pool?.needsSignIn).toBe(1);
+  });
+
+  test("capacity uses live readings between samples, without contacting providers or pooling duplicate limits", async () => {
+    const id = await insertAccount("claude");
+    const [account] = await accountsById(id);
+    if (!account) throw new Error("Missing test account");
+    const now = Date.now();
+    const upstream = spyOn(globalThis, "fetch").mockRejectedValue(
+      new Error("Unexpected upstream request")
+    );
+    await restoreQuota(id, now, {
+      provider: "claude",
+      subscription: {
+        sevenDay: { utilization: 50 },
+        modelWindows: { seven_day_overage_included: { utilization: 12 } },
+        limits: [
+          {
+            kind: "weekly_scoped",
+            modelDisplayName: "Fable",
+            percent: 98,
+            resetsAt: new Date(now - HOUR_MS).toISOString(),
+          },
+        ],
+      },
+    });
+    setAccountSnapshotStore(null);
+    const initial = await readCapacity(database, now);
+    expect(initial.pools[0]?.families.map((f) => f.remaining)).toEqual([
+      50, 88,
+    ]);
+    recordProviderAccountLiveLimits(account, {
+      provider: "claude",
+      windows: { seven_day: { utilization: 55 } },
+    });
+    const refreshed = await readCapacity(database, Date.now());
+    expect(refreshed.pools[0]?.families.map((f) => f.remaining)).toEqual([
+      45, 88,
+    ]);
+    expect(upstream).not.toHaveBeenCalled();
+    upstream.mockRestore();
+  });
+
+  test("Codex capacity separates weekly feature limits and drops disabled accounts from cached history", async () => {
+    const id = await insertAccount("codex");
+    const now = Date.now();
+    const status = {
+      primaryWindow: { usedPercent: 90, windowSeconds: 18_000 },
+      secondaryWindow: { usedPercent: 15, windowSeconds: 604_800 },
+      additionalRateLimits: [
+        {
+          limitName: "Spark",
+          primaryWindow: { usedPercent: 70, windowSeconds: 604_800 },
+        },
+      ],
+    };
+    await restoreQuota(id, now, { provider: "codex", status });
+    const initial = await readCapacity(database, now);
+    expect(initial.pools[0]?.families.map((f) => f.remaining)).toEqual([
+      85, 30,
+    ]);
+    await setProviderAccountsEnabled(database, "codex", false, now);
+    expect((await readCapacity(database, now)).pools).toBeEmpty();
   });
 
   test("writes a quota at most every five minutes unless the plan changes or a window resets", async () => {

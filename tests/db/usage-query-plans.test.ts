@@ -16,6 +16,7 @@ import {
   repairQuarterHours,
 } from "../../src/db/repositories/usage-rollups";
 import * as schema from "../../src/db/schema";
+import { readCapacity } from "../../src/domain/providers/capacity";
 
 const NOW = Date.UTC(2026, 9, 14, 15, 30);
 const DAY_MS = 86_400_000;
@@ -65,7 +66,10 @@ describe("usage views read only their time range", () => {
     client.close();
   });
 
-  const usagePlans = async (read: (database: Database) => Promise<unknown>) => {
+  const usagePlans = async (
+    read: (database: Database) => Promise<unknown>,
+    tables = USAGE_TABLE
+  ) => {
     statements.length = 0;
     await read(database);
     const plans: string[] = [];
@@ -76,7 +80,7 @@ describe("usage views read only their time range", () => {
       });
       plans.push(...plan.rows.map((row) => String(row.detail)));
     }
-    return plans.filter((detail) => USAGE_TABLE.test(detail));
+    return plans.filter((detail) => tables.test(detail));
   };
 
   const expectTimeRanges = (plans: string[]) => {
@@ -110,6 +114,22 @@ describe("usage views read only their time range", () => {
         ],
         set: { rolledUpAmount: 0 },
       });
+
+  test("capacity reads only enabled accounts and their sampled time range", async () => {
+    const plans = await usagePlans(
+      (db) => readCapacity(db, NOW),
+      /capacity_samples|provider_accounts/u
+    );
+    expect(plans.filter((plan) => plan.startsWith("SCAN"))).toBeEmpty();
+    expect(plans.join()).toMatch(
+      /SEARCH capacity_samples .*provider_account_id=\?.*account_identity=\?.*bucket_start>\?.*bucket_start<\?/u
+    );
+    expect(plans).toContainEqual(
+      expect.stringMatching(
+        /SEARCH capacity_samples .*provider_account_id=\? AND account_identity=\? AND bucket_start<\?/u
+      )
+    );
+  });
 
   test.each(Object.entries(views))("%s", async (_name, read) => {
     await addMissingMinute();

@@ -63,6 +63,7 @@ const JAVASCRIPT_FILES = [
   "app-account-visibility.js",
   "app-accounts.js",
   "app-accounts-render.js",
+  "app-capacity.js",
   "app-claude-resets.js",
   "app-codex-resets.js",
   "app-core.js",

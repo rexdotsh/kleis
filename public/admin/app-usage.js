@@ -8,6 +8,7 @@ import {
   api,
   escapeHtml,
   prefetchTimers,
+  runAction,
   state,
   syncDashboardWindowButtons,
   toast,
@@ -23,6 +24,7 @@ import {
   renderDashboard,
   renderUsageSlot,
 } from "./app-usage-render.js";
+import { loadCapacity } from "./app-capacity.js";
 
 /* Daily tokens chart inside expanded Claude accounts */
 
@@ -187,6 +189,7 @@ function renderOverviewWhenReady() {
   if (!state.accountsLoaded || state.dashboardLoading) return;
   if (!(state.dashboardData || state.dashboardError)) return;
   renderDashboard(state.dashboardData || {});
+  runAction(loadCapacity());
   if (state.dashboardError) {
     const plot = $("#dash-content").querySelector(".plot");
     if (plot)

@@ -58,6 +58,8 @@ const sessionState = () => ({
   sharedConnectLinks: new Map(),
   dashboardWindowMs: DEFAULT_KEY_USAGE_WINDOW_MS,
   dashboardData: null,
+  capacity: null,
+  capacityFamilies: new Map(),
   dashboardError: null,
   dashboardLoading: false,
 });
