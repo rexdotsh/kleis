@@ -98,6 +98,25 @@ export const getDashboardUsage = async (
       .map((rows) => ({ apiKeyId: rows[0].apiKeyId, ...sumUsage(rows) }))
       .sort(byRequestsThenRecency)
       .slice(0, DASHBOARD_BREAKDOWN_LIMIT),
+    // Every key and account with failed requests, worst first, including keys
+    // too quiet for byKey.
+    failures: groupUsageBy(groups, (row) => [
+      row.apiKeyId,
+      row.providerAccountId,
+    ])
+      .map((rows) => ({
+        apiKeyId: rows[0].apiKeyId,
+        providerAccountId: rows[0].providerAccountId,
+        ...sumUsage(rows),
+      }))
+      .filter((row) => row.requestCount > row.successCount)
+      .sort(
+        (left, right) =>
+          right.requestCount -
+          right.successCount -
+          (left.requestCount - left.successCount)
+      )
+      .slice(0, DASHBOARD_BREAKDOWN_LIMIT),
     buckets: bucketRows.map((row) => ({
       bucketStart: toNonNegativeInteger(row.bucketStart),
       ...countUsage([row]),
