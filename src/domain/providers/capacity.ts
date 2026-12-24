@@ -3,7 +3,7 @@ import {
   HISTORY_MS,
   readCapacityHistory,
 } from "../../db/repositories/capacity";
-import { providers, type WeeklyWindow } from "../../db/schema";
+import { providers } from "../../db/schema";
 import { weeklyWindows } from "./account-limits";
 import { forecastCapacity, type Reading } from "./capacity-forecast";
 import {
@@ -12,7 +12,6 @@ import {
 } from "./provider-account-tracking";
 
 const DAY = 86_400_000;
-type Sample = { at: number; windows: WeeklyWindow[] };
 
 export const readCapacity = async (database: Database, now: number) => {
   await providerAccountSnapshotsRestored();
@@ -21,23 +20,20 @@ export const readCapacity = async (database: Database, now: number) => {
   const until = now + 8 * DAY;
   const pools = [];
   for (const provider of providers) {
-    const accounts = new Map<
-      string,
-      { accountId: string | null; samples: Sample[] }
-    >();
-    for (const row of rows) {
-      if (row.provider !== provider) continue;
-      const account = accounts.get(row.id) ?? {
-        accountId: row.accountId,
-        samples: [],
-      };
-      if (row.sample) account.samples.push(row.sample);
-      accounts.set(row.id, account);
-    }
-    if (!accounts.size) continue;
+    const accounts = rows.filter((row) => row.provider === provider);
+    if (!accounts.length) continue;
+    let needsSignIn = 0;
     const families = new Map<string, Map<string, Reading[]>>();
-    for (const [id, { accountId, samples }] of accounts) {
-      const quota = getCachedProviderAccountQuota({ id, accountId });
+    for (const account of accounts) {
+      if (
+        account.lastRefreshStatus === "reauthorize" ||
+        (provider === "claude" && account.expiresAt <= now)
+      ) {
+        needsSignIn++;
+        continue;
+      }
+      const { id, samples } = account;
+      const quota = getCachedProviderAccountQuota(account);
       if (!quota?.fetchedAt || quota.data.provider !== provider) continue;
       const at = Math.min(now, quota.fetchedAt);
       for (const { family, used, reset } of weeklyWindows(quota.data, at)) {
@@ -60,7 +56,8 @@ export const readCapacity = async (database: Database, now: number) => {
     }
     pools.push({
       provider,
-      enabled: accounts.size,
+      enabled: accounts.length,
+      needsSignIn,
       families: [...families].map(([name, series]) => ({
         name,
         ...forecastCapacity(series, now, since, until),

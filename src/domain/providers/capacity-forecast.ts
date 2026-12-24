@@ -68,14 +68,11 @@ export const forecastCapacity = (
 ) => {
   const events: { at: number; change: number; step: boolean }[] = [];
   const accounts: Account[] = [];
-  let historyStart = since;
   let burn: number | null = null;
   for (const [id, readings] of series) {
     const first = readings[0];
     const last = readings.at(-1);
     if (!first || !last) continue;
-    // Adding an account's first measurement to a partial pool looks like a refill.
-    historyStart = Math.max(historyStart, first.at);
     const account: Account = { id, at: last.at, remaining: 0, reset: null };
     accounts.push(account);
     const record = (at: number, remaining: number, step = false) => {
@@ -103,7 +100,11 @@ export const forecastCapacity = (
       const { reset } = reading;
       const expired = reset !== null && reset <= reading.at;
       account.reset = expired ? nextReset(reset, reading.at) : reset;
-      const change = record(reading.at, expired ? 100 : 100 - reading.used);
+      const change = record(
+        reading.at,
+        expired ? 100 : 100 - reading.used,
+        reading === first
+      );
       if (change < 0 && reading.at > start) {
         const fraction =
           from < start ? (reading.at - start) / (reading.at - from) : 1;
@@ -118,12 +119,15 @@ export const forecastCapacity = (
   }
   const history: Point[] = [];
   let remaining = 0;
-  for (const { at, change, step } of events.sort((a, b) => a.at - b.at)) {
-    if (step && at > historyStart) history.push({ at, remaining });
+  events.sort((a, b) => a.at - b.at || Number(b.step) - Number(a.step));
+  for (const { at, change, step } of events) {
+    // An account joins the pool at its first observation, like a refill.
+    const time = Math.max(since, at);
+    const previous = history.at(-1);
+    if (step && previous && previous.at < time)
+      history.push({ at: time, remaining });
     remaining += change;
-    const time = Math.max(historyStart, at);
-    if ((!step || at <= historyStart) && history.at(-1)?.at === time)
-      history.pop();
+    if (previous?.at === time) history.pop();
     history.push({ at: time, remaining });
   }
   remaining = accounts.reduce((sum, account) => sum + account.remaining, 0);
@@ -133,6 +137,7 @@ export const forecastCapacity = (
     history,
     remaining,
     burn,
+    stale: accounts.every((account) => account.at <= now - BURN_WINDOW),
     ...project(accounts, now, until, remaining, burn),
   };
 };
