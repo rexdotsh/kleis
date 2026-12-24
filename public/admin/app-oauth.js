@@ -1,34 +1,24 @@
 import { loadAccounts } from "./app-accounts.js";
 import {
   $,
+  $$,
   accountById,
   api,
-  cancelOAuthFlow,
   clearPersistedToken,
   copyToClipboard,
   escapeHtml,
   invalidateSessionRequests,
-  mutation,
-  mutationAttributes,
   persistToken,
   readPersistedToken,
-  restartOAuthFlow,
   runAction,
   setButtonBusy,
   state,
-  syncAccountWindowButtons,
-  syncConnectControls,
-  syncDashboardWindowButtons,
-  syncKeyWindowButtons,
   toast,
 } from "./app-core.js";
+import { readLocation, switchToTab, syncWindowButtons } from "./app-input.js";
 import { loadKeys } from "./app-keys.js";
-import {
-  accountName,
-  providerLabel,
-  providerName,
-} from "./app-render-shared.js";
-import { loadDashboard, switchToTab } from "./app-usage.js";
+import { PROVIDERS, accountName, providerName } from "./app-render-shared.js";
+import { loadDashboard } from "./app-usage.js";
 import { renderAttention } from "./app-usage-render.js";
 
 // A saved token opens the app at once; the check runs alongside the data
@@ -80,206 +70,203 @@ function enterApp() {
   $("#login-token").value = "";
   $("#login-gate").classList.add("hidden");
   $("#app").classList.add("visible");
-  const hash = location.hash.slice(1);
-  switchToTab(hash && $(`#panel-${hash}`) ? hash : "usage");
-  syncDashboardWindowButtons();
-  syncAccountWindowButtons();
-  syncKeyWindowButtons();
+  const { tab, windowMs, adding } = readLocation();
+  state.windowMs = windowMs;
+  syncWindowButtons();
   renderAttention();
   runAction(loadDashboard());
   runAction(loadAccounts());
   runAction(loadKeys());
+  switchToTab(tab);
+  if (adding) setSignIn({});
 }
 
-async function reauthorizeAccountAction(request, id) {
+/* Adding and reauthorizing accounts */
+
+function setSignIn(signIn) {
+  state.signIn = signIn && {
+    accountId: null,
+    provider: "codex",
+    mode: "browser",
+    step: "choose",
+    flow: null,
+    error: "",
+    ...signIn,
+  };
+  renderAddAccount();
+}
+
+function restartSignIn(changes = {}) {
+  const { accountId, provider, mode } = state.signIn;
+  setSignIn({ accountId, provider, mode, ...changes });
+}
+
+function reauthorizeAccount(id) {
   const account = accountById(id);
-  if (!account || !["codex", "claude"].includes(account.provider)) return;
-  if (state.activeOAuth) {
-    const confirmed = await request.confirm(
-      "Replace active OAuth flow?",
-      "The current authorization code will no longer work in this form.",
-      "Start over"
-    );
-    if (!confirmed) return;
-    cancelOAuthFlow();
+  if (!account) return;
+  switchToTab("accounts");
+  if (state.signIn?.accountId !== id) {
+    setSignIn({ accountId: id, provider: account.provider });
+    // Codex first asks how to sign in; Claude has only one way.
+    if (account.provider === "claude") runAction(startSignIn());
   }
-  if ($("#btn-oauth-start").disabled) cancelOAuthFlow();
-  state.reauthorizeAccountId = id;
-  const target = $("#oauth-reauthorize-target");
-  $("#oauth-reauthorize-label").textContent =
-    `Reauthorizing ${account.label || account.accountId || providerLabel(account.provider)}. Its settings and API-key scopes stay attached.${account.provider === "claude" ? " Sign in to the same Claude account and organization; Kleis cannot check this for you." : ""}`;
-  target.style.display = "flex";
-  $("#oauth-provider").value = account.provider;
-  $("#oauth-provider").disabled = true;
-  $("#oauth-codex-opts").style.display =
-    account.provider === "codex" ? "block" : "none";
-  $("#oauth-claude-opts").style.display =
-    account.provider === "claude" ? "block" : "none";
-  syncConnectControls();
-  switchToTab("oauth");
-  toast(`Reauthorizing ${account.label || account.provider}`);
+  $("#add-account").scrollIntoView({ block: "nearest" });
 }
 
-async function startOAuthAction(request) {
-  if (state.activeOAuth) return;
-  const requestSeq = state.oauthRequestSeq;
-  const provider = $("#oauth-provider").value;
-  $("#btn-oauth-start").style.display = "none";
-  const flow = $("#oauth-flow-active");
-  flow.style.display = "block";
-  renderOAuthLoading(
-    provider,
-    provider === "codex" && $("#oauth-codex-mode").value === "headless"
-  );
-
+async function startSignIn() {
+  const { signIn } = state;
+  const { accountId, provider, mode } = signIn;
+  Object.assign(signIn, { step: "starting", error: "" });
+  renderAddAccount();
+  const options = {
+    ...(provider === "codex" ? { mode } : {}),
+    ...(accountId ? { replaceAccountId: accountId } : {}),
+  };
+  let result;
   try {
-    const body = {};
-    if (provider === "codex")
-      body.options = { mode: $("#oauth-codex-mode").value };
-
-    if (state.reauthorizeAccountId) {
-      const target = accountById(state.reauthorizeAccountId);
-      if (target?.provider !== provider)
-        throw new Error("Reauthorization target does not match provider");
-      body.options = {
-        ...body.options,
-        replaceAccountId: state.reauthorizeAccountId,
-      };
-    }
-
-    const data = await request(`/admin/accounts/${provider}/oauth/start`, {
+    const flow = await api(`/admin/accounts/${provider}/oauth/start`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ options }),
     });
-    if (requestSeq !== state.oauthRequestSeq) return;
-    const account = accountById(state.reauthorizeAccountId);
-    state.activeOAuth = {
-      provider,
-      ...data,
-      accountName:
-        account?.label || account?.accountId || (account ? account.id : null),
-      mode: body.options?.mode || null,
-    };
-    $("#oauth-provider").disabled = true;
-    $("#oauth-codex-mode").disabled = true;
-    $("#btn-oauth-clear-target").disabled = true;
-    syncConnectControls();
-    renderOAuthFlow(data, provider);
-  } catch (e) {
-    if (!request.isCurrent() || requestSeq !== state.oauthRequestSeq) return;
-    toast(e.message, "error");
-    flow.innerHTML = `<div class="flow"><p class="err">${escapeHtml(e.message)}</p><button id="btn-oauth-retry" class="btn btn-ghost" type="button">Start over</button></div>`;
-    $("#btn-oauth-retry").addEventListener?.("click", restartOAuthFlow);
+    result = { step: "ready", flow };
+  } catch (error) {
+    result = { step: "choose", error: error.message };
   }
+  if (state.signIn !== signIn) return;
+  Object.assign(signIn, result);
+  renderAddAccount();
+  ($("#oauth-code") ?? $("#sign-in .btn-primary")).focus();
 }
 
-async function completeOAuthAction(request) {
-  if (!state.activeOAuth) return;
-  const requestSeq = state.oauthRequestSeq;
+async function completeSignIn() {
+  const { signIn } = state;
+  if (signIn.step !== "ready") return;
+  const input = $("#oauth-code");
+  const code = input?.value.trim();
+  if (input && !code) {
+    input.focus();
+    return;
+  }
+  const button = $("#sign-in .btn-primary");
+  const error = $("#sign-in .oauth-flow-error");
+  signIn.step = "completing";
+  setButtonBusy(button, true);
+  error.hidden = true;
   try {
-    const body = { state: state.activeOAuth.state };
-    const codeInput = $("#oauth-code");
-    if (codeInput) {
-      const code = codeInput.value.trim();
-      if (!code) throw new Error("Authorization code is required");
-      body.code = code;
-    }
-    await request(
-      `/admin/accounts/${state.activeOAuth.provider}/oauth/complete`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      }
-    );
-    if (requestSeq !== state.oauthRequestSeq) return;
-    toast(
-      state.reauthorizeAccountId ? "Account reauthorized" : "Account connected"
-    );
-    cancelOAuthFlow();
-    switchToTab("accounts");
-    await loadAccounts();
+    await api(`/admin/accounts/${signIn.provider}/oauth/complete`, {
+      method: "POST",
+      body: JSON.stringify({ state: signIn.flow.state, code }),
+    });
   } catch (e) {
-    if (!request.isCurrent() || requestSeq !== state.oauthRequestSeq) return;
-    const error = $("#oauth-flow-error");
-    error.textContent = `${e.message}. If this code was consumed or the flow expired, start over.`;
+    if (state.signIn !== signIn) return;
+    signIn.step = "ready";
+    setButtonBusy(button, false);
+    error.textContent = `${e.message}. If this code was already used or has expired, start over.`;
     error.hidden = false;
+    return;
   }
+  if (state.signIn === signIn) {
+    toast(signIn.accountId ? "Account reauthorized" : "Account added");
+    setSignIn(null);
+  }
+  await loadAccounts();
 }
 
-const reauthorizeAccount = mutation(
-  "reauthorize-account",
-  reauthorizeAccountAction
-);
-const startOAuth = mutation(
-  "start-oauth",
-  startOAuthAction,
-  () => state.oauthRequestSeq
-);
-const completeOAuth = mutation(
-  "complete-oauth",
-  completeOAuthAction,
-  () => state.activeOAuth?.state
-);
+const segButtonHtml = (attribute, value, label, on) =>
+  `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" ${attribute}="${value}">${label}</button>`;
 
-/* Connect */
-
-function renderOAuthLoading(provider, isDevice) {
-  const target = accountById(state.reauthorizeAccountId);
-  const name = target ? accountName(target) : null;
-  const container = $("#oauth-flow-active");
-  container.innerHTML = `<div class="flow" aria-busy="true"><p class="flow-title">${name ? `Reauthorizing <strong>${escapeHtml(name)}</strong>` : `Signing in to ${escapeHtml(providerName(provider))}`}</p><div class="field"><span class="field-label">1 \u00b7 Open this link and approve</span><div class="input-row"><span class="bone flow-url-skeleton"></span><button class="btn btn-ghost btn-sm" type="button" disabled>Copy</button></div></div><div class="field"><span class="field-label">2 \u00b7 ${isDevice ? "Enter this code on that page" : "Paste the code you get back"}</span>${isDevice ? '<div class="device-code"><span class="bone"></span></div>' : '<div class="field-input flow-input-skeleton"><span class="bone"></span></div>'}</div><div class="flow-actions"><button class="btn btn-primary btn-block" type="button" disabled>${isDevice ? "I\u2019ve approved it" : "Connect account"}</button><button id="btn-oauth-loading-cancel" class="btn btn-ghost" type="button">Start over</button></div></div>`;
-  $("#btn-oauth-loading-cancel").addEventListener?.("click", restartOAuthFlow);
+function signInHtml({ accountId, provider, mode, step, flow, error }) {
+  const claudeNote = accountId
+    ? "Use the same Claude account and organization as before; Kleis can't check this for you."
+    : "Lasts one year. Kleis never refreshes Claude sign-ins; it asks you to reauthorize before the year is up.";
+  const title = accountId
+    ? ""
+    : '<div class="setup-title">Sign in yourself</div>';
+  const note =
+    provider === "claude" ? `<p class="setup-note">${claudeNote}</p>` : "";
+  if (step === "choose") {
+    const modes =
+      provider === "codex"
+        ? `<div class="field"><div class="seg seg-full" role="radiogroup" aria-label="Sign in with">${segButtonHtml("data-mode", "browser", "Browser", mode === "browser")}${segButtonHtml("data-mode", "headless", "Device code", mode === "headless")}</div><p class="field-hint">Use a device code over SSH or on a remote machine.</p></div>`
+        : "";
+    return `${title}${note}${modes}${error ? `<p class="oauth-flow-error" role="alert">${escapeHtml(error)}</p>` : ""}<button class="btn btn-primary btn-block" type="submit">Continue</button>`;
+  }
+  const url = escapeHtml(flow?.authorizationUrl);
+  const device = flow ? flow.method === "auto" : mode === "headless";
+  const link = flow
+    ? `<a class="mono ellipsis" href="${url}" target="_blank" rel="noopener">${url}</a><button class="btn btn-ghost btn-sm" type="button" data-copy-url>Copy</button>`
+    : '<span class="bone"></span>';
+  const deviceCode = flow
+    ? escapeHtml((flow.instructions || "").replace(/^Enter code:\s*/i, ""))
+    : '<span class="bone"></span>';
+  const second = device
+    ? `<span class="field-label">2 \u00b7 Enter this code on that page</span><div class="device-code">${deviceCode}</div>`
+    : `<label class="field-label" for="oauth-code">2 \u00b7 Paste the code you get back</label><input id="oauth-code" class="field-input mono" type="text" placeholder="${provider === "codex" ? "Code or callback URL" : "Authorization code"}" autocomplete="off" spellcheck="false"${flow ? "" : " disabled"}>`;
+  return `${title}${note}
+    <div class="field"><span class="field-label">1 \u00b7 Open this link and approve</span><div class="input-row">${link}</div></div>
+    <div class="field">${second}</div>
+    <p class="oauth-flow-error" role="alert" hidden></p>
+    <div class="flow-actions"><button class="btn btn-primary" type="submit"${flow ? "" : " disabled"}>${device ? "I\u2019ve approved it" : accountId ? "Reauthorize" : "Add account"}</button><button class="btn btn-ghost" type="button" data-restart>Start over</button></div>`;
 }
 
-function renderOAuthFlow(data, provider) {
-  const container = $("#oauth-flow-active");
-  container.style.display = "block";
-  $("#btn-oauth-start").style.display = "none";
-
-  const isDevice = data.method === "auto";
-  const target = state.activeOAuth?.accountName;
-  const url = escapeHtml(data.authorizationUrl);
-  const deviceCode = isDevice
-    ? (data.instructions || "").replace(/^Enter code:\s*/i, "")
-    : "";
-
-  const steps = [
-    `<div class="field"><span class="field-label">1 \u00b7 Open this link and approve</span><div class="input-row"><a class="mono ellipsis" href="${url}" target="_blank" rel="noopener">${url}</a><button class="btn btn-ghost btn-sm" type="button" id="btn-oauth-copy-url">Copy</button></div></div>`,
-  ];
-  if (isDevice) {
-    steps.push(
-      `<div class="field"><span class="field-label">2 \u00b7 Enter this code on that page</span><div class="device-code">${escapeHtml(deviceCode)}</div></div>`
-    );
-  } else {
-    steps.push(
-      `<div class="field"><label class="field-label" for="oauth-code">2 \u00b7 Paste the code you get back</label><input id="oauth-code" class="field-input mono" type="text" placeholder="${provider === "codex" ? "Code or callback URL" : "Authorization code"}" autocomplete="off" spellcheck="false"></div>`
-    );
-  }
-
-  container.innerHTML = `<div class="flow">
-    <p class="flow-title">${target ? `Reauthorizing <strong>${escapeHtml(target)}</strong>` : `Signing in to ${escapeHtml(providerName(provider))}`}</p>
-    ${steps.join("")}
-    <p id="oauth-flow-error" class="oauth-flow-error" role="alert" hidden></p>
-    <div class="flow-actions">
-      <button class="btn btn-primary btn-block" type="button" id="btn-oauth-complete" ${mutationAttributes("complete-oauth", data.state)}>${isDevice ? "I\u2019ve approved it" : "Connect account"}</button>
-      <button class="btn btn-ghost" type="button" id="btn-oauth-cancel">Start over</button>
-    </div>
-  </div>`;
-
-  $("#btn-oauth-complete").addEventListener("click", completeOAuth);
-  $("#btn-oauth-cancel").addEventListener("click", restartOAuthFlow);
-  const copyUrl = $("#btn-oauth-copy-url");
-  copyUrl.addEventListener("click", () =>
-    copyToClipboard(data.authorizationUrl, copyUrl)
+function renderAddAccount() {
+  const { signIn } = state;
+  $("#add-account").hidden = !signIn;
+  $("#btn-add-account").setAttribute(
+    "aria-expanded",
+    String(Boolean(signIn && !signIn.accountId))
   );
-  ($("#oauth-code") || $("#btn-oauth-complete")).focus();
+  if (!signIn) {
+    $("#sign-in").replaceChildren();
+    return;
+  }
+  const account = accountById(signIn.accountId);
+  $("#add-account-title").textContent = account
+    ? `Reauthorize ${accountName(account)}`
+    : "Add account";
+  for (const element of $$("[data-new-account], #add-account-provider"))
+    element.hidden = Boolean(account);
+  $("#add-account-provider").innerHTML = PROVIDERS.map((provider) =>
+    segButtonHtml(
+      "data-provider",
+      provider,
+      providerName(provider),
+      provider === signIn.provider
+    )
+  ).join("");
+  $("#import-refresh-field").hidden = signIn.provider === "claude";
+  $("#sign-in").innerHTML = signInHtml(signIn);
 }
+
+$("#btn-add-account").addEventListener("click", () =>
+  setSignIn(state.signIn && !state.signIn.accountId ? null : {})
+);
+$("#btn-close-add").addEventListener("click", () => {
+  setSignIn(null);
+  $("#btn-add-account").focus();
+});
+$("#add-account-provider").addEventListener("click", (event) => {
+  const provider = event.target.closest("button")?.dataset.provider;
+  if (provider && provider !== state.signIn.provider)
+    restartSignIn({ provider });
+});
+$("#sign-in").addEventListener("submit", (event) => {
+  event.preventDefault();
+  runAction(state.signIn.step === "choose" ? startSignIn() : completeSignIn());
+});
+$("#sign-in").addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.dataset.mode) restartSignIn({ mode: button.dataset.mode });
+  else if ("restart" in button.dataset) restartSignIn();
+  else if ("copyUrl" in button.dataset)
+    runAction(copyToClipboard(state.signIn.flow.authorizationUrl, button));
+});
 
 export {
   restoreSession,
   handleLogin,
   reauthorizeAccount,
-  startOAuth,
-  completeOAuth,
-  renderOAuthFlow,
+  setSignIn,
+  renderAddAccount,
 };

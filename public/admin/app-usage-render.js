@@ -53,8 +53,7 @@ function usagePanelHtml({ title, columns, head, body }, message, loading) {
 const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Rate-limited", "Errors", "Tokens", "Cache hit rate", "First response"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
 
 function usageSlotHtml(kind, id) {
-  const windowMs =
-    kind === "account" ? state.accountUsageWindowMs : state.keyUsageWindowMs;
+  const { windowMs } = state;
   const entry = state.usageDetails.get(`${kind}:${id}:${windowMs}`);
   const data = entry?.data || state.visibleUsageDetails.get(`${kind}:${id}`);
   if (entry?.data) state.visibleUsageDetails.set(`${kind}:${id}`, entry.data);
@@ -474,9 +473,7 @@ function renderDashboard(rawData) {
   const metrics = normalizeUsage(data?.totals);
 
   const width = el.clientWidth || 1200;
-  const windowLabel = usageWindowLabel(
-    data.windowMs ?? state.dashboardWindowMs
-  );
+  const windowLabel = usageWindowLabel(data.windowMs ?? state.windowMs);
   el.innerHTML = [
     kpisHtml(data, metrics, windowLabel),
     overviewPanelHtml(data, metrics),
@@ -577,7 +574,7 @@ function requestChartHtml(data, width) {
   const size = data.bucketSizeMs;
   const buckets = data.buckets || [];
   if (!size || !buckets.length) return emptyChartHtml();
-  const windowMs = data.windowMs ?? state.dashboardWindowMs;
+  const windowMs = data.windowMs ?? state.windowMs;
   const end =
     typeof data.now === "number" ? data.now : buckets.at(-1).bucketStart + size;
   const since = typeof data.since === "number" ? data.since : end - windowMs;

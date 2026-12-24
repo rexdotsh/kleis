@@ -15,6 +15,7 @@ import { isAccountVisible } from "./app-account-visibility.js";
 import {
   $,
   $$,
+  DEFAULT_WINDOW_MS,
   FREE_TIER_CURSOR_ID,
   REVOKED_KEYS_CURSOR_ID,
   accountById,
@@ -28,9 +29,6 @@ import {
   setShowFreeTier,
   setShowRevokedKeys,
   state,
-  syncAccountWindowButtons,
-  syncDashboardWindowButtons,
-  syncKeyWindowButtons,
   toast,
 } from "./app-core.js";
 import {
@@ -46,16 +44,17 @@ import {
   startEditKey,
 } from "./app-keys.js";
 import { renderKeys, renderOpenCodeSetup } from "./app-keys-render.js";
-import { reauthorizeAccount } from "./app-oauth.js";
+import { reauthorizeAccount, setSignIn } from "./app-oauth.js";
+import { accountName, usageWindowLabel } from "./app-render-shared.js";
 import { canUseReset } from "./app-resets.js";
 import {
   loadDashboard,
   scheduleUsagePrefetch,
-  switchToTab,
   usageHasTraffic,
   waitForDailyTokens,
   waitForUsageDetail,
 } from "./app-usage.js";
+import { renderDashboard } from "./app-usage-render.js";
 
 const accountActions = {
   "edit-account": startEditAccount,
@@ -77,7 +76,9 @@ const accountActions = {
   },
   "use-reset": (id) => useReset(id),
   "delete-account": (id) => deleteAccount(id),
+  "show-keys": (id) => showKeysOf(id),
   "toggle-free-tier": (_id, button) => toggleFreeTier(button),
+  "add-account": () => setSignIn({}),
   "clear-filter": () =>
     clearFilter("#accounts-filter", "accountFilter", renderAccounts),
 };
@@ -117,6 +118,7 @@ const keyActions = {
   "rotate-key": rotateKey,
   "revoke-key": revokeKey,
   "delete-key": deleteKey,
+  "show-account": (_id, button) => showAccount(button.dataset.accountId),
   "toggle-free-tier": (_id, button) => toggleFreeTier(button),
   "clear-filter": () => clearFilter("#keys-filter", "keyFilter", renderKeys),
   "toggle-revoked": (_id, button) => toggleRevokedKeys(button),
@@ -370,34 +372,97 @@ function openOpenCodeSetup(id = null) {
   $("#opencode-setup").scrollIntoView({ block: "nearest" });
 }
 
-const WINDOW_CONTROLS = {
-  usage: {
-    selector: "#dash-window-selector",
-    field: "dashboardWindowMs",
-    sync: syncDashboardWindowButtons,
-    load: loadDashboard,
-  },
-  accounts: {
-    selector: "#accounts-window-selector",
-    field: "accountUsageWindowMs",
-    sync: syncAccountWindowButtons,
-    load: loadAccountUsage,
-  },
-  keys: {
-    selector: "#keys-window-selector",
-    field: "keyUsageWindowMs",
-    sync: syncKeyWindowButtons,
-    load: loadKeyUsage,
-  },
+const USAGE_LOADERS = {
+  usage: loadDashboard,
+  accounts: loadAccountUsage,
+  keys: loadKeyUsage,
 };
+
+const TABS = ["usage", "accounts", "keys"];
+const WINDOWS = [3_600_000, 21_600_000, 86_400_000, 604_800_000, 2_592_000_000];
+
+// The tab and time range live in the URL: #accounts?range=7d.
+function readLocation() {
+  const [name, query] = location.hash.slice(1).split("?");
+  const range = new URLSearchParams(query).get("range");
+  const adding = name === "add-account";
+  return {
+    adding,
+    tab: adding ? "accounts" : TABS.includes(name) ? name : "usage",
+    windowMs:
+      WINDOWS.find((windowMs) => usageWindowLabel(windowMs) === range) ??
+      DEFAULT_WINDOW_MS,
+  };
+}
+
+function writeLocation(tab) {
+  const range =
+    state.windowMs === DEFAULT_WINDOW_MS
+      ? ""
+      : `?range=${usageWindowLabel(state.windowMs)}`;
+  history.replaceState(null, "", `#${tab}${range}`);
+}
+
+// Only the visible tab loads a new range; the others load it when opened.
+function loadWindow(tab) {
+  if (state.sessionActive && state.loadedWindows[tab] !== state.windowMs)
+    runAction(USAGE_LOADERS[tab]());
+}
+
+function syncWindowButtons() {
+  for (const button of $$("#window-selector button")) {
+    const active = Number(button.dataset.window) === state.windowMs;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+function setWindow(windowMs) {
+  state.windowMs = windowMs;
+  syncWindowButtons();
+  writeLocation(activeTab());
+  loadWindow(activeTab());
+}
+
+function switchToTab(name) {
+  if (name !== "accounts") {
+    state.pendingExpandedAccountId = null;
+    scheduleUsagePrefetch("account", null);
+  }
+  if (name !== "keys") {
+    state.pendingExpandedKeyId = null;
+    scheduleUsagePrefetch("key", null);
+  }
+  for (const t of $$(".tab")) {
+    const active = t.dataset.tab === name;
+    t.classList.toggle("active", active);
+    t.setAttribute("aria-selected", String(active));
+    t.tabIndex = active ? 0 : -1;
+  }
+  for (const p of $$(".tab-panel"))
+    p.classList.toggle("active", p.id === `panel-${name}`);
+  for (const filter of $$(".top-right .filter"))
+    filter.hidden = filter.dataset.for !== name;
+  writeLocation(name);
+  loadWindow(name);
+  // The chart is sized to its container, which has no width while hidden.
+  if (name === "usage" && state.dashboardData && !state.dashboardLoading)
+    renderDashboard(state.dashboardData);
+}
+
+// Lists the keys that route to an account.
+function showKeysOf(id) {
+  const name = accountName(accountById(id));
+  state.keyFilter = name;
+  $("#keys-filter").value = name;
+  switchToTab("keys");
+  renderKeys();
+}
 
 const isTyping = (target) =>
   target instanceof HTMLElement &&
   (target.isContentEditable ||
     ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName));
-
-const TABS = ["usage", "accounts", "keys", "oauth"];
-const WINDOWS = [3_600_000, 21_600_000, 86_400_000, 604_800_000, 2_592_000_000];
 
 const ACCOUNT_SHORTCUTS = {
   u: "use-reset",
@@ -454,16 +519,9 @@ function runRowShortcut(tab, key) {
   return true;
 }
 
-function stepWindow(tab, step) {
-  const control = WINDOW_CONTROLS[tab];
-  if (!control) return;
-  const index = WINDOWS.indexOf(state[control.field]);
-  const next = WINDOWS[Math.min(WINDOWS.length - 1, Math.max(0, index + step))];
-  if (next && next !== state[control.field]) {
-    state[control.field] = next;
-    control.sync();
-    control.load();
-  }
+function stepWindow(step) {
+  const next = WINDOWS[WINDOWS.indexOf(state.windowMs) + step];
+  if (next) setWindow(next);
 }
 
 function toggleShortcuts(force) {
@@ -495,7 +553,8 @@ function handleEscape() {
   const tab = activeTab();
   if (tab === "accounts") {
     const id = state.pendingExpandedAccountId || state.expandedAccountId;
-    if (state.editingAccountId) cancelEditAccount();
+    if (state.signIn && !id) setSignIn(null);
+    else if (state.editingAccountId) cancelEditAccount();
     else if (id) runAction(setExpanded("accounts", null));
     else setCursor("accounts", null);
     if (id) accountRow(id)?.focus();
@@ -520,7 +579,10 @@ export {
   showAccount,
   showKey,
   openOpenCodeSetup,
-  WINDOW_CONTROLS,
+  readLocation,
+  switchToTab,
+  setWindow,
+  syncWindowButtons,
   isTyping,
   TABS,
   WINDOWS,
