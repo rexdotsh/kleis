@@ -32,10 +32,7 @@ import {
   encodeCodexRequestBody,
 } from "../../providers/proxies/codex-request-compression";
 import { tryProxyCodexWebSocket } from "../../providers/proxies/codex-websocket";
-import {
-  readUpstreamErrorFields,
-  readUpstreamErrorPayload,
-} from "../../providers/proxies/upstream-error";
+import { readUpstreamErrorPayload } from "../../providers/proxies/upstream-error";
 import { rewriteUsageLimitResponse } from "../../providers/proxies/usage-limit-response";
 import {
   createPromptCacheTracker,
@@ -49,7 +46,7 @@ import {
   type TokenUsage,
 } from "../../usage/token-usage";
 import { isObjectRecord, readBooleanField } from "../../utils/object";
-import { hashLogId, logWarn } from "../../utils/log";
+import { logWarn } from "../../utils/log";
 import { sendWithAuthReplay } from "../auth-replay";
 import { createUpstreamProxyHeaders } from "../proxy-headers";
 import { createUpstreamFailureLogger } from "../upstream-failure-log";
@@ -101,6 +98,7 @@ const logUpstreamResponse = async (
   response: Response,
   route: ProxyRoute,
   providerAccountId: string,
+  apiKeyId: string,
   startedAt: number
 ): Promise<unknown> => {
   if (response.ok) {
@@ -110,13 +108,14 @@ const logUpstreamResponse = async (
   upstreamFailureLogger.log({
     provider: route.provider,
     providerAccountId,
+    apiKeyId,
     endpoint: route.endpoint,
     status: response.status,
     elapsedMs: Date.now() - startedAt,
-    requestIdHash: hashLogId(
-      response.headers.get("x-request-id") ?? response.headers.get("request-id")
-    ),
-    ...readUpstreamErrorFields(payload),
+    requestId:
+      response.headers.get("x-request-id") ??
+      response.headers.get("request-id"),
+    payload,
   });
   return payload;
 };
@@ -534,6 +533,7 @@ const proxyRequest = async (
     attempt.response,
     route,
     account.id,
+    apiKeyId,
     startedAt
   );
   const liveLimits =
