@@ -21,6 +21,7 @@ import {
   isAccountServing,
   keyName,
   normalizeUsage,
+  secondsText,
   providerName,
   providerStatusMap,
   reauthorizeDeadline,
@@ -49,7 +50,7 @@ function usagePanelHtml({ title, columns, head, body }, message, loading) {
   return `<div class="usage-panel"><div class="list usage-table"><div class="row thead ${columns}"><span>${title}${status}</span>${head}</div>${body || placeholder}</div></div>`;
 }
 
-const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Rate-limited", "Errors", "Tokens", "Cache hit rate"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
+const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Rate-limited", "Errors", "Tokens", "Cache hit rate", "First response"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
 
 function usageSlotHtml(kind, id) {
   const windowMs =
@@ -313,6 +314,16 @@ function kpisHtml(data, metrics, windowLabel) {
       value: cached === null ? "\u2014" : `${cached}%`,
       sub: repaid ? `${formatCompact(repaid)} tokens paid again` : "",
       panel: repaid ? "cache" : "",
+    },
+    {
+      // Recorded when the upstream starts answering, not when a stream ends.
+      label: "First response",
+      value: metrics.requestCount
+        ? secondsText(metrics.avgLatencyMs)
+        : "\u2014",
+      sub: metrics.requestCount
+        ? `average \u00b7 max ${secondsText(metrics.maxLatencyMs)}`
+        : "",
     },
   ]
     .map(kpiHtml)

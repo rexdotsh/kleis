@@ -1188,7 +1188,7 @@ button.row {
 }
 .kpis {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 24px;
 }
 .kpi {
@@ -2411,10 +2411,7 @@ input[type="checkbox"].toggle:checked::after {
   .kpi {
     padding: 12px 16px 12px 0;
   }
-  .kpi:first-child {
-    grid-column: 1 / -1;
-  }
-  .kpi:nth-child(odd):not(:first-child) {
+  .kpi:nth-child(even) {
     padding-left: 16px;
   }
   .val {
