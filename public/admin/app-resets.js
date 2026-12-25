@@ -87,24 +87,33 @@ function unavailableNote({ unavailable, ineligibleReason }) {
   }
 }
 
-// The next reset to use, when it is about to go to waste. `usable` is false
-// while it needs a full limit first.
+const expiringText = ({ at, count }) =>
+  `${countText(count)} expire${count === 1 ? "s" : ""} ${resetCountdown(at)}`;
+
+const expiringSoon = (resets) =>
+  knownExpiries(resets)
+    .filter(({ at }) => at - Date.now() < EXPIRING_SOON_MS)
+    .map((expiry) => ({
+      text: expiringText(expiry),
+      offered: expiry.at === quotaTimestamp(resets.offer?.endsAt),
+    }));
+
+// The first saved reset about to go to waste. The provider picks which one is
+// used next, so it isn't always `usable`; `note` says why.
 function expiringReset(account) {
   const { resets } = account;
   if (!resets?.saved || needsReauthorization(account)) return null;
-  const nextEndsAt = quotaTimestamp(resets.nextEndsAt);
-  const next = knownExpiries(resets).find(({ at }) => at === nextEndsAt);
-  if (!next || next.at - Date.now() > EXPIRING_SOON_MS) return null;
-  const usable = canUseReset(account);
-  if (!usable && resets.unavailable !== "requires_limit") return null;
+  const [soonest] = expiringSoon(resets);
+  if (!soonest) return null;
+  const note = canUseReset(account)
+    ? "not the one offered now"
+    : unavailableNote(resets)?.text;
   return {
-    usable,
-    text: expiringText(next),
+    usable: soonest.offered,
+    text: soonest.text,
+    note: soonest.offered ? "" : note,
   };
 }
-
-const expiringText = ({ at, count }) =>
-  `${countText(count)} expire${count === 1 ? "s" : ""} ${resetCountdown(at)}`;
 
 function resetTagHtml(account) {
   const expiring = expiringReset(account);
@@ -163,7 +172,9 @@ function resetVerdict(account, cleared) {
     };
   const full = cleared.filter(isWindowFull);
   if (!full.length) {
-    const expiring = expiringReset(account);
+    const expiring = expiringSoon(account.resets).find(
+      ({ offered }) => offered
+    );
     return expiring
       ? { text: `No limit is full, but ${expiring.text}.` }
       : { warn: true, text: "No limit is full yet, so this spends it early." };
@@ -187,15 +198,24 @@ const weekdayFormat = new Intl.DateTimeFormat("en-US", {
 });
 
 // What a confirmation rests on; when it changes, the answer no longer counts.
-const resetPlanKey = (account) =>
-  JSON.stringify([
-    account.resets.offer.grantId,
-    account.resets.offer.clears,
-    currentWindows(account).map(({ label, percent }) => [
+// Providers report the same reset a few seconds apart, so times are compared by
+// the minute.
+function resetPlanKey(account) {
+  const { offer, saved, expiries } = account.resets;
+  return JSON.stringify([
+    offer.grantId,
+    offer.clears,
+    offer.endsAt,
+    saved,
+    expiries,
+    currentWindows(account).map(({ label, percent, resetsAt }) => [
       label,
       Math.round(percent),
+      Math.round(resetsAt / 60_000),
     ]),
+    Boolean(resetVerdict(account, clearedWindows(account)).warn),
   ]);
+}
 
 function resetConfirmation(account) {
   const { resets } = account;
@@ -208,14 +228,12 @@ function resetConfirmation(account) {
     )
     .join("");
   const left = resets.saved - 1;
-  const nextEndsAt = quotaTimestamp(resets.nextEndsAt);
-  const others = knownExpiries(resets).filter(
-    ({ at }) => at !== nextEndsAt && at - Date.now() < EXPIRING_SOON_MS
-  );
+  const others = expiringSoon(resets).filter(({ offered }) => !offered);
   const weekly = quotaTimestamp(resets.offer?.weeklyResetsAt);
   const notes = [
     left > 0 ? `${countText(left)} left after this.` : "This is the last one.",
-    others.length && `Separately, ${others.map(expiringText).join(" and ")}.`,
+    others.length &&
+      `Separately, ${others.map(({ text }) => text).join(" and ")}.`,
     weekly &&
       `The weekly limit still resets on ${weekdayFormat.format(weekly)}.`,
     "This can\u2019t be undone.",
