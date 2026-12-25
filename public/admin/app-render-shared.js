@@ -55,6 +55,8 @@ function formatCount(value) {
   return countFormat.format(usageNumber(value));
 }
 
+const secondsText = (ms) => `${(ms / 1000).toFixed(1)}s`;
+
 function shortDate(timestamp) {
   return shortDateFormat.format(timestamp);
 }
@@ -96,6 +98,8 @@ function normalizeUsage(rawUsage) {
     "rateLimitCount",
     "proxyErrorCount",
     "upstreamErrorCount",
+    "avgLatencyMs",
+    "maxLatencyMs",
     "inputTokens",
     "outputTokens",
     "reasoningTokens",
@@ -263,6 +267,7 @@ function usageFact(rawUsage, windowMs) {
       failures.length
         ? `<span class="warn">${failures.join(" \u00b7 ")}</span>`
         : "no errors",
+      `first response ${secondsText(usage.avgLatencyMs)} avg`,
       usage.lastRequestAt &&
         `last request ${escapeHtml(relativeTime(usage.lastRequestAt))}`,
     ]
@@ -855,6 +860,7 @@ export {
   requestsCellHtml,
   fact,
   usageFact,
+  secondsText,
   tokensFact,
   formRow,
   formFoot,
