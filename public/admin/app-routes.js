@@ -22,18 +22,25 @@ function keyRoutes(key) {
       : state.accounts.find(
           (candidate) => candidate.provider === provider && candidate.isPrimary
         );
-    return { provider, account: account ?? null, pinned: pinned.length > 0 };
+    return {
+      key,
+      provider,
+      account: account ?? null,
+      pinned: pinned.length > 0,
+    };
   });
 }
 
 // The worst thing a request on this route runs into now, or null.
-function routeIssue({ provider, account }) {
+function routeIssue({ key, provider, account }) {
   const failing = (text) => ({ severity: "err", text, when: "" });
   if (providerStatusMap().get(provider)?.enabled === false)
     return failing(`${providerName(provider)} is off`);
   if (!account) return failing("no account");
   if (account.enabled === false) return failing("account disabled");
-  return accountIssues(account)[0] ?? null;
+  return (
+    accountIssues(account).find((issue) => issueAffects(issue, key)) ?? null
+  );
 }
 
 const keysUsing = (accountId) =>

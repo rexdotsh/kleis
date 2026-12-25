@@ -13,6 +13,8 @@ import {
   state,
   syncMutationControls,
   usageForKey,
+  shownWindow,
+  accountById,
 } from "./app-core.js";
 import {
   DAY_MS,
@@ -44,7 +46,7 @@ import {
   usageFact,
   usageWindowLabel,
 } from "./app-render-shared.js";
-import { keyRoutes, routeIssue } from "./app-routes.js";
+import { keyRoutes, keysUsing, routeIssue } from "./app-routes.js";
 import { requestUsageDetail } from "./app-usage.js";
 import { usageSlotHtml } from "./app-usage-render.js";
 
@@ -311,7 +313,7 @@ function keyFacts(key) {
     expiry = fact("Expires", "Never");
   }
   return [
-    usageFact(usageForKey(key.id), state.windowMs),
+    usageFact(usageForKey(key.id), shownWindow("keys")),
     tokensFact(usageForKey(key.id)),
     ...keyRoutes(key).map(routeFact),
     key.modelScopes?.length
@@ -422,7 +424,8 @@ function renderKeys() {
   const activeCount = keys.filter(isKeyActive).length;
   const filter = state.keyFilter.trim().toLowerCase();
   $("#keys-count").textContent = String(activeCount);
-  const matches = keys
+  const account = accountById(state.keyAccountId);
+  const matches = (account ? keysUsing(account.id) : [...keys])
     .filter((key) => !filter || keyMatches(key, filter))
     .sort(compareKeys);
   const listed = matches.filter((key) => filter || !key.revokedAt);
@@ -447,7 +450,7 @@ function renderKeys() {
   } else if (matches.length) {
     body =
       listed.length || open
-        ? `<div class="row thead t-key"><span>Key</span>${PROVIDERS.map((provider) => `<span class="d">${escapeHtml(providerName(provider))} goes to</span>`).join("")}<span class="num">Requests ${escapeHtml(usageWindowLabel(state.windowMs))}</span><span class="num d">Last used</span><span></span></div><div class="group-rows">${listed.map(keyRowHtml).join("")}</div>`
+        ? `<div class="row thead t-key"><span>Key</span>${PROVIDERS.map((provider) => `<span class="d">${escapeHtml(providerName(provider))} goes to</span>`).join("")}<span class="num">Requests ${escapeHtml(usageWindowLabel(shownWindow("keys")))}</span><span class="num d">Last used</span><span></span></div><div class="group-rows">${listed.map(keyRowHtml).join("")}</div>`
         : "";
     if (revoked.length) {
       body += `<section class="revoked-group" aria-label="Revoked keys">
@@ -456,8 +459,14 @@ function renderKeys() {
       </section>`;
     }
   } else {
-    body = `<div class="empty-state"><p>No keys match \u201c${escapeHtml(state.keyFilter.trim())}\u201d.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
+    const reason = filter
+      ? `match \u201c${escapeHtml(state.keyFilter.trim())}\u201d`
+      : "route here";
+    body = `<div class="empty-state"><p>No keys ${reason}.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
   }
+
+  if (account)
+    body = `<p class="list-note muted">Keys that go to ${escapeHtml(accountName(account))} \u00b7 <button class="link small" type="button" data-action="clear-filter">Show all keys</button></p>${body}`;
 
   const list = $("#keys-list");
   renderWithMotion(

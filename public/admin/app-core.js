@@ -30,6 +30,8 @@ const sessionState = () => ({
   keyUsageById: new Map(),
   keysLoaded: false,
   keyFilter: "",
+  // Limits Keys to the ones that route to this account.
+  keyAccountId: null,
   accountFilter: "",
   expandedAccountId: null,
   // Accounts waiting for the limits read after a reset: the server time the
@@ -66,14 +68,14 @@ const state = {
   ...sessionState(),
   token: readPersistedToken(),
   sessionActive: false,
-  // The time range every tab shows, and the one each tab last loaded.
+  // The selected time range, the range of the usage each tab shows, and the
+  // usage load each tab is waiting for.
   windowMs: DEFAULT_WINDOW_MS,
   loadedWindows: {},
+  usageLoads: {},
   sessionRequestSeq: 0,
   pendingMutations: new Map(),
   dashboardAbort: null,
-  accountUsageRequestSeq: 0,
-  keyUsageRequestSeq: 0,
   showRevokedKeys: localStorage.getItem(REVOKED_KEYS_STORAGE_KEY) === "true",
   showFreeTier: localStorage.getItem(FREE_TIER_STORAGE_KEY) === "true",
   enteringDetail: null,
@@ -83,7 +85,6 @@ const state = {
   revealedKeyIds: new Set(),
   accountsRequestSeq: 0,
   keysRequestSeq: 0,
-  dashboardRequestSeq: 0,
 };
 
 const APP_ORIGIN = window.location.origin;
@@ -246,6 +247,30 @@ function sessionRequest() {
   return request;
 }
 
+// Every request for a tab's usage starts here, alone or with the tab's list.
+// Its result only counts while it is the tab's last one and its range is
+// still selected.
+function startUsageLoad(tab) {
+  const load = { windowMs: state.windowMs };
+  state.usageLoads[tab] = load;
+  const isLatest = () => state.usageLoads[tab] === load;
+  return {
+    windowMs: load.windowMs,
+    isLatest,
+    isCurrent: () => isLatest() && load.windowMs === state.windowMs,
+    markLoaded() {
+      state.loadedWindows[tab] = load.windowMs;
+    },
+    finish() {
+      if (isLatest()) state.usageLoads[tab] = null;
+    },
+  };
+}
+
+// The range of the usage a tab shows, which trails the selected one while a
+// load is running or after it failed.
+const shownWindow = (tab) => state.loadedWindows[tab] ?? state.windowMs;
+
 function runMutation(operation, target, run) {
   const key = mutationKey(operation, target);
   const existing = state.pendingMutations.get(key);
@@ -373,11 +398,10 @@ function clearImportFields() {
 function invalidateSessionRequests() {
   state.sessionRequestSeq++;
   state.dashboardAbort?.abort();
-  state.dashboardRequestSeq++;
   state.accountsRequestSeq++;
   state.keysRequestSeq++;
-  state.accountUsageRequestSeq++;
-  state.keyUsageRequestSeq++;
+  state.loadedWindows = {};
+  state.usageLoads = {};
   state.pendingMutations.clear();
   syncMutationControls();
   state.usageDetails.clear();
@@ -531,6 +555,8 @@ export {
   syncMutationControls,
   sessionRequest,
   runMutation,
+  startUsageLoad,
+  shownWindow,
   mutation,
   setConfirmAnchor,
   resolveConfirm,

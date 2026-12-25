@@ -7,6 +7,7 @@ import {
   api,
   escapeHtml,
   prefetchTimers,
+  startUsageLoad,
   state,
   toast,
   usageForKey,
@@ -106,10 +107,7 @@ function hideDailyTokensTip() {
 
 async function loadDashboard() {
   const el = $("#dash-content");
-  const requestSeq = state.dashboardRequestSeq + 1;
-
-  state.dashboardRequestSeq = requestSeq;
-  state.loadedWindows.usage = state.windowMs;
+  const load = startUsageLoad("usage");
   state.dashboardLoading = true;
   state.dashboardAbort?.abort();
   const controller = new AbortController();
@@ -124,22 +122,23 @@ async function loadDashboard() {
   }
 
   try {
-    const data = await api(
-      `/admin/usage/dashboard?windowMs=${state.windowMs}`,
-      { signal: controller.signal }
-    );
+    const data = await api(`/admin/usage/dashboard?windowMs=${load.windowMs}`, {
+      signal: controller.signal,
+    });
 
-    if (requestSeq !== state.dashboardRequestSeq) return;
+    if (!load.isCurrent()) return;
 
     state.dashboardData = data;
+    load.markLoaded();
     state.dashboardError = null;
   } catch (e) {
-    if (requestSeq !== state.dashboardRequestSeq) return;
+    if (!load.isCurrent()) return;
     const message = e instanceof Error ? e.message : "Failed to load usage";
     if (state.dashboardData) toast(message, "error");
     else state.dashboardError = message;
   } finally {
-    if (requestSeq === state.dashboardRequestSeq) {
+    if (load.isLatest()) {
+      load.finish();
       state.dashboardLoading = false;
       el.classList.remove("is-loading");
       renderOverviewWhenReady();
