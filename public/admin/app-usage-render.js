@@ -196,7 +196,9 @@ function attentionItems() {
       }
       const keys = keysUsing(account.id).filter((key) =>
         issues.some(
-          (issue) => issue.group === issues[0].group && issueAffects(issue, key)
+          (issue) =>
+            issue.group === issues[0].group &&
+            issueAffects(issue, key, account.provider)
         )
       );
       return { account, issues, keys };

@@ -754,15 +754,18 @@ const isRateLimitedWithData = (quota) =>
 const syncFailureText = (quota) =>
   isRateLimited(quota) ? "Rate limited" : "Sync failed";
 
-// One issue for the limits on every model and one for each other limit, the
-// longest wait first. A full limit Kleis can't tie to a model may not stop
+// One issue for each full or nearly full limit, the longest wait first. Of the
+// limits on every model, a nearly full one only counts when none is full, and
+// then only the fullest. A full limit Kleis can't tie to a model may not stop
 // anything, so it is only a warning.
 function limitIssues(account) {
   const live = accountWindows(account).filter((window) => !hasReset(window));
   const waitOf = (window) =>
     isWindowFull(window) ? (window.resetsAt ?? Infinity) : 0;
+  const general = live.filter(isLimitOnAll);
+  const full = general.filter(isWindowFull);
   return [
-    tightestWindow(live.filter(isLimitOnAll)),
+    ...(full.length ? full : [tightestWindow(general)]),
     ...live.filter((window) => !isLimitOnAll(window)),
   ]
     .filter((window) => window && windowSeverity(window))

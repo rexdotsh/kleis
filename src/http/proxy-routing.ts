@@ -236,24 +236,35 @@ export const isModelInScope = (input: {
   return candidates.some((candidate) => modelScopes.includes(candidate));
 };
 
-// The providers a key can send any request to. Each scoped model is tried on
-// the provider's own route, so "openai/…" never reaches Claude.
-export const reachableProviders = ({
+// The models a key can request from each provider it can reach, without their
+// prefix; null is every model. Each scoped model is tried on the provider's own
+// route, so "openai/…" never reaches Claude.
+export const reachableModels = ({
   providerScopes,
   modelScopes,
 }: {
   providerScopes: readonly Provider[] | null;
   modelScopes: readonly string[] | null;
-}): Provider[] =>
-  providers.filter(
-    (provider) =>
-      (!providerScopes?.length || providerScopes.includes(provider)) &&
-      (!modelScopes?.length ||
-        proxyRouteTable.some(
-          (route) =>
-            route.provider === provider &&
-            modelScopes.some((model) =>
-              isModelInScope({ model, route, modelScopes })
-            )
-        ))
-  );
+}): Partial<Record<Provider, string[] | null>> => {
+  const reachable: Partial<Record<Provider, string[] | null>> = {};
+  for (const provider of providers) {
+    if (providerScopes?.length && !providerScopes.includes(provider)) continue;
+    if (!modelScopes?.length) {
+      reachable[provider] = null;
+      continue;
+    }
+    const routes = proxyRouteTable.filter(
+      (route) => route.provider === provider
+    );
+    const models = modelScopes.flatMap((model) => {
+      const route = routes.find((candidate) =>
+        isModelInScope({ model, route: candidate, modelScopes })
+      );
+      return (
+        (route && parseModelForProxyRoute(model, route).upstreamModel) ?? []
+      );
+    });
+    if (models.length) reachable[provider] = models;
+  }
+  return reachable;
+};
