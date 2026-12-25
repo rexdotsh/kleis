@@ -7,10 +7,12 @@ import {
   api,
   escapeHtml,
   prefetchTimers,
+  shownWindow,
   startUsageLoad,
   state,
   toast,
   usageForKey,
+  usageDetail,
 } from "./app-core.js";
 import {
   formatCompact,
@@ -173,10 +175,6 @@ function pruneUsageDetails(kind, ids) {
     if (key.startsWith(`${kind}:`) && !ids.has(key.split(":")[1]))
       state.usageDetails.delete(key);
   }
-  for (const key of state.visibleUsageDetails.keys()) {
-    if (key.startsWith(`${kind}:`) && !ids.has(key.split(":")[1]))
-      state.visibleUsageDetails.delete(key);
-  }
 }
 
 function requestCachedDetail(cacheKey, path, render, notify) {
@@ -215,8 +213,13 @@ function requestCachedDetail(cacheKey, path, render, notify) {
   return pending.promise;
 }
 
-function requestUsageDetail(kind, id, { notify = true } = {}) {
-  const { windowMs } = state;
+// An open row's breakdown covers the same range as the row, so a range load
+// asks for its own before both change.
+function requestUsageDetail(
+  kind,
+  id,
+  { notify = true, windowMs = shownWindow(`${kind}s`) } = {}
+) {
   return requestCachedDetail(
     `${kind}:${id}:${windowMs}`,
     `/admin/${kind === "account" ? "accounts" : "keys"}/${id}/usage?windowMs=${windowMs}`,
@@ -266,8 +269,7 @@ function usageHasTraffic(kind, id) {
 
 async function waitForUsageDetail(kind, id, timeoutMs = 300) {
   if (!usageHasTraffic(kind, id)) return;
-  const { windowMs } = state;
-  const cached = state.usageDetails.get(`${kind}:${id}:${windowMs}`);
+  const cached = usageDetail(kind, id);
   const pending = requestUsageDetail(kind, id);
   if (cached?.data) return;
   await settleWithin(pending, timeoutMs);

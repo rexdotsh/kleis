@@ -81,7 +81,6 @@ const state = {
   enteringDetail: null,
   motionAnchor: null,
   usageDetails: new Map(),
-  visibleUsageDetails: new Map(),
   revealedKeyIds: new Set(),
   accountsRequestSeq: 0,
   keysRequestSeq: 0,
@@ -271,6 +270,10 @@ function startUsageLoad(tab) {
 // load is running or after it failed.
 const shownWindow = (tab) => state.loadedWindows[tab] ?? state.windowMs;
 
+// The breakdown of an account's or a key's usage over the range its row shows.
+const usageDetail = (kind, id) =>
+  state.usageDetails.get(`${kind}:${id}:${shownWindow(`${kind}s`)}`);
+
 function runMutation(operation, target, run) {
   const key = mutationKey(operation, target);
   const existing = state.pendingMutations.get(key);
@@ -405,7 +408,6 @@ function invalidateSessionRequests() {
   state.pendingMutations.clear();
   syncMutationControls();
   state.usageDetails.clear();
-  state.visibleUsageDetails.clear();
   for (const timer of prefetchTimers.values()) clearTimeout(timer);
   prefetchTimers.clear();
   setButtonBusy($("#login-btn"), false);
@@ -557,6 +559,7 @@ export {
   runMutation,
   startUsageLoad,
   shownWindow,
+  usageDetail,
   mutation,
   setConfirmAnchor,
   resolveConfirm,

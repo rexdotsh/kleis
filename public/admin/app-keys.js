@@ -42,7 +42,10 @@ async function loadKeyUsage() {
     const byId = usageMapFromList(usage.usage, "apiKeyId");
     const expanded = state.expandedKeyId;
     if (expanded && normalizeUsage(byId.get(expanded)).requestCount > 0)
-      await requestUsageDetail("key", expanded, { notify: false });
+      await requestUsageDetail("key", expanded, {
+        notify: false,
+        windowMs: load.windowMs,
+      });
     if (!load.isCurrent()) return;
     state.keyUsageById = byId;
     load.markLoaded();

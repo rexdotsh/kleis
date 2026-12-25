@@ -8,6 +8,7 @@ import {
   mutationAttributes,
   state,
   syncMutationControls,
+  usageDetail,
 } from "./app-core.js";
 import {
   DAY_MS,
@@ -53,10 +54,8 @@ function usagePanelHtml({ title, columns, head, body }, message, loading) {
 const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Rate-limited", "Errors", "Tokens", "Cache hit rate", "First response"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
 
 function usageSlotHtml(kind, id) {
-  const { windowMs } = state;
-  const entry = state.usageDetails.get(`${kind}:${id}:${windowMs}`);
-  const data = entry?.data || state.visibleUsageDetails.get(`${kind}:${id}`);
-  if (entry?.data) state.visibleUsageDetails.set(`${kind}:${id}`, entry.data);
+  const entry = usageDetail(kind, id);
+  const data = entry?.data;
   const loading = !data && entry?.status !== "error";
   const message = entry?.status === "error" ? entry.error : "";
   return [

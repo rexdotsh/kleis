@@ -199,7 +199,10 @@ async function loadAccountUsage() {
     const byId = usageMapFromList(usage.usage, "providerAccountId");
     const expanded = state.expandedAccountId;
     if (expanded && normalizeUsage(byId.get(expanded)).requestCount > 0)
-      await requestUsageDetail("account", expanded, { notify: false });
+      await requestUsageDetail("account", expanded, {
+        notify: false,
+        windowMs: load.windowMs,
+      });
     if (!load.isCurrent()) return;
     state.accountUsageById = byId;
     load.markLoaded();
