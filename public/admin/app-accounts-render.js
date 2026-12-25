@@ -9,6 +9,7 @@ import {
   mutationAttributes,
   state,
   syncMutationControls,
+  shownWindow,
 } from "./app-core.js";
 import {
   CODEX_PLAN_LABELS,
@@ -427,7 +428,7 @@ function accountDetailHtml(account) {
       ...limitFacts(account),
       tokenFact(account),
       reauthLinkFact(account),
-      usageFact(accountUsageForId(account.id), state.windowMs),
+      usageFact(accountUsageForId(account.id), shownWindow("accounts")),
       tokensFact(accountUsageForId(account.id)),
       accountFact(account),
     ].join("")}</div>
@@ -463,7 +464,7 @@ function groupHtml(provider, status, count) {
   const name = providerName(provider);
   return `<div class="group t-acc" data-flip="group:${provider}">
     <span class="group-name"><span class="cap">${escapeHtml(name)}</span><span class="muted small">${count}</span><button class="switch" type="button" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(name)} enabled" title="${enabled ? "Enabled" : "Disabled"}" data-action="toggle-provider" data-provider="${provider}" data-enabled="${enabled ? "false" : "true"}" ${mutationAttributes("toggle-provider", provider)}></button>${enabled ? "" : '<span class="tag">Disabled</span>'}</span>
-    ${accountColumnsHtml(`Requests ${escapeHtml(usageWindowLabel(state.windowMs))}`)}
+    ${accountColumnsHtml(`Requests ${escapeHtml(usageWindowLabel(shownWindow("accounts")))}`)}
   </div>`;
 }
 

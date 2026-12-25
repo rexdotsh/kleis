@@ -8,6 +8,7 @@ import {
   parseCommaSeparatedList,
   runMutation,
   sessionRequest,
+  startUsageLoad,
   state,
   toast,
   trimmedOrNull,
@@ -34,33 +35,34 @@ import {
 import { renderDashboard } from "./app-usage-render.js";
 
 async function loadKeyUsage() {
-  const requestSeq = ++state.keyUsageRequestSeq;
-  state.loadedWindows.keys = state.windowMs;
+  const load = startUsageLoad("keys");
   try {
-    const usage = await api(`/admin/keys/usage?windowMs=${state.windowMs}`);
-    if (requestSeq !== state.keyUsageRequestSeq) return;
+    const usage = await api(`/admin/keys/usage?windowMs=${load.windowMs}`);
+    if (!load.isCurrent()) return;
     const byId = usageMapFromList(usage.usage, "apiKeyId");
     const expanded = state.expandedKeyId;
     if (expanded && normalizeUsage(byId.get(expanded)).requestCount > 0)
       await requestUsageDetail("key", expanded, { notify: false });
-    if (requestSeq !== state.keyUsageRequestSeq) return;
+    if (!load.isCurrent()) return;
     state.keyUsageById = byId;
+    load.markLoaded();
     renderKeys();
   } catch (e) {
-    if (requestSeq !== state.keyUsageRequestSeq) return;
-    toast(e.message, "error");
+    if (load.isCurrent()) toast(e.message, "error");
+  } finally {
+    load.finish();
   }
 }
 
 async function loadKeys() {
   const requestSeq = ++state.keysRequestSeq;
-  state.loadedWindows.keys = state.windowMs;
+  const load = startUsageLoad("keys");
   invalidateUsageDetails("key");
   if (!state.keysLoaded) showLoading("keys-list");
   try {
     const [keysResult, usageResult] = await Promise.allSettled([
       api("/admin/keys"),
-      api(`/admin/keys/usage?windowMs=${state.windowMs}`),
+      api(`/admin/keys/usage?windowMs=${load.windowMs}`),
     ]);
 
     if (keysResult.status !== "fulfilled") {
@@ -74,16 +76,19 @@ async function loadKeys() {
     pruneUsageDetails("key", state.keysById);
     state.keysLoaded = true;
 
-    if (usageResult.status === "fulfilled") {
-      state.keyUsageById = usageMapFromList(
-        usageResult.value.usage,
-        "apiKeyId"
-      );
-    } else {
-      toast(
-        usageResult.reason?.message || "Failed to load API key usage",
-        "error"
-      );
+    if (load.isCurrent()) {
+      if (usageResult.status === "fulfilled") {
+        state.keyUsageById = usageMapFromList(
+          usageResult.value.usage,
+          "apiKeyId"
+        );
+        load.markLoaded();
+      } else {
+        toast(
+          usageResult.reason?.message || "Failed to load API key usage",
+          "error"
+        );
+      }
     }
 
     renderKeys();
@@ -97,6 +102,8 @@ async function loadKeys() {
       $("#keys-list").innerHTML =
         `<div class="empty-state"><p class="err">${escapeHtml(e.message)}</p></div>`;
     toast(e.message, "error");
+  } finally {
+    load.finish();
   }
 }
 

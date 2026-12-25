@@ -45,7 +45,7 @@ import {
 } from "./app-keys.js";
 import { renderKeys, renderOpenCodeSetup } from "./app-keys-render.js";
 import { reauthorizeAccount, setSignIn } from "./app-oauth.js";
-import { accountName, usageWindowLabel } from "./app-render-shared.js";
+import { usageWindowLabel } from "./app-render-shared.js";
 import { canUseReset } from "./app-resets.js";
 import {
   loadDashboard,
@@ -120,7 +120,10 @@ const keyActions = {
   "delete-key": deleteKey,
   "show-account": (_id, button) => showAccount(button.dataset.accountId),
   "toggle-free-tier": (_id, button) => toggleFreeTier(button),
-  "clear-filter": () => clearFilter("#keys-filter", "keyFilter", renderKeys),
+  "clear-filter": () => {
+    state.keyAccountId = null;
+    clearFilter("#keys-filter", "keyFilter", renderKeys);
+  },
   "toggle-revoked": (_id, button) => toggleRevokedKeys(button),
 };
 
@@ -356,6 +359,7 @@ async function showAccount(id) {
 
 async function showKey(id) {
   if (!keyById(id)) return;
+  state.keyAccountId = null;
   if (state.keyFilter) {
     state.keyFilter = "";
     $("#keys-filter").value = "";
@@ -381,11 +385,14 @@ const USAGE_LOADERS = {
 const TABS = ["usage", "accounts", "keys"];
 const WINDOWS = [3_600_000, 21_600_000, 86_400_000, 604_800_000, 2_592_000_000];
 
+// "oauth" is in bookmarks and installed app shortcuts.
+const ADD_ACCOUNT_HASHES = ["add-account", "oauth", "connect"];
+
 // The tab and time range live in the URL: #accounts?range=7d.
 function readLocation() {
   const [name, query] = location.hash.slice(1).split("?");
   const range = new URLSearchParams(query).get("range");
-  const adding = name === "add-account";
+  const adding = ADD_ACCOUNT_HASHES.includes(name);
   return {
     adding,
     tab: adding ? "accounts" : TABS.includes(name) ? name : "usage",
@@ -405,7 +412,11 @@ function writeLocation(tab) {
 
 // Only the visible tab loads a new range; the others load it when opened.
 function loadWindow(tab) {
-  if (state.sessionActive && state.loadedWindows[tab] !== state.windowMs)
+  if (
+    state.sessionActive &&
+    state.loadedWindows[tab] !== state.windowMs &&
+    state.usageLoads[tab]?.windowMs !== state.windowMs
+  )
     runAction(USAGE_LOADERS[tab]());
 }
 
@@ -452,11 +463,9 @@ function switchToTab(name) {
 
 // Lists the keys that route to an account.
 function showKeysOf(id) {
-  const name = accountName(accountById(id));
-  state.keyFilter = name;
-  $("#keys-filter").value = name;
+  state.keyAccountId = id;
   switchToTab("keys");
-  renderKeys();
+  clearFilter("#keys-filter", "keyFilter", renderKeys);
 }
 
 const isTyping = (target) =>
