@@ -549,7 +549,7 @@ function spanLabel(seconds, fallback) {
   return hours >= 24 && hours % 24 === 0 ? `${hours / 24}d` : `${hours}h`;
 }
 
-function windowEntry(label, window, { named, spanMs, fetchedAt }) {
+function windowEntry(label, window, { scope, spanMs, fetchedAt }) {
   const percent = window?.usedPercent ?? window?.utilization;
   if (typeof percent !== "number" || !Number.isFinite(percent)) return null;
   let resetsAt = quotaTimestamp(window?.resetAt ?? window?.resetsAt);
@@ -563,7 +563,8 @@ function windowEntry(label, window, { named, spanMs, fetchedAt }) {
   }
   return {
     label,
-    named,
+    scope,
+    named: scope.kind !== "all",
     spanMs: window.windowSeconds > 0 ? window.windowSeconds * 1000 : spanMs,
     percent: Math.max(0, Math.min(100, percent)),
     resetsAt,
@@ -573,7 +574,7 @@ function windowEntry(label, window, { named, spanMs, fetchedAt }) {
 const CLAUDE_LIMIT_NAMES = {
   five_hour: "5h",
   seven_day: "7d",
-  seven_day_overage_included: "7d",
+  seven_day_overage_included: "Fable 7d",
   seven_day_opus: "Opus 7d",
   seven_day_sonnet: "Sonnet 7d",
   seven_day_cowork: "Cowork 7d",
@@ -582,7 +583,6 @@ const CLAUDE_LIMIT_NAMES = {
 };
 
 function claudeWindowLabel(key) {
-  if (key === "seven_day_overage_included") return "7d incl. extra";
   return (
     CLAUDE_LIMIT_NAMES[key] ||
     `${key.replace(/^seven_day_/, "").replaceAll("_", " ")} 7d`
@@ -604,6 +604,7 @@ function claudeNamedWindows(subscription) {
           previous?.utilization > window.utilization
             ? (previous.resetsAt ?? window.resetsAt)
             : (window.resetsAt ?? previous?.resetsAt),
+        scope: window.scope ?? previous?.scope,
       },
     ]);
   };
@@ -612,6 +613,7 @@ function claudeNamedWindows(subscription) {
       add(`${limit.modelDisplayName || limit.modelId || "Scoped"} 7d`, {
         utilization: limit.percent,
         resetsAt: limit.resetsAt,
+        scope: limit.scope,
       });
   }
   for (const [key, window] of Object.entries(
@@ -645,17 +647,21 @@ function accountWindows(account) {
   const { fetchedAt } = account.quota;
   return [
     windowEntry(spanLabel(primary?.windowSeconds, "5h"), primary, {
-      named: false,
+      scope: { kind: "all" },
       spanMs: claude ? 5 * 3_600_000 : null,
       fetchedAt,
     }),
     windowEntry(spanLabel(secondary?.windowSeconds, "7d"), secondary, {
-      named: false,
+      scope: { kind: "all" },
       spanMs: week,
       fetchedAt,
     }),
     ...named.map(([label, window]) =>
-      windowEntry(label, window, { named: true, spanMs: week, fetchedAt })
+      windowEntry(label, window, {
+        scope: window?.scope ?? { kind: "unknown" },
+        spanMs: week,
+        fetchedAt,
+      })
     ),
   ].filter(Boolean);
 }
@@ -673,30 +679,33 @@ function limitSeverity(percent) {
 const windowSeverity = (window) =>
   hasReset(window) ? "" : limitSeverity(window.percent);
 
-// The limit that decides when the account is usable: the last full one to
-// reset, or the fullest. Model limits only count once they are close to full,
-// and never ahead of a full limit on every model. Windows past their reset
-// only count when nothing newer is known.
+// The full limit that resets last, or else the fullest one.
+const tightestWindow = (windows) =>
+  windows.reduce((tightest, window) => {
+    if (!tightest) return window;
+    const full = isWindowFull(window);
+    if (full !== isWindowFull(tightest)) return full ? window : tightest;
+    const later = full
+      ? (window.resetsAt ?? Infinity) > (tightest.resetsAt ?? Infinity)
+      : window.percent > tightest.percent;
+    return later ? window : tightest;
+  }, null);
+
+const isLimitOnAll = ({ scope }) => scope.kind === "all";
+
+// The limit that decides when the account is usable. Model limits only count
+// once they are close to full, and never ahead of a full limit on every model.
+// Windows past their reset only count when nothing newer is known.
 function decidingWindow(account) {
   const all = accountWindows(account);
   const live = all.filter((window) => !hasReset(window));
   const windows = live.length ? live : all;
-  const full = windows.filter(isWindowFull);
-  const general = full.filter((window) => !window.named);
-  if (full.length) {
-    return (general.length ? general : full).reduce((last, window) =>
-      (window.resetsAt ?? Infinity) > (last.resetsAt ?? Infinity)
-        ? window
-        : last
-    );
-  }
-  return windows
-    .filter((window) => !window.named || windowSeverity(window))
-    .reduce(
-      (tightest, window) =>
-        !tightest || window.percent > tightest.percent ? window : tightest,
-      null
-    );
+  const general = tightestWindow(windows.filter(isLimitOnAll));
+  if (general && isWindowFull(general)) return general;
+  const models = windows.filter(
+    (window) => window.scope.kind === "model" && windowSeverity(window)
+  );
+  return tightestWindow([general, ...models].filter(Boolean));
 }
 
 // How much of the window has passed, in percent; null when unknown.
@@ -731,14 +740,10 @@ const isSignInExpired = (account) =>
   account.provider === "claude" &&
   tokenStatus(account.expiresAt).class !== "active";
 
-const isTokenRejected = (account) =>
-  !isRefreshRetrying(account) &&
-  [401, 403].includes(account.quota?.errorStatus);
-
+// A token the provider rejects ends up as "reauthorize". A limits check that
+// answers 401 or 403 proves less: the account may still serve requests.
 const needsReauthorization = (account) =>
-  isSignInExpired(account) ||
-  account.lastRefreshStatus === "reauthorize" ||
-  isTokenRejected(account);
+  isSignInExpired(account) || account.lastRefreshStatus === "reauthorize";
 
 const isRateLimited = (quota) => quota?.errorStatus === 429;
 
@@ -749,13 +754,37 @@ const isRateLimitedWithData = (quota) =>
 const syncFailureText = (quota) =>
   isRateLimited(quota) ? "Rate limited" : "Sync failed";
 
-const modelSlug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-
-// The model a limit is for ("opus" for "Opus 7d"); null when it covers all.
-const limitedModel = ({ named, label }) =>
-  named && !/^\d/.test(label)
-    ? modelSlug(label.replace(/ \d+[a-z]$/, ""))
-    : null;
+// One issue for the limits on every model and one for each other limit, the
+// longest wait first. A full limit Kleis can't tie to a model may not stop
+// anything, so it is only a warning.
+function limitIssues(account) {
+  const live = accountWindows(account).filter((window) => !hasReset(window));
+  const waitOf = (window) =>
+    isWindowFull(window) ? (window.resetsAt ?? Infinity) : 0;
+  return [
+    tightestWindow(live.filter(isLimitOnAll)),
+    ...live.filter((window) => !isLimitOnAll(window)),
+  ]
+    .filter((window) => window && windowSeverity(window))
+    .sort((a, b) =>
+      waitOf(a) === waitOf(b) ? b.percent - a.percent : waitOf(b) - waitOf(a)
+    )
+    .map((window) => {
+      const full = isWindowFull(window);
+      const blocks = full && window.scope.kind !== "unknown";
+      return {
+        group: blocks ? "blocked" : "hot",
+        severity: blocks ? "err" : "warn",
+        text: full
+          ? `${window.label} limit full`
+          : `${window.label} at ${Math.round(window.percent)}%`,
+        when: window.resetsAt
+          ? `resets ${resetCountdown(window.resetsAt)}`
+          : "",
+        scope: window.scope,
+      };
+    });
+}
 
 // Worst first.
 const ISSUE_GROUPS = ["broken", "blocked", "soon", "hot"];
@@ -802,36 +831,17 @@ function accountIssues(account) {
     });
   }
   const quota = tokenDead ? null : account.quota;
-  if (quota && isTokenRejected(account)) {
-    issues.push({
-      group: "broken",
-      severity: "err",
-      text: `provider rejected the token (${quota.errorStatus}), reauthorize`,
-      when: "",
-    });
-  } else if (quota?.error && !isRateLimitedWithData(quota)) {
+  if (quota?.error && !isRateLimitedWithData(quota)) {
     issues.push({
       group: "soon",
       severity: "warn",
-      text: isRateLimited(quota) ? "limits rate limited" : "limit sync failed",
+      text: isRateLimited(quota)
+        ? "limits rate limited"
+        : `limit sync failed${quota.errorStatus ? ` (${quota.errorStatus})` : ""}`,
       when: "",
     });
   }
-  const limit = decidingWindow(account);
-  const severity = limit ? windowSeverity(limit) : "";
-  if (severity) {
-    issues.push({
-      group: severity === "err" ? "blocked" : "hot",
-      severity,
-      text:
-        severity === "err"
-          ? `${limit.label} limit full`
-          : `${limit.label} at ${Math.round(limit.percent)}%`,
-      when: limit.resetsAt ? `resets ${resetCountdown(limit.resetsAt)}` : "",
-      model: limitedModel(limit),
-    });
-  }
-  return issues.sort(
+  return [...issues, ...limitIssues(account)].sort(
     (a, b) => ISSUE_GROUPS.indexOf(a.group) - ISSUE_GROUPS.indexOf(b.group)
   );
 }
@@ -903,7 +913,6 @@ export {
   elapsedPercent,
   reauthorizeDeadline,
   needsReauthorization,
-  modelSlug,
   isRateLimited,
   isRateLimitedWithData,
   syncFailureText,

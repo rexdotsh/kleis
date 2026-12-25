@@ -190,12 +190,14 @@ function attentionItems() {
         issues.splice(at < 0 ? issues.length : at, 0, {
           group: "soon",
           severity: expiring.usable ? "warn" : "",
-          text: `${expiring.text} unused${expiring.usable ? "" : ", usable once a limit is full"}`,
+          text: `${expiring.text} unused${expiring.note ? `, ${expiring.note}` : ""}`,
           when: "",
         });
       }
       const keys = keysUsing(account.id).filter((key) =>
-        issues.some((issue) => issueAffects(issue, key))
+        issues.some(
+          (issue) => issue.group === issues[0].group && issueAffects(issue, key)
+        )
       );
       return { account, issues, keys };
     })
