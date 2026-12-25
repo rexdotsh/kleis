@@ -675,9 +675,12 @@ const windowSeverity = (window) =>
 
 // The limit that decides when the account is usable: the last full one to
 // reset, or the fullest. Model limits only count once they are close to full,
-// and never ahead of a full limit on every model.
+// and never ahead of a full limit on every model. Windows past their reset
+// only count when nothing newer is known.
 function decidingWindow(account) {
-  const windows = accountWindows(account);
+  const all = accountWindows(account);
+  const live = all.filter((window) => !hasReset(window));
+  const windows = live.length ? live : all;
   const full = windows.filter(isWindowFull);
   const general = full.filter((window) => !window.named);
   if (full.length) {
@@ -717,20 +720,25 @@ function reauthorizeDeadline(account) {
     : null;
 }
 
-function hasTokenFailure(account) {
-  return (
-    (account.lastRefreshStatus && account.lastRefreshStatus !== "success") ||
-    account.quota?.errorStatus === 401 ||
-    account.quota?.errorStatus === 403
-  );
-}
+// Kleis renews Codex tokens by itself and retries when that fails, so only a
+// refused renewal needs a new sign-in. Claude's are never renewed.
+const isRefreshRetrying = (account) =>
+  account.provider === "codex" &&
+  Boolean(account.lastRefreshStatus) &&
+  !["success", "reauthorize"].includes(account.lastRefreshStatus);
 
-function needsReauthorization(account) {
-  return (
-    tokenStatus(account.expiresAt).class !== "active" ||
-    hasTokenFailure(account)
-  );
-}
+const isSignInExpired = (account) =>
+  account.provider === "claude" &&
+  tokenStatus(account.expiresAt).class !== "active";
+
+const isTokenRejected = (account) =>
+  !isRefreshRetrying(account) &&
+  [401, 403].includes(account.quota?.errorStatus);
+
+const needsReauthorization = (account) =>
+  isSignInExpired(account) ||
+  account.lastRefreshStatus === "reauthorize" ||
+  isTokenRejected(account);
 
 const isRateLimited = (quota) => quota?.errorStatus === 429;
 
@@ -741,30 +749,45 @@ const isRateLimitedWithData = (quota) =>
 const syncFailureText = (quota) =>
   isRateLimited(quota) ? "Rate limited" : "Sync failed";
 
+const modelSlug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+
+// The model a limit is for ("opus" for "Opus 7d"); null when it covers all.
+const limitedModel = ({ named, label }) =>
+  named && !/^\d/.test(label)
+    ? modelSlug(label.replace(/ \d+[a-z]$/, ""))
+    : null;
+
 // Worst first.
 const ISSUE_GROUPS = ["broken", "blocked", "soon", "hot"];
 
 function accountIssues(account) {
   const issues = [];
-  const claude = account.provider === "claude";
-  if (tokenStatus(account.expiresAt).class === "expired") {
+  const refreshedAt = account.lastRefreshAt
+    ? relativeTime(account.lastRefreshAt)
+    : "";
+  if (isSignInExpired(account)) {
     issues.push({
       group: "broken",
       severity: "err",
-      text: claude ? "needs reauthorization" : "token expired, reauthorize",
+      text: "needs reauthorization",
       when: `expired ${relativeTime(account.expiresAt)}`,
     });
-  } else if (
-    account.lastRefreshStatus &&
-    account.lastRefreshStatus !== "success"
-  ) {
+  } else if (account.lastRefreshStatus === "reauthorize") {
     issues.push({
       group: "broken",
       severity: "err",
-      text: claude
-        ? "needs reauthorization"
-        : `token refresh failed (${account.lastRefreshStatus})`,
-      when: account.lastRefreshAt ? relativeTime(account.lastRefreshAt) : "",
+      text: "needs reauthorization",
+      when: refreshedAt,
+    });
+  } else if (isRefreshRetrying(account)) {
+    const expired = tokenStatus(account.expiresAt).class === "expired";
+    issues.push({
+      group: expired ? "blocked" : "soon",
+      severity: expired ? "err" : "warn",
+      text: expired
+        ? "token expired, retrying the refresh"
+        : "token refresh failed, retrying",
+      when: refreshedAt,
     });
   }
   // A dead token also fails limit syncs; that is not a separate issue.
@@ -779,7 +802,7 @@ function accountIssues(account) {
     });
   }
   const quota = tokenDead ? null : account.quota;
-  if (quota?.errorStatus === 401 || quota?.errorStatus === 403) {
+  if (quota && isTokenRejected(account)) {
     issues.push({
       group: "broken",
       severity: "err",
@@ -805,6 +828,7 @@ function accountIssues(account) {
           ? `${limit.label} limit full`
           : `${limit.label} at ${Math.round(limit.percent)}%`,
       when: limit.resetsAt ? `resets ${resetCountdown(limit.resetsAt)}` : "",
+      model: limitedModel(limit),
     });
   }
   return issues.sort(
@@ -873,12 +897,13 @@ export {
   accountWindows,
   isWindowFull,
   limitSeverity,
+  hasReset,
   windowSeverity,
   decidingWindow,
   elapsedPercent,
   reauthorizeDeadline,
   needsReauthorization,
-  hasTokenFailure,
+  modelSlug,
   isRateLimited,
   isRateLimitedWithData,
   syncFailureText,

@@ -25,7 +25,6 @@ import {
   formatCompact,
   formatMetadataForInput,
   hasTraffic,
-  hasTokenFailure,
   icon,
   isAccountServing,
   isRateLimited,
@@ -137,12 +136,9 @@ function accountRowHtml(account, serving, grouped = false) {
   let dot = "off";
   if (serving)
     dot = issues[0]?.severity || (account.isPrimary ? "primary" : "");
-  let tokenNote = "";
-  if (account.provider === "claude" && needsReauthorization(account))
-    tokenNote = "Needs reauthorization";
-  else if (tokenStatus(account.expiresAt).class === "expired")
-    tokenNote = "Token expired";
-  else if (hasTokenFailure(account)) tokenNote = "Reauthorize";
+  const tokenNote = needsReauthorization(account)
+    ? "Needs reauthorization"
+    : "";
   const windows = rowWindows(account);
   const reset = decidingWindow(account);
   const resetSeverity = reset ? windowSeverity(reset) : "";
@@ -284,10 +280,9 @@ function tokenFact(account) {
     account.lastRefreshStatus && account.lastRefreshStatus !== "success";
   let value = "Active";
   if (account.enabled === false) value = "Disabled";
-  else if (expired) value = '<span class="err">Expired</span>';
-  else if (needsReauthorization(account)) {
+  else if (needsReauthorization(account))
     value = '<span class="err">Needs reauthorization</span>';
-  }
+  else if (expired) value = "Renews on next use";
   let expiry = "no expiry recorded";
   if (account.expiresAt) {
     expiry = expired
@@ -296,7 +291,10 @@ function tokenFact(account) {
   }
   let refresh = "never refreshed";
   if (refreshFailed) {
-    refresh = `<span class="err">refresh failed: ${escapeHtml(account.lastRefreshStatus)}</span>`;
+    refresh =
+      account.lastRefreshStatus === "reauthorize"
+        ? '<span class="err">refresh refused</span>'
+        : `<span class="warn">refresh failed (${escapeHtml(account.lastRefreshStatus)}), retrying</span>`;
   } else if (account.lastRefreshAt) {
     refresh = `refreshed ${escapeHtml(relativeTime(account.lastRefreshAt))}`;
   }

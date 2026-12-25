@@ -242,6 +242,18 @@ describe("request usage token accounting", () => {
     expect(failures).toMatchObject([
       { apiKeyId: quiet, providerAccountId: "full", rateLimitCount: 1 },
     ]);
+
+    for (let index = 0; index < 120; index++) await record(500, 2, "failing");
+    const crowded = await getDashboardUsage(
+      database,
+      now - 3_600_000,
+      3_600_000
+    );
+    expect(crowded.failures.map((row) => row.apiKeyId)).not.toContain(quiet);
+    expect(crowded).toMatchObject({
+      failureCount: 121,
+      rateLimitedKeyCount: 1,
+    });
   });
 
   test("breaks a key's usage down by the account that served it", async () => {

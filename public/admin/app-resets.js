@@ -4,6 +4,7 @@ import {
   accountName,
   accountWindows,
   claudeWindowLabel,
+  hasReset,
   isWindowFull,
   kbd,
   limitSeverity,
@@ -29,9 +30,7 @@ const canUseReset = (account) => Boolean(account?.resets?.offer);
 // A window whose reset time has passed is empty, whatever it last showed.
 const currentWindows = (account) =>
   accountWindows(account).map((window) =>
-    window.resetsAt && window.resetsAt <= Date.now()
-      ? { ...window, percent: 0 }
-      : window
+    hasReset(window) ? { ...window, percent: 0 } : window
   );
 
 // Whether a reset would make a blocked account usable.

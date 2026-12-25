@@ -22,6 +22,7 @@ import {
 import { normalizeEditableText, resolvePatchedValue } from "../../utils/patch";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
 import { normalizeStringList } from "../../utils/string-list";
+import { reachableProviders } from "../proxy-routing";
 import { resolveExternalRequestUrl } from "../utils/request-origin";
 import { resolveUsageWindow, usageWindowQuerySchema } from "./usage-window";
 
@@ -121,6 +122,7 @@ type ApiKeyRecord = Awaited<ReturnType<typeof listApiKeys>>[number];
 
 const toApiKeyView = (requestUrl: URL, key: ApiKeyRecord) => ({
   ...key,
+  reachableProviders: reachableProviders(key),
   scopedModelsUrl: key.modelsDiscoveryToken
     ? `${requestUrl.origin}/api/${key.modelsDiscoveryToken}`
     : null,

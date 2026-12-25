@@ -32,7 +32,7 @@ import {
   usageWindowLabel,
 } from "./app-render-shared.js";
 import { expiringReset, resetUnblocks } from "./app-resets.js";
-import { keysUsing } from "./app-routes.js";
+import { issueAffects, keysUsing } from "./app-routes.js";
 
 /* Usage inside expanded rows */
 
@@ -194,7 +194,10 @@ function attentionItems() {
           when: "",
         });
       }
-      return { account, issues, keys: keysUsing(account.id) };
+      const keys = keysUsing(account.id).filter((key) =>
+        issues.some((issue) => issueAffects(issue, key))
+      );
+      return { account, issues, keys };
     })
     .filter(({ issues }) => issues.length)
     .sort((a, b) => b.keys.length - a.keys.length);
@@ -274,11 +277,7 @@ function kpisHtml(data, metrics, windowLabel) {
   );
   const requestsDelta = deltaText(metrics.requestCount, previous.requestCount);
   const errors = errorCount(metrics);
-  const limitedKeys = new Set(
-    (data.failures || [])
-      .filter((row) => row.rateLimitCount)
-      .map((row) => row.apiKeyId)
-  ).size;
+  const limitedKeys = data.rateLimitedKeyCount;
   const repaid = cacheMisses(data).total;
   const failures = data.failures?.length ? "failures" : "";
   return `<div class="kpis">${[
@@ -353,7 +352,11 @@ function failuresPanelHtml(data) {
       return `<div class="row t-fail"${link}><span class="ellipsis">${apiKeyDisplayHtml(row.apiKeyId)} <span class="muted">\u2192 ${accountDisplayHtml(row.providerAccountId)}</span></span><span class="num">${formatCount(usage.rateLimitCount)}</span><span class="num${errors ? " warn" : ""}" title="${escapeHtml(kinds)}">${formatCount(errors)}</span><span class="num muted d">${share}% of ${formatCount(usage.requestCount)}</span></div>`;
     })
     .join("");
-  return `<div class="sh"><h2>Failed requests</h2><span class="muted small">by key and account</span></div><div class="list dashboard-table"><div class="row thead t-fail"><span>Key</span><span class="num">Rate-limited</span><span class="num">Errors</span><span class="num d">Share</span></div>${rows}</div>`;
+  const omitted = data.failureCount - data.failures.length;
+  const more = omitted
+    ? `<p class="list-note muted">${formatCount(omitted)} more with fewer failures</p>`
+    : "";
+  return `<div class="sh"><h2>Failed requests</h2><span class="muted small">by key and account</span></div><div class="list dashboard-table"><div class="row thead t-fail"><span>Key</span><span class="num">Rate-limited</span><span class="num">Errors</span><span class="num d">Share</span></div>${rows}${more}</div>`;
 }
 
 const CACHE_MISS_REASONS = [
