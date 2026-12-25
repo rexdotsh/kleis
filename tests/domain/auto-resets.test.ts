@@ -9,16 +9,19 @@ import {
   test,
 } from "bun:test";
 
+import { eq } from "drizzle-orm";
+
+import { findProviderAccountById } from "../../src/db/repositories/provider-accounts";
 import {
-  findProviderAccountById,
   listAutoResetAccounts,
-} from "../../src/db/repositories/provider-accounts";
-import { startResetSpend } from "../../src/db/repositories/reset-spends";
+  startResetSpend,
+} from "../../src/db/repositories/reset-spends";
 import { providerAccounts } from "../../src/db/schema";
 import { createAutoResets } from "../../src/domain/providers/auto-resets";
 import {
   expireProviderAccountTracking,
   listProviderAccountQuotas,
+  recordProviderAccountLiveLimits,
   setAccountSnapshotStore,
 } from "../../src/domain/providers/provider-account-tracking";
 import { createResetDatabase } from "../helpers/reset-database";
@@ -50,6 +53,8 @@ describe("automatic resets", () => {
   let limits: Limits;
   let spends: number;
   let reads: number;
+  let duringRead: (() => Promise<unknown>) | null;
+  let scheduled: (() => void)[];
   let mocks: ReturnType<typeof spyOn>[];
 
   const at = (offsetMs: number) =>
@@ -161,17 +166,21 @@ describe("automatic resets", () => {
     limits = FULL;
     spends = 0;
     reads = 0;
-    globalThis.fetch = ((input: string | URL | Request) =>
-      Promise.resolve(
-        Response.json(answer(new URL(String(input)).pathname))
-      )) as typeof fetch;
+    duringRead = null;
+    scheduled = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const { pathname } = new URL(String(input));
+      if (pathname.endsWith("/usage")) await duringRead?.();
+      return Response.json(answer(pathname));
+    }) as typeof fetch;
     mocks = [
       spyOn(console, "info").mockImplementation(() => undefined),
       spyOn(console, "warn").mockImplementation(() => undefined),
-      // Keeps the confirming read after a spend from outliving the test.
-      spyOn(globalThis, "setTimeout").mockImplementation((() => ({
-        unref: () => undefined,
-      })) as unknown as typeof setTimeout),
+      // Holds the confirming read after a spend until a test runs it.
+      spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void) => {
+        scheduled.push(run);
+        return { unref: () => undefined };
+      }) as unknown as typeof setTimeout),
     ];
   });
 
@@ -251,6 +260,71 @@ describe("automatic resets", () => {
     }
   );
 
+  test("an automatic Claude spend is never followed by a read", async () => {
+    await addAccount("claude");
+    const before = reads;
+    await createAutoResets(fixture.database)();
+    for (const run of scheduled) run();
+    await Bun.sleep(0);
+    expect(spends).toBe(1);
+    expect(reads).toBe(before);
+  });
+
+  test.each<[string, Partial<typeof providerAccounts.$inferInsert>]>([
+    ["opted out", { autoUseResets: false }],
+    ["was disabled", { enabled: false }],
+    ["needs a new sign-in", { lastRefreshStatus: "reauthorize" }],
+  ])("an account that %s is left alone", async (_what, change) => {
+    const id = await addAccount("codex");
+    const before = reads;
+    const apply = () =>
+      fixture.contender
+        .update(providerAccounts)
+        .set(change)
+        .where(eq(providerAccounts.id, id));
+    duringRead = apply;
+    await createAutoResets(fixture.database)();
+    expect(spends).toBe(0);
+    expect(reads).toBe(before + 1);
+    // Known from the start, not even the limits are read.
+    await createAutoResets(fixture.database)();
+    expect(reads).toBe(before + 1);
+  });
+
+  test("a recent spend by another process stops the Codex read too", async () => {
+    const providerAccountId = await addAccount("codex");
+    const before = reads;
+    await startResetSpend(
+      fixture.contender,
+      { provider: "codex", providerAccountId, itemId: "credit_fake_a" },
+      startedAt
+    );
+    at(20 * MINUTE);
+    await createAutoResets(fixture.database)();
+    expect(spends).toBe(0);
+    expect(reads).toBe(before);
+  });
+
+  test("a spend whose outcome is unknown is only repeated once a later read still offers the reset", async () => {
+    limits = { ...EXPIRING, resetExpiresIn: 20 * HOUR };
+    const providerAccountId = await addAccount("claude");
+    at(10 * HOUR);
+    await startResetSpend(
+      fixture.contender,
+      { provider: "claude", providerAccountId, itemId: "grant_fake" },
+      startedAt
+    );
+    // The first check gives up on that spend, the second is over an hour later.
+    for (const hours of [18.1, 19.2]) {
+      at(hours * HOUR);
+      await createAutoResets(fixture.database)();
+    }
+    expect(spends).toBe(0);
+    await poll(providerAccountId);
+    await createAutoResets(fixture.database)();
+    expect(spends).toBe(1);
+  });
+
   test("Codex limits that cleared since the last read are read again first", async () => {
     await addAccount("codex");
     limits = { ...FULL, weekPercent: 3 };
@@ -274,10 +348,22 @@ describe("automatic resets", () => {
   });
 
   test("an old Claude reading of a full limit doesn't spend a reset", async () => {
-    await addAccount("claude");
+    const id = await addAccount("claude");
+    const account = await findProviderAccountById(fixture.database, id);
+    if (!account) throw new Error("account missing");
     at(HOUR);
+    const respond = (window: "five_hour" | "seven_day", utilization: number) =>
+      recordProviderAccountLiveLimits(account, {
+        provider: "claude",
+        windows: { [window]: { utilization } },
+      });
+    // Newer traffic that says nothing about the full limit.
+    respond("five_hour", 5);
     await createAutoResets(fixture.database)();
     expect(spends).toBe(0);
+    respond("seven_day", 100);
+    await createAutoResets(fixture.database)();
+    expect(spends).toBe(1);
   });
 
   test("the minute check and the spend record read only the rows they need", async () => {
@@ -297,9 +383,14 @@ describe("automatic resets", () => {
     await listAutoResetAccounts(fixture.database);
     await startResetSpend(
       fixture.database,
-      { provider: "codex", providerAccountId: "none", itemId: "none" },
+      {
+        provider: "codex",
+        providerAccountId: "none",
+        itemId: "none",
+        automatic: true,
+      },
       0
-    ).catch(() => undefined);
+    );
     const plans: string[] = [];
     for (const { sql, args } of queries.splice(0)) {
       const { rows } = await execute.call($client, {

@@ -180,6 +180,16 @@ const decodeUsageWindow = (value: unknown) =>
     remainingDollars: ["remaining_dollars", readNumber],
   });
 
+type LimitWindow = NonNullable<ReturnType<typeof decodeUsageWindow>> & {
+  // When Claude last reported the utilization; missing on older snapshots.
+  observedAt?: number;
+};
+
+const decodeLimitWindow = (value: unknown): LimitWindow | null => {
+  const window = decodeUsageWindow(value);
+  return window && { ...window, observedAt: Date.now() };
+};
+
 const decodeExtraUsage = (value: unknown) =>
   decodeFields(value, {
     isEnabled: ["is_enabled", readBoolean],
@@ -224,17 +234,17 @@ const decodeClaudeSubscriptionUsage = (value: unknown) => {
     "Claude subscription usage response is malformed"
   );
 
-  const modelWindows: Record<string, ReturnType<typeof decodeUsageWindow>> = {};
+  const modelWindows: Record<string, LimitWindow | null> = {};
   for (const [key, entry] of Object.entries(input)) {
     if (key.startsWith("seven_day_") && key !== "seven_day") {
-      modelWindows[key] = decodeUsageWindow(entry);
+      modelWindows[key] = decodeLimitWindow(entry);
     }
   }
 
   return {
     source: "oauth" as const,
-    fiveHour: decodeUsageWindow(input.five_hour),
-    sevenDay: decodeUsageWindow(input.seven_day),
+    fiveHour: decodeLimitWindow(input.five_hour),
+    sevenDay: decodeLimitWindow(input.seven_day),
     modelWindows,
     extraUsage: decodeExtraUsage(input.extra_usage),
     limits: decodeArray(input.limits, decodeLimit),

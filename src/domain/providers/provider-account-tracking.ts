@@ -970,7 +970,7 @@ const mergeLiveLimits = (
     return {
       ...base,
       provider: "claude",
-      subscription: mergeClaudeLiveLimits(base?.subscription, limits),
+      subscription: mergeClaudeLiveLimits(base?.subscription, limits, now),
     };
   }
   const base = previous?.provider === "codex" ? previous : undefined;
@@ -1104,7 +1104,12 @@ export const peekClaudeResetCredits = (
   return credits?.credential === credentialBinding(account) ? credits : null;
 };
 
-type ResetLimit = { percent: number; resetsAt: number | null };
+type ResetLimit = {
+  percent: number;
+  resetsAt: number | null;
+  // When Claude last reported the percent; other limits may be newer.
+  observedAt?: number | undefined;
+};
 
 // A window whose reset time has passed counts as unused.
 const toResetLimit = (
@@ -1148,7 +1153,7 @@ const claudeResetLimits = (
       toResetTimestamp(window?.resetsAt),
       now
     );
-    if (limit) limits.set(type, limit);
+    if (limit) limits.set(type, { ...limit, observedAt: window?.observedAt });
   }
   return limits;
 };

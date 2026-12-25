@@ -1,5 +1,5 @@
 import type { Database } from "../../db";
-import { listAutoResetAccounts } from "../../db/repositories/provider-accounts";
+import { listAutoResetAccounts } from "../../db/repositories/reset-spends";
 import { errorLogFields, logInfo, logWarn } from "../../utils/log";
 import {
   getCachedProviderAccountQuota,
@@ -33,11 +33,15 @@ const dueReset = (account: TrackingAccount, now: number): DueReset | null => {
   if (!offer) return null;
   const limits = limitsClearedBy(account, offer.clears, now);
   const isFull = ({ percent }: { percent: number }) => percent >= 100;
-  const readAt = getCachedProviderAccountQuota(account)?.fetchedAt ?? 0;
+  // Codex limits are read again before a spend.
+  const isRecent = ({ observedAt = 0 }: { observedAt?: number | undefined }) =>
+    account.provider === "codex" || observedAt > now - FULL_MAX_AGE_MS;
   if (
-    (account.provider === "codex" || readAt > now - FULL_MAX_AGE_MS) &&
     limits.some(
-      (limit) => isFull(limit) && (limit.resetsAt ?? 0) - now > WORTH_WAITING_MS
+      (limit) =>
+        isFull(limit) &&
+        isRecent(limit) &&
+        (limit.resetsAt ?? 0) - now > WORTH_WAITING_MS
     )
   )
     return { resetId: offer.grantId, reason: "limit_full" };
@@ -88,7 +92,7 @@ export const createAutoResets = (database: Database) => {
       try {
         await checkAccount(account);
       } catch (error) {
-        // Another process is using a reset, or one was used recently.
+        // Another process got there first, or the account opted out meanwhile.
         if (error instanceof ResetSpendConflict) continue;
         logWarn("reset_auto_use_failed", {
           provider: account.provider,

@@ -35,9 +35,6 @@ import {
 
 // Resets are only offered, or refused, on reads this recent.
 const READ_MAX_AGE_MS = 10 * 60_000;
-// Any spend on the account within this time, by hand or by any process, holds
-// back an automatic one.
-const AUTOMATIC_SPACING_MS = 60 * 60_000;
 
 export class ResetSpendConflict extends Error {
   constructor(message: string) {
@@ -80,16 +77,20 @@ const isRefusal = (error: unknown): boolean =>
 const spendReset = async <T>(
   database: Database,
   account: TrackingAccount,
-  itemId: string,
-  observedAt: number,
+  spend: { itemId: string; observedAt: number; automatic: boolean },
   send: (requestId: string) => Promise<T>,
   settles: (result: T) => boolean,
   unchanged: (result: T) => boolean
 ): Promise<T> => {
   const started = await startResetSpend(
     database,
-    { provider: account.provider, providerAccountId: account.id, itemId },
-    observedAt
+    {
+      provider: account.provider,
+      providerAccountId: account.id,
+      itemId: spend.itemId,
+      automatic: spend.automatic,
+    },
+    spend.observedAt
   );
   if ("blocked" in started) throw conflict(started.blocked);
   const settle = (status: "completed" | "failed") =>
@@ -199,12 +200,6 @@ export const describeCodexResets = (account: ProviderAccountRecord) => {
   };
 };
 
-// The spend record refuses a spend when another settled after this time.
-const spentSince = (observedAt: number, automatic: boolean): number =>
-  automatic
-    ? Math.min(observedAt, Date.now() - AUTOMATIC_SPACING_MS)
-    : observedAt;
-
 const redeemCodexResetCredit = async (
   database: Database,
   account: TrackingAccount,
@@ -226,8 +221,7 @@ const redeemCodexResetCredit = async (
   const result = await spendReset(
     database,
     account,
-    creditId,
-    spentSince(credits.observedAt ?? 0, automatic),
+    { itemId: creditId, observedAt: credits.observedAt ?? 0, automatic },
     (redeemRequestId) =>
       retryAfter401(database, account, (current) =>
         consumeCodexResetCredit({
@@ -241,7 +235,9 @@ const redeemCodexResetCredit = async (
       redeemed(code) || code === "no_credit" || code === "nothing_to_reset",
     ({ code }) => code === "nothing_to_reset"
   ).catch(async (error: unknown) => {
-    await reloadCodexQuota(database, account);
+    // A refused automatic spend sent nothing, right after a read of its own.
+    if (!(automatic && error instanceof ResetSpendConflict))
+      await reloadCodexQuota(database, account);
     throw error;
   });
   if (result.code === "nothing_to_reset") return result;
@@ -329,8 +325,7 @@ const claimClaudeReset = async (
   const claim = await spendReset(
     database,
     account,
-    grantId,
-    spentSince(credits.observedAt, automatic),
+    { itemId: grantId, observedAt: credits.observedAt, automatic },
     (requestId) =>
       retryAfter401(database, account, (current) =>
         claimClaudeResetCredit({
@@ -343,7 +338,8 @@ const claimClaudeReset = async (
     isConfirmed,
     ({ result }) => result === "not_limited"
   );
-  if (claim.result === "reset" && isConfirmed(claim)) {
+  // Claude is only read for someone looking at the admin.
+  if (!automatic && claim.result === "reset" && isConfirmed(claim)) {
     scheduleConfirmingRead(database, account);
   }
   return claim;

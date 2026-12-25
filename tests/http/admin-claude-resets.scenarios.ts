@@ -1,3 +1,4 @@
+import type { Client } from "@libsql/client";
 import { beforeEach, expect, test } from "bun:test";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { Hono } from "hono";
@@ -18,6 +19,8 @@ globalThis.fetch = ((input: string | URL | Request) => {
 }) as typeof fetch;
 
 const { db } = await import("../../src/db");
+const { findProviderAccountById, updateProviderAccountProfile } =
+  await import("../../src/db/repositories/provider-accounts");
 const { providerAccounts } = await import("../../src/db/schema");
 const { adminAccountsRoutes } =
   await import("../../src/http/routes/admin-accounts");
@@ -79,4 +82,30 @@ test("the Claude reset claim route checks the account and body before anything i
     error: "conflict",
   });
   expect(sent.filter((url) => url.includes("reset_rate_limits"))).toEqual([]);
+});
+
+test("a label edit keeps an opt-out from automatic resets made since it read the account", async () => {
+  const id = await addAccount("claude", { provider: "claude" });
+  const now = Date.now();
+  await updateProviderAccountProfile(db, id, { autoUseResets: true, now });
+  const client = (db as unknown as { $client: Client }).$client;
+  const { execute } = client;
+  client.execute = (async (query: { sql: string }) => {
+    if (query.sql.startsWith("update")) {
+      client.execute = execute;
+      await updateProviderAccountProfile(db, id, { autoUseResets: false, now });
+    }
+    return execute.call(client, query as never);
+  }) as typeof execute;
+  const response = await app.request(`http://localhost/admin/accounts/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label: "renamed" }),
+  });
+  client.execute = execute;
+  expect(response.status).toBe(200);
+  expect(await findProviderAccountById(db, id)).toMatchObject({
+    label: "renamed",
+    autoUseResets: false,
+  });
 });

@@ -69,23 +69,6 @@ export const listProviderAccounts = async (
 ): Promise<ProviderAccountRecord[]> =>
   (await selectProviderAccounts(database)).map(toProviderAccountRecord);
 
-// Checked every minute; the literal condition lets SQLite use the index that
-// holds only these accounts.
-export const listAutoResetAccounts = async (
-  database: Database
-): Promise<ProviderAccountRecord[]> =>
-  (
-    await database
-      .select()
-      .from(providerAccounts)
-      .where(
-        and(
-          sql`${providerAccounts.autoUseResets} = 1`,
-          eq(providerAccounts.enabled, true)
-        )
-      )
-  ).map(toProviderAccountRecord);
-
 export const listConfiguredProviders = async (
   database: Database
 ): Promise<Provider[]> => {
@@ -906,11 +889,13 @@ export const updateProviderAccountProfile = withInvalidation(
   async (
     database: Database,
     id: string,
+    // Only the given fields are written, so an edit can't undo another one
+    // made since the account was read.
     input: {
-      label: string | null;
-      accountId: string | null;
-      metadata: ProviderAccountMetadata | null;
-      autoUseResets: boolean;
+      label?: string | null | undefined;
+      accountId?: string | null | undefined;
+      metadata?: ProviderAccountMetadata | null | undefined;
+      autoUseResets?: boolean | undefined;
       now: number;
     }
   ): Promise<ProviderAccountRecord | "account_id_conflict" | null> => {
@@ -920,7 +905,10 @@ export const updateProviderAccountProfile = withInvalidation(
         .set({
           label: input.label,
           accountId: input.accountId,
-          metadataJson: serializeProviderAccountMetadata(input.metadata),
+          metadataJson:
+            input.metadata === undefined
+              ? undefined
+              : serializeProviderAccountMetadata(input.metadata),
           autoUseResets: input.autoUseResets,
           updatedAt: input.now,
         })

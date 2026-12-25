@@ -443,7 +443,9 @@ async function toggleAutoResetsAction(request, id) {
     method: "PATCH",
     body: JSON.stringify({ autoUseResets }),
   });
-  account.autoUseResets = autoUseResets;
+  // The list may have been loaded again meanwhile.
+  const current = accountById(id);
+  if (current) current.autoUseResets = autoUseResets;
   renderAccounts();
 }
 

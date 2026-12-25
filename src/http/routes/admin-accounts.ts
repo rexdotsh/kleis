@@ -428,10 +428,10 @@ export const adminAccountsRoutes = new Hono()
       }
 
       const updated = await updateProviderAccountProfile(db, id, {
-        label,
-        accountId,
-        metadata,
-        autoUseResets: body.autoUseResets ?? existing.autoUseResets,
+        label: body.label === undefined ? undefined : label,
+        accountId: body.accountId === undefined ? undefined : accountId,
+        metadata: body.metadata === undefined ? undefined : metadata,
+        autoUseResets: body.autoUseResets,
         now: Date.now(),
       });
 

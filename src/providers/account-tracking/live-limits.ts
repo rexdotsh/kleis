@@ -185,7 +185,8 @@ export const readCodexLiveLimitsEvent = (
 
 const mergeClaudeWindow = (
   previous: ClaudeSubscriptionUsage["fiveHour"] | undefined,
-  reading: ClaudeWindowReading | undefined
+  reading: ClaudeWindowReading | undefined,
+  observedAt: number
 ): ClaudeSubscriptionUsage["fiveHour"] =>
   reading
     ? {
@@ -199,12 +200,14 @@ const mergeClaudeWindow = (
           ? { utilization: null }
           : {}),
         ...reading,
+        ...(reading.utilization === undefined ? {} : { observedAt }),
       }
     : (previous ?? null);
 
 export const mergeClaudeLiveLimits = (
   previous: ClaudeSubscriptionUsage | undefined,
-  { windows }: ClaudeLiveLimits
+  { windows }: ClaudeLiveLimits,
+  observedAt: number
 ): ClaudeSubscriptionUsage => {
   const { five_hour, seven_day, ...modelWindows } = windows;
   const merged: ClaudeSubscriptionUsage = {
@@ -213,13 +216,13 @@ export const mergeClaudeLiveLimits = (
     extraUsage: null,
     limits: [],
     ...previous,
-    fiveHour: mergeClaudeWindow(previous?.fiveHour, five_hour),
-    sevenDay: mergeClaudeWindow(previous?.sevenDay, seven_day),
+    fiveHour: mergeClaudeWindow(previous?.fiveHour, five_hour, observedAt),
+    sevenDay: mergeClaudeWindow(previous?.sevenDay, seven_day, observedAt),
   };
   for (const [key, reading] of Object.entries(modelWindows)) {
     merged.modelWindows = {
       ...merged.modelWindows,
-      [key]: mergeClaudeWindow(merged.modelWindows[key], reading),
+      [key]: mergeClaudeWindow(merged.modelWindows[key], reading, observedAt),
     };
   }
   return merged;
