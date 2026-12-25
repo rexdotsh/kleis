@@ -5,7 +5,9 @@ import {
   accountUsageForId,
   escapeHtml,
   keyById,
+  mutationAttributes,
   state,
+  syncMutationControls,
 } from "./app-core.js";
 import {
   DAY_MS,
@@ -16,19 +18,21 @@ import {
   cachedRateText,
   formatCompact,
   formatCount,
-  icon,
   isAccountServing,
   keyName,
   normalizeUsage,
+  secondsText,
   providerName,
   providerStatusMap,
+  reauthorizeDeadline,
   renderWithMotion,
   requestsCellHtml,
   shortDate,
-  successRateText,
+  errorCount,
   usageWindowLabel,
 } from "./app-render-shared.js";
-import { expiringReset } from "./app-resets.js";
+import { expiringReset, resetUnblocks } from "./app-resets.js";
+import { issueAffects, keysUsing } from "./app-routes.js";
 
 /* Usage inside expanded rows */
 
@@ -46,7 +50,7 @@ function usagePanelHtml({ title, columns, head, body }, message, loading) {
   return `<div class="usage-panel"><div class="list usage-table"><div class="row thead ${columns}"><span>${title}${status}</span>${head}</div>${body || placeholder}</div></div>`;
 }
 
-const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Success", "Tokens", "Cache hit rate", "Avg latency"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
+const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Rate-limited", "Errors", "Tokens", "Cache hit rate", "First response"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
 
 function usageSlotHtml(kind, id) {
   const windowMs =
@@ -80,14 +84,14 @@ function modelListHtml(rows, message, loading) {
     .sort((a, b) => (b.requestCount ?? 0) - (a.requestCount ?? 0))
     .map((row) => {
       const usage = normalizeUsage(row);
-      return `<div class="row t-model"><span class="name"><span class="mono ellipsis">${escapeHtml(row.model?.trim() || "(unknown)")}</span><span class="tag d">${escapeHtml(`${providerName(row.provider)} \u00b7 ${row.endpoint}`)}</span></span><span class="num">${requestsCellHtml(row)}</span><span class="num muted">${formatCompact(usage.totalTokens)}</span><span class="num muted d">${cachedRateText(usage)}</span><span class="num muted d">${formatCount(usage.avgLatencyMs)} ms</span></div>`;
+      return `<div class="row t-model"><span class="name"><span class="mono ellipsis">${escapeHtml(row.model?.trim() || "(unknown)")}</span><span class="tag d">${escapeHtml(`${providerName(row.provider)} \u00b7 ${row.endpoint}`)}</span></span><span class="num">${requestsCellHtml(row)}</span><span class="num muted">${formatCompact(usage.totalTokens)}</span><span class="num muted d">${cachedRateText(usage)}</span></div>`;
     })
     .join("");
   return usagePanelHtml(
     {
       title: "Model",
       columns: "t-model",
-      head: '<span class="num">Requests</span><span class="num">Tokens</span><span class="num d">Cached</span><span class="num d">Latency</span>',
+      head: '<span class="num">Requests</span><span class="num">Tokens</span><span class="num d">Cached</span>',
       body,
     },
     message,
@@ -129,14 +133,14 @@ function peersListHtml(kind, data, message, loading) {
       const name = byKey
         ? `<span class="ellipsis">${apiKeyDisplayHtml(id)}</span>`
         : `<span class="name"><span class="ellipsis">${accountDisplayHtml(id)}</span><span class="tag d">${escapeHtml(providerName(row.provider))}</span></span>`;
-      return `<div class="row t-bykey"${link}>${name}<span class="num">${requestsCellHtml(row)}</span><span class="num muted">${share}</span><span class="num muted d">${formatCompact(usage.totalTokens)}</span><span class="num muted d">${cachedRateText(usage)}</span><span class="num muted d">${formatCount(usage.avgLatencyMs)} ms</span></div>`;
+      return `<div class="row t-bykey"${link}>${name}<span class="num">${requestsCellHtml(row)}</span><span class="num muted">${share}</span><span class="num muted d">${formatCompact(usage.totalTokens)}</span><span class="num muted d">${cachedRateText(usage)}</span></div>`;
     })
     .join("");
   return usagePanelHtml(
     {
       title: byKey ? "Key" : "Account",
       columns: "t-bykey",
-      head: '<span class="num">Requests</span><span class="num">Share</span><span class="num d">Tokens</span><span class="num d">Cached</span><span class="num d">Latency</span>',
+      head: '<span class="num">Requests</span><span class="num">Share</span><span class="num d">Tokens</span><span class="num d">Cached</span>',
       body,
     },
     message,
@@ -161,69 +165,97 @@ function apiKeyDisplayHtml(apiKeyId) {
 
 /* Overview */
 
+const ATTENTION_GROUPS = [
+  ["broken", "Broken"],
+  ["blocked", "Blocked now"],
+  ["soon", "Coming up"],
+];
+
+function attentionItems() {
+  const statuses = providerStatusMap();
+  return state.accounts
+    .filter(
+      (account) =>
+        isAccountServing(account, statuses) &&
+        isAccountVisible(account, {
+          showFreeTier: state.showFreeTier,
+          usage: accountUsageForId(account.id),
+        })
+    )
+    .map((account) => {
+      const issues = accountIssues(account);
+      const expiring = expiringReset(account);
+      if (expiring) {
+        const at = issues.findIndex((issue) => issue.group === "hot");
+        issues.splice(at < 0 ? issues.length : at, 0, {
+          group: "soon",
+          severity: expiring.usable ? "warn" : "",
+          text: `${expiring.text} unused${expiring.note ? `, ${expiring.note}` : ""}`,
+          when: "",
+        });
+      }
+      const keys = keysUsing(account.id).filter((key) =>
+        issues.some(
+          (issue) =>
+            issue.group === issues[0].group &&
+            issueAffects(issue, key, account.provider)
+        )
+      );
+      return { account, issues, keys };
+    })
+    .filter(({ issues }) => issues.length)
+    .sort((a, b) => b.keys.length - a.keys.length);
+}
+
+function affectedKeysText(keys) {
+  if (!state.keysLoaded) return "";
+  if (!keys.length) return "no keys use it";
+  const names = `used by ${keys.slice(0, 2).map(keyName).join(", ")}`;
+  return keys.length > 2 ? `${names} +${keys.length - 2}` : names;
+}
+
+function attentionActions(account, group) {
+  const button = (label, action) =>
+    `<button class="btn btn-sm" type="button" data-action="${action}" data-account-id="${account.id}" ${mutationAttributes(action, account.id)}>${label}</button>`;
+  if (group === "blocked")
+    return resetUnblocks(account) ? button("Use reset", "use-reset") : "";
+  if (group === "broken" || reauthorizeDeadline(account))
+    return `${account.provider === "claude" ? button("Share link", "share-reauth-link") : ""}${button("Reauthorize", "reauthorize-account")}`;
+  return expiringReset(account)?.usable ? button("Use reset", "use-reset") : "";
+}
+
+function attentionRowHtml({ account, issues, keys }) {
+  const [{ group, severity }] = issues;
+  const text = issues
+    .map((issue) => [issue.text, issue.when].filter(Boolean).join(", "))
+    .join(" \u00b7 ");
+  const affected = affectedKeysText(keys);
+  return `<div class="row attn" data-account-id="${account.id}" tabindex="0" role="button"><span class="dot ${severity}"></span><span class="name"><span class="ellipsis">${escapeHtml(accountName(account))}</span><span class="tag">${escapeHtml(providerName(account.provider))}</span></span><span class="ellipsis d" title="${escapeHtml(text)}">${escapeHtml(text)}</span><span class="muted small ellipsis d" title="${escapeHtml(keys.map(keyName).join(", "))}">${escapeHtml(affected)}</span><span class="attn-actions">${attentionActions(account, group)}</span><span class="l2">${escapeHtml(text)}${affected ? `<br>${escapeHtml(affected)}` : ""}</span></div>`;
+}
+
 function renderAttention() {
   const el = $("#attention");
   if (!el || !state.overviewReady) return;
-  const statuses = providerStatusMap();
-  const items = [];
-  for (const account of state.accounts) {
-    if (
-      !isAccountVisible(account, {
-        showFreeTier: state.showFreeTier,
-        usage: accountUsageForId(account.id),
-      })
+  const items = attentionItems();
+  const inGroup = (group) =>
+    items.filter(({ issues }) => issues[0].group === group);
+  const groups = ATTENTION_GROUPS.map(([group, label]) => {
+    const rows = inGroup(group);
+    return rows.length
+      ? `<div class="attn-group"><span class="cap">${label}</span><span class="muted small">${rows.length}</span></div><div class="group-rows">${rows.map(attentionRowHtml).join("")}</div>`
+      : "";
+  }).join("");
+  const hot = inGroup("hot")
+    .map(
+      ({ account, issues }) =>
+        `<button class="link small" type="button" data-account-id="${account.id}">${escapeHtml(`${accountName(account)} ${issues[0].text}`)}</button>`
     )
-      continue;
-    if (!isAccountServing(account, statuses)) continue;
-    const issues = accountIssues(account);
-    const expiring = expiringReset(account);
-    if (expiring)
-      issues.push({
-        severity: "warn",
-        text: `${expiring.text} unused`,
-        when: "",
-      });
-    if (!issues.length) continue;
-    items.push({
-      severity: issues[0].severity,
-      name: accountName(account),
-      text: `${providerName(account.provider)} \u00b7 ${issues.map((issue) => issue.text).join(", ")}`,
-      when: issues.find((issue) => issue.when)?.when || "",
-      accountId: account.id,
-    });
-  }
-
-  const totals = state.dashboardData?.totals;
-  if (totals) {
-    const metrics = normalizeUsage(totals);
-    const failed =
-      metrics.upstreamErrorCount + metrics.unclassifiedFailureCount;
-    const errorRate = metrics.requestCount
-      ? (failed + metrics.proxyErrorCount + metrics.rateLimitCount) /
-        metrics.requestCount
-      : 0;
-    if (metrics.proxyErrorCount > 0 || errorRate >= 0.01) {
-      items.push({
-        severity: "warn",
-        name: "Request errors",
-        text: `${formatCount(failed)} upstream fails \u00b7 ${formatCount(metrics.rateLimitCount)} rate-limited (429) \u00b7 ${formatCount(metrics.proxyErrorCount)} proxy fails`,
-        when: `last ${usageWindowLabel(state.dashboardWindowMs)}`,
-        accountId: null,
-      });
-    }
-  }
-
-  items.sort(
-    (a, b) => Number(b.severity === "err") - Number(a.severity === "err")
-  );
-  el.innerHTML = items.length
-    ? `<div class="sh"><h2>Needs attention</h2><span class="muted">${items.length}</span></div><div class="list">${items
-        .map(
-          (item) =>
-            `<div class="row attn${item.accountId ? "" : " static"}"${item.accountId ? ` data-account-id="${item.accountId}" tabindex="0" role="button"` : ""}><span class="dot ${item.severity}"></span><span class="ellipsis">${escapeHtml(item.name)}</span><span class="muted ellipsis d">${escapeHtml(item.text)}</span><span class="num muted small">${escapeHtml(item.when)}</span>${item.accountId ? icon("chev") : "<span></span>"}<span class="l2">${escapeHtml(item.text)}</span></div>`
-        )
-        .join("")}</div>`
-    : "";
+    .join("");
+  el.innerHTML =
+    groups || hot
+      ? `<div class="sh"><h2>Needs attention</h2></div><div class="list">${groups}${hot ? `<div class="attn-hot"><span class="cap">Running hot</span>${hot}</div>` : ""}</div>`
+      : "";
+  syncMutationControls();
 }
 
 function deltaText(current, previous) {
@@ -233,46 +265,152 @@ function deltaText(current, previous) {
   return `${pct > 0 ? "+" : "\u2212"}${Math.abs(pct)}%`;
 }
 
-function kpisHtml(metrics, previous, windowLabel) {
+// Opens a panel under the numbers; the open one is state.overviewPanel.
+function kpiHtml({ label, value, sub = "", panel = "", cls = "" }) {
+  const body = `<span class="kpi-label">${label}</span><span class="val${cls ? ` ${cls}` : ""}">${value}</span><span class="sub">${sub}</span>`;
+  return panel
+    ? `<button class="kpi" type="button" data-panel="${panel}" aria-expanded="${state.overviewPanel === panel}">${body}</button>`
+    : `<div class="kpi">${body}</div>`;
+}
+
+function kpisHtml(data, metrics, windowLabel) {
+  const previous = normalizeUsage(data.previousTotals);
   const cached = cacheReadRate(
     metrics.inputTotalTokens,
     metrics.cacheReadTokens
   );
-  const errors = Math.max(0, metrics.requestCount - metrics.successCount);
   const requestsDelta = deltaText(metrics.requestCount, previous.requestCount);
-  const kpis = [
-    [
-      "Requests",
-      formatCompact(metrics.requestCount),
-      requestsDelta ? `${requestsDelta} vs previous ${windowLabel}` : "",
-    ],
-    [
-      "Success",
-      successRateText(metrics),
-      errors ? `${formatCount(errors)} errors` : "No errors",
-    ],
-    [
-      "Tokens",
-      formatCompact(metrics.totalTokens),
-      deltaText(metrics.totalTokens, previous.totalTokens),
-    ],
-    [
-      "Cache hit rate",
-      cached === null ? "\u2014" : `${cached}%`,
-      cached === null ? "" : "of input tokens",
-    ],
-    [
-      "Avg latency",
-      `${formatCount(metrics.avgLatencyMs)}<span class="unit">ms</span>`,
-      deltaText(metrics.avgLatencyMs, previous.avgLatencyMs),
-    ],
-  ];
-  return `<div class="kpis">${kpis
-    .map(
-      ([label, value, sub]) =>
-        `<div class="kpi"><div class="kpi-label">${label}</div><div class="val">${value}</div><div class="sub">${sub}</div></div>`
-    )
+  const errors = errorCount(metrics);
+  const limitedKeys = data.rateLimitedKeyCount;
+  const repaid = cacheMisses(data).total;
+  const failures = data.failures?.length ? "failures" : "";
+  return `<div class="kpis">${[
+    {
+      label: "Requests",
+      value: formatCompact(metrics.requestCount),
+      sub: requestsDelta && `${requestsDelta} vs previous ${windowLabel}`,
+    },
+    {
+      label: "Rate-limited",
+      value: formatCompact(metrics.rateLimitCount),
+      sub: limitedKeys
+        ? `on ${limitedKeys} key${limitedKeys === 1 ? "" : "s"}`
+        : "No limits hit",
+      panel: metrics.rateLimitCount ? failures : "",
+    },
+    {
+      label: "Errors",
+      value: formatCompact(errors),
+      cls: errors ? "warn" : "",
+      sub: errors
+        ? `${((errors / metrics.requestCount) * 100).toFixed(1)}% of requests`
+        : "None",
+      panel: errors ? failures : "",
+    },
+    {
+      label: "Tokens",
+      value: formatCompact(metrics.totalTokens),
+      sub: deltaText(metrics.totalTokens, previous.totalTokens),
+    },
+    {
+      label: "Cache hit rate",
+      value: cached === null ? "\u2014" : `${cached}%`,
+      sub: repaid ? `${formatCompact(repaid)} tokens paid again` : "",
+      panel: repaid ? "cache" : "",
+    },
+    {
+      // Recorded when the upstream starts answering, not when a stream ends.
+      label: "First response",
+      value: metrics.requestCount
+        ? secondsText(metrics.avgLatencyMs)
+        : "\u2014",
+      sub: metrics.requestCount
+        ? `average \u00b7 max ${secondsText(metrics.maxLatencyMs)}`
+        : "",
+    },
+  ]
+    .map(kpiHtml)
     .join("")}</div>`;
+}
+
+function failuresPanelHtml(data) {
+  const rows = (data.failures || [])
+    .map((row) => {
+      const usage = normalizeUsage(row);
+      const errors = errorCount(usage);
+      const kinds = [
+        [usage.upstreamErrorCount, "from the provider"],
+        [usage.proxyErrorCount, "in Kleis"],
+        [usage.unclassifiedFailureCount, "rejected"],
+      ]
+        .filter(([count]) => count)
+        .map(([count, kind]) => `${formatCount(count)} ${kind}`)
+        .join(", ");
+      const share = (
+        ((usage.rateLimitCount + errors) / usage.requestCount) *
+        100
+      ).toFixed(1);
+      const link = keyById(row.apiKeyId)
+        ? ` data-key-id="${escapeHtml(row.apiKeyId)}" tabindex="0" role="button"`
+        : "";
+      return `<div class="row t-fail"${link}><span class="ellipsis">${apiKeyDisplayHtml(row.apiKeyId)} <span class="muted">\u2192 ${accountDisplayHtml(row.providerAccountId)}</span></span><span class="num">${formatCount(usage.rateLimitCount)}</span><span class="num${errors ? " warn" : ""}" title="${escapeHtml(kinds)}">${formatCount(errors)}</span><span class="num muted d">${share}% of ${formatCount(usage.requestCount)}</span></div>`;
+    })
+    .join("");
+  const omitted = data.failureCount - data.failures.length;
+  const more = omitted
+    ? `<p class="list-note muted">${formatCount(omitted)} more with fewer failures</p>`
+    : "";
+  return `<div class="sh"><h2>Failed requests</h2><span class="muted small">by key and account</span></div><div class="list dashboard-table"><div class="row thead t-fail"><span>Key</span><span class="num">Rate-limited</span><span class="num">Errors</span><span class="num d">Share</span></div>${rows}${more}</div>`;
+}
+
+const CACHE_MISS_REASONS = [
+  ["expired", "Idle too long, cache expired"],
+  ["account", "Account changed"],
+  ["changed", "Prompt, tools or model changed"],
+  ["unknown", "Unknown"],
+];
+
+function cacheMisses(data) {
+  const providers = data.promptCacheRepaid || [];
+  const sum = (group) =>
+    group ? CACHE_MISS_REASONS.reduce((n, [key]) => n + group[key], 0) : 0;
+  const side = providers.reduce((n, row) => n + sum(row.side), 0);
+  return {
+    providers,
+    side,
+    total: side + providers.reduce((n, row) => n + sum(row.main), 0),
+  };
+}
+
+function cachePanelHtml(data, metrics) {
+  const { providers, side, total } = cacheMisses(data);
+  const share = ((total / metrics.inputTotalTokens) * 100).toFixed(1);
+  const columns = `style="--providers:${providers.length}"`;
+  const rows = CACHE_MISS_REASONS.map(([reason, label]) => {
+    const tokens = providers.map((row) => row.main[reason] + row.side[reason]);
+    const all = tokens.reduce((n, count) => n + count, 0);
+    return { all, label, tokens };
+  })
+    .filter(({ all }) => all)
+    .sort((a, b) => b.all - a.all)
+    .map(
+      ({ all, label, tokens }) =>
+        `<div class="row static t-miss" ${columns}><span class="ellipsis">${label}</span><span class="bar d"><i style="width:${(all / total) * 100}%"></i></span>${tokens.map((count) => `<span class="num muted">${count ? formatCompact(count) : "\u2014"}</span>`).join("")}<span class="num d">${Math.round((all / total) * 100)}%</span></div>`
+    )
+    .join("");
+  const notes = [
+    `${formatCompact(total)} tokens paid again, ${share}% of input`,
+    side && `${formatCompact(side)} of it by subagents and side requests`,
+  ].filter(Boolean);
+  return `<div class="sh"><h2>Prompt-cache misses</h2><span class="muted small">${notes.join(" \u00b7 ")}</span></div><div class="list dashboard-table"><div class="row thead t-miss" ${columns}><span>Reason</span><span class="d"></span>${providers.map((row) => `<span class="num">${escapeHtml(providerName(row.provider))}</span>`).join("")}<span class="num d">Share</span></div>${rows}</div>`;
+}
+
+function overviewPanelHtml(data, metrics) {
+  if (state.overviewPanel === "failures" && data.failures?.length)
+    return `<div class="kpi-panel">${failuresPanelHtml(data)}</div>`;
+  if (state.overviewPanel === "cache" && cacheMisses(data).total)
+    return `<div class="kpi-panel">${cachePanelHtml(data, metrics)}</div>`;
+  return "";
 }
 
 function providerTableHtml(data, metrics) {
@@ -344,7 +482,8 @@ function renderDashboard(rawData) {
     data.windowMs ?? state.dashboardWindowMs
   );
   el.innerHTML = [
-    kpisHtml(metrics, normalizeUsage(data.previousTotals), windowLabel),
+    kpisHtml(data, metrics, windowLabel),
+    overviewPanelHtml(data, metrics),
     requestChartHtml(data, width),
     `<div class="tables">${providerTableHtml(data, metrics)}${topKeysHtml(data, metrics)}</div>`,
   ].join("");

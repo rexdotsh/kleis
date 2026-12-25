@@ -207,6 +207,55 @@ describe("request usage token accounting", () => {
     expect(byModel.at(-1)?.model).toBe("model-0");
   });
 
+  test("lists a quiet key's failures however many busier keys there are", async () => {
+    const now = Date.now();
+    const record = async (
+      statusCode: number,
+      requests: number,
+      providerAccountId: string
+    ) => {
+      const { id } = await createApiKey(database, {}, now);
+      for (let index = 0; index < requests; index++) {
+        await recordRequestUsage(database, {
+          apiKeyId: id,
+          providerAccountId,
+          provider: "claude",
+          endpoint: "messages",
+          model: "claude-opus-4-7",
+          source: "upstream",
+          statusCode,
+          durationMs: 1,
+          occurredAt: now,
+        });
+      }
+      return id;
+    };
+    for (let index = 0; index < 120; index++) await record(200, 2, "healthy");
+    const quiet = await record(429, 1, "full");
+
+    const { byKey, failures } = await getDashboardUsage(
+      database,
+      now - 3_600_000,
+      3_600_000
+    );
+    expect(byKey.map((row) => row.apiKeyId)).not.toContain(quiet);
+    expect(failures).toMatchObject([
+      { apiKeyId: quiet, providerAccountId: "full", rateLimitCount: 1 },
+    ]);
+
+    for (let index = 0; index < 120; index++) await record(500, 2, "failing");
+    const crowded = await getDashboardUsage(
+      database,
+      now - 3_600_000,
+      3_600_000
+    );
+    expect(crowded.failures.map((row) => row.apiKeyId)).not.toContain(quiet);
+    expect(crowded).toMatchObject({
+      failureCount: 121,
+      rateLimitedKeyCount: 1,
+    });
+  });
+
   test("breaks a key's usage down by the account that served it", async () => {
     const now = Date.now();
     const key = await createApiKey(database, { label: "laptop" }, now);
