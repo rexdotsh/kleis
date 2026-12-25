@@ -26,11 +26,19 @@ const expiryText = (at) =>
 
 const canUseReset = (account) => Boolean(account?.resets?.offer);
 
+// A window whose reset time has passed is empty, whatever it last showed.
+const currentWindows = (account) =>
+  accountWindows(account).map((window) =>
+    window.resetsAt && window.resetsAt <= Date.now()
+      ? { ...window, percent: 0 }
+      : window
+  );
+
 // The limits a reset clears, as the account's own windows.
 function clearedWindows(account) {
   const { offer, clears } = account.resets;
   const types = offer?.clears ?? clears;
-  const windows = accountWindows(account);
+  const windows = currentWindows(account);
   if (account.provider === "codex")
     return types.length ? windows.filter((window) => !window.named) : [];
   const labels = new Set(
@@ -79,20 +87,24 @@ function unavailableNote({ unavailable, ineligibleReason }) {
   }
 }
 
-// A reset about to go to waste. `usable` is false while it needs a full limit
-// first.
+// The next reset to use, when it is about to go to waste. `usable` is false
+// while it needs a full limit first.
 function expiringReset(account) {
   const { resets } = account;
   if (!resets?.saved || needsReauthorization(account)) return null;
-  const [soonest] = knownExpiries(resets);
-  if (!soonest || soonest.at - Date.now() > EXPIRING_SOON_MS) return null;
+  const nextEndsAt = quotaTimestamp(resets.nextEndsAt);
+  const next = knownExpiries(resets).find(({ at }) => at === nextEndsAt);
+  if (!next || next.at - Date.now() > EXPIRING_SOON_MS) return null;
   const usable = canUseReset(account);
   if (!usable && resets.unavailable !== "requires_limit") return null;
   return {
     usable,
-    text: `${countText(soonest.count)} expire${soonest.count === 1 ? "s" : ""} ${resetCountdown(soonest.at)}`,
+    text: expiringText(next),
   };
 }
+
+const expiringText = ({ at, count }) =>
+  `${countText(count)} expire${count === 1 ? "s" : ""} ${resetCountdown(at)}`;
 
 function resetTagHtml(account) {
   const expiring = expiringReset(account);
@@ -140,15 +152,8 @@ function resetVerdict(account, cleared) {
       warn: true,
       text: "The provider hasn\u2019t said which limits this clears.",
     };
-  const full = cleared.filter(isWindowFull);
-  if (!full.length) {
-    const expiring = expiringReset(account);
-    return expiring
-      ? { text: `No limit is full, but ${expiring.text}.` }
-      : { warn: true, text: "No limit is full yet, so this spends it early." };
-  }
   const labels = new Set(cleared.map((window) => window.label));
-  const uncovered = accountWindows(account).filter(
+  const uncovered = currentWindows(account).filter(
     (window) => isWindowFull(window) && !labels.has(window.label)
   );
   if (uncovered.length)
@@ -156,6 +161,13 @@ function resetVerdict(account, cleared) {
       warn: true,
       text: `${uncovered.map((window) => window.label).join(" and ")} stays full: this reset doesn\u2019t clear it.`,
     };
+  const full = cleared.filter(isWindowFull);
+  if (!full.length) {
+    const expiring = expiringReset(account);
+    return expiring
+      ? { text: `No limit is full, but ${expiring.text}.` }
+      : { warn: true, text: "No limit is full yet, so this spends it early." };
+  }
   const freeAt = Math.max(...full.map((window) => window.resetsAt ?? Infinity));
   if (!Number.isFinite(freeAt)) return { text: "Unblocks the account now." };
   return freeAt - Date.now() < WORTH_WAITING_MS
@@ -174,6 +186,17 @@ const weekdayFormat = new Intl.DateTimeFormat("en-US", {
   day: "numeric",
 });
 
+// What a confirmation rests on; when it changes, the answer no longer counts.
+const resetPlanKey = (account) =>
+  JSON.stringify([
+    account.resets.offer.grantId,
+    account.resets.offer.clears,
+    currentWindows(account).map(({ label, percent }) => [
+      label,
+      Math.round(percent),
+    ]),
+  ]);
+
 function resetConfirmation(account) {
   const { resets } = account;
   const cleared = clearedWindows(account);
@@ -181,13 +204,18 @@ function resetConfirmation(account) {
   const rows = cleared
     .map(
       (window) =>
-        `<span>${escapeHtml(window.label)}</span><span class="${limitSeverity(window.percent)}">${Math.round(window.percent)}% \u2192 0%</span><span class="muted">${window.resetsAt > Date.now() ? `else resets ${escapeHtml(resetCountdown(window.resetsAt))}` : ""}</span>`
+        `<span>${escapeHtml(window.label)}</span><span class="${limitSeverity(window.percent)}">${Math.round(window.percent)}%${window.percent > 0 ? " \u2192 0%" : ""}</span><span class="muted">${window.resetsAt > Date.now() ? `else resets ${escapeHtml(resetCountdown(window.resetsAt))}` : ""}</span>`
     )
     .join("");
   const left = resets.saved - 1;
+  const nextEndsAt = quotaTimestamp(resets.nextEndsAt);
+  const others = knownExpiries(resets).filter(
+    ({ at }) => at !== nextEndsAt && at - Date.now() < EXPIRING_SOON_MS
+  );
   const weekly = quotaTimestamp(resets.offer?.weeklyResetsAt);
   const notes = [
     left > 0 ? `${countText(left)} left after this.` : "This is the last one.",
+    others.length && `Separately, ${others.map(expiringText).join(" and ")}.`,
     weekly &&
       `The weekly limit still resets on ${weekdayFormat.format(weekly)}.`,
     "This can\u2019t be undone.",
@@ -236,5 +264,6 @@ export {
   resetTagHtml,
   resetsLineHtml,
   resetConfirmation,
+  resetPlanKey,
   resetToast,
 };

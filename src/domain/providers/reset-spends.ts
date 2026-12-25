@@ -185,6 +185,7 @@ export const describeCodexResets = (account: ProviderAccountRecord) => {
   else if (!next) unavailable = "checking";
   return {
     saved,
+    nextEndsAt: next?.expiresAt ?? null,
     expiries,
     clears,
     offer:

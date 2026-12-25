@@ -21,7 +21,12 @@ import {
   providerLabel,
   showLoading,
 } from "./app-render-shared.js";
-import { canUseReset, resetConfirmation, resetToast } from "./app-resets.js";
+import {
+  canUseReset,
+  resetConfirmation,
+  resetPlanKey,
+  resetToast,
+} from "./app-resets.js";
 import {
   invalidateUsageDetails,
   pruneUsageDetails,
@@ -381,11 +386,30 @@ async function refreshAccountAction(request, id) {
 }
 
 async function useResetAction(request, accountId) {
-  const account = accountById(accountId);
+  let account = accountById(accountId);
   if (!canUseReset(account)) return;
-  const { title, ...options } = resetConfirmation(account);
-  const confirmed = await request.confirm(title, "", "Use reset", options);
-  if (!confirmed) return;
+  // Limits can load while the dialog is open, so the answer only counts for
+  // the reset and limits it showed.
+  let confirmedPlan = null;
+  while (resetPlanKey(account) !== confirmedPlan) {
+    const message = confirmedPlan
+      ? "The limits or the reset just changed. Check again."
+      : "";
+    confirmedPlan = resetPlanKey(account);
+    const { title, ...options } = resetConfirmation(account);
+    const confirmed = await request.confirm(
+      title,
+      message,
+      "Use reset",
+      options
+    );
+    if (!confirmed) return;
+    account = accountById(accountId);
+    if (!canUseReset(account)) {
+      toast("That reset is no longer available. None was spent.", "error");
+      return;
+    }
+  }
   try {
     const used = await request(
       `/admin/accounts/${accountId}/tracking/${account.provider}/reset-credits/consume`,
