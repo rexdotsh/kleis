@@ -39,7 +39,9 @@ function routeIssue({ key, provider, account }) {
   if (!account) return failing("no account");
   if (account.enabled === false) return failing("account disabled");
   return (
-    accountIssues(account).find((issue) => issueAffects(issue, key)) ?? null
+    accountIssues(account).find((issue) =>
+      issueAffects(issue, key, provider)
+    ) ?? null
   );
 }
 

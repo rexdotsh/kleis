@@ -194,12 +194,7 @@ function requestCachedDetail(cacheKey, path, render, notify) {
       const data = await api(path);
       entry = { status: "ready", data, updatedAt: Date.now() };
     } catch (e) {
-      entry = {
-        status: "error",
-        error: e.message,
-        data: previous?.data,
-        updatedAt: Date.now(),
-      };
+      entry = { status: "error", error: e.message, updatedAt: Date.now() };
     }
     if (
       requestSeq !== state.sessionRequestSeq ||

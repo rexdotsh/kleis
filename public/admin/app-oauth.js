@@ -4,6 +4,7 @@ import {
   $$,
   accountById,
   api,
+  clearImportFields,
   clearPersistedToken,
   copyToClipboard,
   escapeHtml,
@@ -83,7 +84,10 @@ function enterApp() {
 
 /* Adding and reauthorizing accounts */
 
+// Pasted credentials belong to one provider, so they go when it changes or the
+// panel closes.
 function setSignIn(signIn) {
+  const previous = state.signIn?.provider;
   state.signIn = signIn && {
     accountId: null,
     provider: "codex",
@@ -93,6 +97,7 @@ function setSignIn(signIn) {
     error: "",
     ...signIn,
   };
+  if (state.signIn?.provider !== previous) clearImportFields();
   renderAddAccount();
 }
 
