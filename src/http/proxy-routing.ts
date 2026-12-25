@@ -1,4 +1,4 @@
-import type { Provider } from "../db/schema";
+import { type Provider, providers } from "../db/schema";
 import {
   buildProxyRoutePath,
   requireProxyProviderByCanonical,
@@ -235,3 +235,25 @@ export const isModelInScope = (input: {
   const candidates = modelScopeCandidates(parsedModel, input.route);
   return candidates.some((candidate) => modelScopes.includes(candidate));
 };
+
+// The providers a key can send any request to. Each scoped model is tried on
+// the provider's own route, so "openai/…" never reaches Claude.
+export const reachableProviders = ({
+  providerScopes,
+  modelScopes,
+}: {
+  providerScopes: readonly Provider[] | null;
+  modelScopes: readonly string[] | null;
+}): Provider[] =>
+  providers.filter(
+    (provider) =>
+      (!providerScopes?.length || providerScopes.includes(provider)) &&
+      (!modelScopes?.length ||
+        proxyRouteTable.some(
+          (route) =>
+            route.provider === provider &&
+            modelScopes.some((model) =>
+              isModelInScope({ model, route, modelScopes })
+            )
+        ))
+  );

@@ -2242,6 +2242,27 @@ input[type="checkbox"].toggle:checked::after {
   .top-ctl[data-for="usage"] .seg {
     margin-right: auto;
   }
+  .attn {
+    grid-template-columns: 6px minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    align-content: center;
+    height: auto;
+    min-height: 56px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  .attn .d {
+    display: none;
+  }
+  .attn .l2 {
+    display: block;
+    grid-column: 2 / -1;
+    padding-left: 0;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--muted);
+    white-space: normal;
+  }
   .kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -2348,7 +2369,7 @@ input[type="checkbox"].toggle:checked::after {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  :is(.t-acc, .t-key, .attn):not(.thead, .group) {
+  :is(.t-acc, .t-key):not(.thead, .group) {
     align-content: center;
     row-gap: 2px;
     height: auto;
@@ -2367,15 +2388,6 @@ input[type="checkbox"].toggle:checked::after {
   }
   .t-key {
     grid-template-columns: minmax(0, 1fr) auto 24px;
-  }
-  .attn {
-    grid-template-columns: 6px minmax(0, 1fr) auto;
-    column-gap: 12px;
-  }
-  .attn .l2 {
-    grid-column: 2 / -1;
-    padding-left: 0;
-    white-space: normal;
   }
   .attn-group,
   .attn-hot {
