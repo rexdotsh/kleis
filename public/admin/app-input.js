@@ -2,13 +2,13 @@ import {
   cancelEditAccount,
   deleteAccount,
   loadAccountUsage,
-  redeemResetCredit,
   refreshAccount,
   revokeReauthLink,
   saveAccountEdits,
   shareReauthLink,
   setPrimary,
   startEditAccount,
+  useReset,
 } from "./app-accounts.js";
 import { renderAccounts } from "./app-accounts-render.js";
 import { isAccountVisible } from "./app-account-visibility.js";
@@ -47,7 +47,7 @@ import {
 } from "./app-keys.js";
 import { renderKeys, renderOpenCodeSetup } from "./app-keys-render.js";
 import { reauthorizeAccount } from "./app-oauth.js";
-import { resetOfferFor } from "./app-reset-credits.js";
+import { canUseReset } from "./app-resets.js";
 import {
   loadDashboard,
   scheduleUsagePrefetch,
@@ -75,7 +75,7 @@ const accountActions = {
     state.sharedReauthLinks.delete(id);
     renderAccounts();
   },
-  "redeem-reset-credit": (id) => redeemResetCredit(id),
+  "use-reset": (id) => useReset(id),
   "delete-account": (id) => deleteAccount(id),
   "toggle-free-tier": (_id, button) => toggleFreeTier(button),
   "clear-filter": () =>
@@ -400,7 +400,7 @@ const TABS = ["usage", "accounts", "keys", "oauth"];
 const WINDOWS = [3_600_000, 21_600_000, 86_400_000, 604_800_000, 2_592_000_000];
 
 const ACCOUNT_SHORTCUTS = {
-  u: "redeem-reset-credit",
+  u: "use-reset",
   p: "set-primary",
   r: "refresh-account",
   a: "reauthorize-account",
@@ -428,11 +428,7 @@ function runRowShortcut(tab, key) {
     const action = ACCOUNT_SHORTCUTS[key];
     const row = id ? accountRow(id) : null;
     if (!(row && action)) return false;
-    if (
-      action === "redeem-reset-credit" &&
-      !resetOfferFor(accountById(id))?.canUse
-    )
-      return false;
+    if (action === "use-reset" && !canUseReset(accountById(id))) return false;
     if (action === "refresh-account" && accountById(id)?.provider === "claude")
       return false;
     if (

@@ -117,17 +117,6 @@ const spendReset = async <T>(
   }
 };
 
-const loadAccount = async (
-  database: Database,
-  providerAccountId: string,
-  provider: TrackingAccount["provider"]
-): Promise<TrackingAccount | null> => {
-  const stored = await findProviderAccountById(database, providerAccountId);
-  return stored && isTrackingAccount(stored) && stored.provider === provider
-    ? resolveAccount(database, stored)
-    : null;
-};
-
 type CodexLimit = Pick<
   CodexUsageStatus,
   "allowed" | "limitReached" | "primaryWindow" | "secondaryWindow"
@@ -160,20 +149,57 @@ const codexHasNothingToReset = (
   );
 };
 
-export const describeCodexResets = (
-  account: ProviderAccountRecord
-): { unavailable: "requires_limit" | null } | null =>
-  isTrackingAccount(account) && account.provider === "codex"
-    ? { unavailable: codexHasNothingToReset(account) ? "requires_limit" : null }
-    : null;
+const expiryOf = ({ expiresAt }: { expiresAt?: string | null }): number => {
+  const expiry = expiresAt ? Date.parse(expiresAt) : Number.NaN;
+  return Number.isNaN(expiry) ? Number.POSITIVE_INFINITY : expiry;
+};
 
-export const redeemCodexResetCredit = async (
+// Codex reset credits in the shape of Claude's saved resets, soonest to expire
+// first; null when unknown.
+export const describeCodexResets = (account: ProviderAccountRecord) => {
+  if (!isTrackingAccount(account) || account.provider !== "codex") return null;
+  const data = getCachedProviderAccountQuota(account)?.data;
+  if (data?.provider !== "codex") return null;
+  const listed = data.resetCredits?.credits ?? [];
+  const reported =
+    data.resetCredits?.availableCount ?? data.status?.resetCreditsAvailable;
+  if (!data.resetCredits && typeof reported !== "number") return null;
+  const now = Date.now();
+  const credits = listed
+    .filter((credit) => credit.status === "available" && expiryOf(credit) > now)
+    .sort((a, b) => expiryOf(a) - expiryOf(b));
+  const expiries: { endsAt: string | null; count: number }[] = [];
+  for (const credit of credits) {
+    const endsAt = credit.expiresAt ?? null;
+    const last = expiries.at(-1);
+    if (last && last.endsAt === endsAt) last.count++;
+    else expiries.push({ endsAt, count: 1 });
+  }
+  const saved = listed.length ? credits.length : Math.max(0, reported ?? 0);
+  const [next] = credits;
+  const clears =
+    next?.resetType === "codex_rate_limits" ? ["primary", "secondary"] : [];
+  let unavailable: "none_left" | "requires_limit" | "checking" | null = null;
+  if (!saved) unavailable = "none_left";
+  else if (codexHasNothingToReset(account, now)) unavailable = "requires_limit";
+  else if (!next) unavailable = "checking";
+  return {
+    saved,
+    expiries,
+    clears,
+    offer:
+      next && !unavailable
+        ? { grantId: next.id, clears, endsAt: next.expiresAt ?? null }
+        : null,
+    unavailable,
+  };
+};
+
+const redeemCodexResetCredit = async (
   database: Database,
-  providerAccountId: string,
+  account: TrackingAccount,
   creditId: string
 ) => {
-  const account = await loadAccount(database, providerAccountId, "codex");
-  if (!account) return null;
   const credits = peekCodexResetCredits(account);
   if (!credits) throw conflict("stale");
   if (
@@ -258,13 +284,11 @@ const UNCONFIRMED_REASONS = new Set([
 const isConfirmed = ({ result, reason }: ClaudeResetClaimResult): boolean =>
   result !== "unavailable" && !UNCONFIRMED_REASONS.has(reason ?? "");
 
-export const claimClaudeReset = async (
+const claimClaudeReset = async (
   database: Database,
-  providerAccountId: string,
+  account: TrackingAccount,
   grantId: string
 ) => {
-  const account = await loadAccount(database, providerAccountId, "claude");
-  if (!account) return null;
   const organizationUuid =
     account.metadata?.provider === "claude"
       ? account.metadata.organizationUuid
@@ -299,4 +323,59 @@ export const claimClaudeReset = async (
     scheduleConfirmingRead(database, account);
   }
   return claim;
+};
+
+export type ResetOutcome =
+  | "used"
+  | "already_used"
+  | "nothing_to_reset"
+  | "cooldown"
+  | "not_available"
+  | "unconfirmed";
+
+const codexOutcomes: Record<string, ResetOutcome> = {
+  reset: "used",
+  already_redeemed: "already_used",
+  nothing_to_reset: "nothing_to_reset",
+  no_credit: "not_available",
+};
+
+const claudeOutcomes: Record<ClaudeResetClaimResult["result"], ResetOutcome> = {
+  reset: "used",
+  already_used: "already_used",
+  not_limited: "nothing_to_reset",
+  cooldown: "cooldown",
+  ineligible: "not_available",
+  unavailable: "unconfirmed",
+};
+
+// Uses one saved reset on an account. `result` is the provider's own answer;
+// null when the account is gone or can't be signed in.
+export const spendSavedReset = async (
+  database: Database,
+  providerAccountId: string,
+  resetId: string
+) => {
+  const stored = await findProviderAccountById(database, providerAccountId);
+  const account =
+    stored && isTrackingAccount(stored)
+      ? await resolveAccount(database, stored)
+      : null;
+  if (!account) return null;
+  if (account.provider === "codex") {
+    const result = await redeemCodexResetCredit(database, account, resetId);
+    return {
+      outcome: codexOutcomes[result.code] ?? "unconfirmed",
+      resetsLeft: describeCodexResets(account)?.saved ?? null,
+      result,
+    };
+  }
+  const result = await claimClaudeReset(database, account, resetId);
+  return {
+    outcome: isConfirmed(result)
+      ? claudeOutcomes[result.result]
+      : ("unconfirmed" as const),
+    resetsLeft: result.resetsLeft,
+    result,
+  };
 };
