@@ -48,9 +48,9 @@
       "icons": [{ "src": "/admin/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "Connect an account",
-      "short_name": "Connect",
-      "url": "/admin/#oauth",
+      "name": "Add an account",
+      "short_name": "Add account",
+      "url": "/admin/#add-account",
       "icons": [{ "src": "/admin/icons/icon-192.png", "sizes": "192x192" }]
     }
   ]

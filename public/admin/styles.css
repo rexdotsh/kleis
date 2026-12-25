@@ -571,16 +571,11 @@ a.link {
   display: flex;
   align-items: center;
   margin-left: auto;
+  gap: 12px;
+  justify-content: flex-end;
   width: 528px;
   flex: 0 1 528px;
   min-width: 0;
-}
-.top-ctl {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  justify-content: flex-end;
 }
 #btn-logout {
   margin-left: 4px;
@@ -864,8 +859,25 @@ button.row {
   color: var(--faint);
   font-size: 12px;
 }
-.token-note {
+.row-links {
+  display: flex;
   flex-shrink: 0;
+  gap: 12px;
+}
+.link.small.err {
+  color: var(--err);
+}
+.link.small.warn {
+  color: var(--warn);
+}
+.route {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.route > .ellipsis:nth-child(2) {
+  flex-shrink: 0;
+  max-width: 100%;
 }
 .meters {
   display: flex;
@@ -980,9 +992,6 @@ button.row {
 .free-tier-toggle {
   align-self: flex-start;
   min-height: 32px;
-}
-.row.revoked .key-mask {
-  text-decoration: line-through;
 }
 .row.revoked .tag {
   padding: 0 7px;
@@ -1105,7 +1114,10 @@ button.row {
 /* Keys */
 
 .t-key {
-  grid-template-columns: minmax(0, 1.1fr) 152px minmax(0, 1fr) 120px 88px 24px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) minmax(
+      0,
+      1.1fr
+    ) 120px 88px 24px;
 }
 .menu {
   position: fixed;
@@ -1381,20 +1393,17 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
 
 /* Connect */
 
-.connect {
+.add-account {
   display: grid;
-  grid-template-columns: minmax(0, 440px) minmax(0, 1fr);
-  gap: 80px;
+  grid-template-columns: repeat(2, minmax(0, 440px));
+  gap: 64px;
   align-items: start;
 }
-.connect-main > .muted {
-  margin-top: 4px;
+#add-account-provider button {
+  font-family: var(--font-sans);
 }
-#btn-oauth-start {
-  margin-top: 24px;
-}
-.connect-side > .muted {
-  margin-top: 4px;
+#sign-in > .btn {
+  margin-top: 16px;
 }
 .connect-link-create {
   display: flex;
@@ -1407,42 +1416,10 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   height: auto;
 }
 #connect-links-list {
-  margin: 16px -12px 40px;
-}
-#connect-links-list :is(.key-line, .reauth-link-hint) {
-  margin-inline: 12px;
-}
-.reauth {
-  grid-template-columns: minmax(0, 1fr) auto 16px;
-}
-.reauth > svg {
-  color: var(--muted);
-}
-.oauth-target {
-  display: flex;
-  gap: 16px;
-  align-items: flex-start;
-  justify-content: space-between;
   margin-top: 16px;
-  padding: 4px 0 4px 12px;
-  color: var(--muted);
-  border-left: 1px solid var(--accent);
 }
-.oauth-target .btn {
-  flex: none;
-}
-.flow {
-  margin-top: 24px;
-  padding-top: 8px;
-}
-.flow-title {
-  margin-top: 16px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.flow-title strong {
-  font-weight: 500;
+#connect-links-list .row {
+  padding: 0;
 }
 .input-row {
   display: flex;
@@ -1471,21 +1448,14 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   width: 10ch;
   margin: 10px 0;
 }
-.flow-input-skeleton {
-  display: flex;
-  align-items: center;
-}
-.flow-input-skeleton .bone {
-  width: 60%;
-}
-.flow-url-skeleton {
+.input-row .bone {
   flex: 1;
+  margin-right: 6px;
 }
 .flow-actions {
   display: flex;
-  flex-direction: column;
   gap: 8px;
-  margin-top: 24px;
+  margin-top: 16px;
 }
 .oauth-flow-error {
   margin-top: 16px;
@@ -1981,7 +1951,8 @@ input[type="checkbox"].toggle:checked::after {
     background: var(--hover);
   }
 }
-#opencode-setup {
+#opencode-setup,
+#add-account {
   margin-top: 16px;
 }
 .setup {
@@ -2235,11 +2206,11 @@ input[type="checkbox"].toggle:checked::after {
     min-height: 54px;
     flex: none;
   }
-  .top-ctl .filter {
+  .filter {
     width: auto;
     max-width: none;
   }
-  .top-ctl[data-for="usage"] .seg {
+  .filter[hidden] + .filter[hidden] + .seg {
     margin-right: auto;
   }
   .attn {
@@ -2270,9 +2241,9 @@ input[type="checkbox"].toggle:checked::after {
     grid-template-columns: 1fr;
     gap: 32px;
   }
-  .connect {
+  .add-account {
     grid-template-columns: minmax(0, 1fr);
-    gap: 40px;
+    gap: 32px;
   }
   .usage-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -2323,15 +2294,13 @@ input[type="checkbox"].toggle:checked::after {
     padding: 0 4px;
   }
   .top-right {
+    gap: 8px;
     width: calc(100% + 32px);
     margin: 0 -16px;
     padding: 8px 16px;
     min-height: 46px;
   }
-  .top-ctl {
-    gap: 8px;
-  }
-  .top-ctl .seg button {
+  .top-right .seg button {
     padding: 2px 5px;
   }
   .kbd {
@@ -2383,7 +2352,7 @@ input[type="checkbox"].toggle:checked::after {
   .t-acc .more {
     display: none;
   }
-  .t-acc .l2 {
+  :is(.t-acc, .t-key) .l2 {
     white-space: normal;
   }
   .t-key {
@@ -2848,7 +2817,7 @@ input[type="checkbox"].toggle:checked::after {
     left: 0;
     z-index: 900;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     width: auto;
     height: auto;
     margin: 0;

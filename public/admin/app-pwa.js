@@ -282,10 +282,7 @@ function pullToRefresh(refresh) {
     (event) => {
       pull = null;
       if (busy || event.touches.length !== 1 || window.scrollY > 0) return;
-      if (
-        !(state.sessionActive && $("#menu").hidden && $("#confirm").hidden) ||
-        $(".tab.active")?.dataset.tab === "oauth"
-      ) {
+      if (!(state.sessionActive && $("#menu").hidden && $("#confirm").hidden)) {
         return;
       }
       if (event.target.closest("input, textarea, select, .tabs, .plot")) return;

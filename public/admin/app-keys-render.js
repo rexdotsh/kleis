@@ -5,7 +5,6 @@ import {
 import {
   $,
   $$,
-  accountById,
   checkedValues,
   escapeHtml,
   isKeyActive,
@@ -14,6 +13,8 @@ import {
   state,
   syncMutationControls,
   usageForKey,
+  shownWindow,
+  accountById,
 } from "./app-core.js";
 import {
   DAY_MS,
@@ -45,6 +46,7 @@ import {
   usageFact,
   usageWindowLabel,
 } from "./app-render-shared.js";
+import { keyRoutes, keysUsing, routeIssue } from "./app-routes.js";
 import { requestUsageDetail } from "./app-usage.js";
 import { usageSlotHtml } from "./app-usage-render.js";
 
@@ -234,76 +236,48 @@ function keyFormHtml(mode, key = null) {
   </div>`;
 }
 
-// Each provider the key may use and the account it goes through.
-function keyAccess(key) {
-  const pinned = new Map();
-  for (const accountId of key.accountScopes || []) {
-    const account = accountById(accountId);
-    if (account) pinned.set(account.provider, account);
-  }
-  const providers = key.providerScopes?.length
-    ? PROVIDERS.filter((provider) => key.providerScopes.includes(provider))
-    : PROVIDERS;
-  return {
-    restricted: providers.length < PROVIDERS.length,
-    routes: providers.map((provider) => ({
-      provider,
-      account: pinned.get(provider) ?? null,
-    })),
-  };
+// The account behind a route and what is wrong with it, if anything.
+function routeHtml(route) {
+  const issue = routeIssue(route);
+  const name = route.account
+    ? escapeHtml(accountName(route.account))
+    : '<span class="muted">none</span>';
+  const title = [
+    providerName(route.provider),
+    route.pinned ? "always this account" : "follows the primary",
+    issue?.text,
+    issue?.when,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return `<span class="route" title="${escapeHtml(title)}"><span class="dot ${issue?.severity ?? ""}"></span><span class="ellipsis">${name}</span>${issue?.severity ? `<span class="small ellipsis ${issue.severity}">${escapeHtml(issue.text)}</span>` : route.pinned ? "" : '<span class="tag">Primary</span>'}</span>`;
 }
 
-function routeText(route, { named = false } = {}) {
-  if (route.account) return `via ${accountName(route.account)}`;
-  const primary = named
-    ? state.accounts.find(
-        (account) => account.provider === route.provider && account.isPrimary
-      )
-    : null;
-  return primary ? `via primary (${accountName(primary)})` : "via primary";
-}
-
-// null when the key can use every provider through its primary account.
-function keyScopeParts(key) {
-  const { restricted, routes } = keyAccess(key);
-  if (!(restricted || routes.some((route) => route.account))) return null;
-  return routes.map((route) => ({
-    provider: `${providerName(route.provider)}${routes.length === 1 ? " only" : ""}`,
-    via: routeText(route),
-  }));
-}
+const routeCellHtml = (routes, provider) => {
+  const route = routes.find((candidate) => candidate.provider === provider);
+  return `<span class="d">${route ? routeHtml(route) : '<span class="muted">\u2014</span>'}</span>`;
+};
 
 const modelCountText = (key) =>
   key.modelScopes?.length
     ? `${key.modelScopes.length} model${key.modelScopes.length === 1 ? "" : "s"}`
     : "";
 
-function keyScopeHtml(key) {
-  const parts = keyScopeParts(key);
-  const access = parts
-    ? parts
-        .map(
-          (part) =>
-            `${escapeHtml(part.provider)} <span class="muted">${escapeHtml(part.via)}</span>`
-        )
-        .join('<span class="muted"> \u00b7 </span>')
-    : "All providers";
-  const models = modelCountText(key);
-  return models
-    ? `${access} <span class="muted" title="${escapeHtml(key.modelScopes.join(", "))}">\u00b7 ${models}</span>`
-    : access;
-}
-
-function keyScopeText(key) {
-  const parts = keyScopeParts(key);
-  return [
-    parts
-      ? parts.map((part) => `${part.provider} ${part.via}`).join(" \u00b7 ")
-      : "All providers",
-    modelCountText(key),
-  ]
-    .filter(Boolean)
-    .join(" \u00b7 ");
+function routeFact(route) {
+  const { provider, account, pinned } = route;
+  const issue = routeIssue(route);
+  return fact(
+    `${escapeHtml(providerName(provider))} goes to`,
+    account
+      ? `<button class="link ellipsis" type="button" data-action="show-account" data-account-id="${account.id}">${escapeHtml(accountName(account))}</button>`
+      : "No account",
+    [
+      pinned ? "always this account" : "follows the primary",
+      issue?.severity &&
+        `<span class="${issue.severity}">${escapeHtml(issue.text)}</span>`,
+      escapeHtml(issue?.when),
+    ]
+  );
 }
 
 function keyMatches(key, filter) {
@@ -311,13 +285,16 @@ function keyMatches(key, filter) {
     key.label,
     key.key,
     key.id,
-    ...(key.providerScopes || []),
     ...(key.modelScopes || []),
+    ...keyRoutes(key).flatMap(({ provider, account }) => [
+      provider,
+      account && accountName(account),
+      account?.metadata?.email,
+    ]),
   ].some((value) => value && String(value).toLowerCase().includes(filter));
 }
 
 function keyFacts(key) {
-  const access = keyAccess(key);
   let expiry;
   if (key.revokedAt) {
     expiry = fact("Revoked", shortDate(key.revokedAt), [
@@ -336,27 +313,17 @@ function keyFacts(key) {
     expiry = fact("Expires", "Never");
   }
   return [
-    usageFact(usageForKey(key.id), state.keyUsageWindowMs),
+    usageFact(usageForKey(key.id), shownWindow("keys")),
     tokensFact(usageForKey(key.id)),
-    fact(
-      "Access",
-      escapeHtml(
-        access.restricted
-          ? `${access.routes.map((route) => providerName(route.provider)).join(", ")} only`
-          : "All providers"
-      ),
-      [
-        ...access.routes.map(
-          (route) =>
-            `${escapeHtml(providerName(route.provider))} ${escapeHtml(routeText(route, { named: true }))}`
-        ),
-        key.modelScopes?.length
-          ? `<span title="${escapeHtml(key.modelScopes.join(", "))}">${escapeHtml(key.modelScopes.join(", "))}</span>`
-          : "",
-      ]
-    ),
+    ...keyRoutes(key).map(routeFact),
+    key.modelScopes?.length
+      ? fact("Models", modelCountText(key), [
+          `<span title="${escapeHtml(key.modelScopes.join(", "))}">${escapeHtml(key.modelScopes.join(", "))}</span>`,
+        ])
+      : fact("Models", "All"),
     expiry,
     fact("Created", key.createdAt ? shortDate(key.createdAt) : "\u2014", [
+      `<span class="mono">${escapeHtml(maskKey(key.key))}</span>`,
       `<span class="mono" title="${escapeHtml(key.id)}">${escapeHtml(key.id)}</span>`,
     ]),
   ].join("");
@@ -414,15 +381,26 @@ function keyRowHtml(key) {
     : "\u2014";
   const name = keyName(key);
   const cursor = state.cursorKeyId === key.id ? " cursor" : "";
+  const routes = active ? keyRoutes(key) : [];
+  const models = modelCountText(key);
+  const phoneParts = [
+    ...routes.map((route) => {
+      const severity = routeIssue(route)?.severity;
+      const text = `${providerName(route.provider)} ${route.account ? accountName(route.account) : "none"}`;
+      return severity
+        ? `<span class="${severity}">${escapeHtml(text)}</span>`
+        : escapeHtml(text);
+    }),
+    metrics.lastRequestAt && escapeHtml(lastUsed),
+  ].filter(Boolean);
 
   return `<div class="row t-key${open ? " open" : ""}${active || open ? "" : " dim"}${revoked ? " revoked" : ""}${cursor}" data-key-id="${key.id}" data-flip="key:${key.id}" tabindex="0" role="button" aria-expanded="${open}">
-    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${tag ? `<span class="tag${expiringSoon ? " warn" : ""}">${escapeHtml(tag)}</span>` : ""}</span>
-    <span class="key-mask mono muted ellipsis d">${escapeHtml(maskKey(key.key))}</span>
-    <span class="ellipsis d">${keyScopeHtml(key)}</span>
+    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${tag ? `<span class="tag${expiringSoon ? " warn" : ""}">${escapeHtml(tag)}</span>` : ""}${models ? `<span class="tag" title="${escapeHtml(key.modelScopes.join(", "))}">${models}</span>` : ""}</span>
+    ${PROVIDERS.map((provider) => routeCellHtml(routes, provider)).join("")}
     <span class="num">${revoked && !metrics.requestCount ? '<span class="muted">\u2014</span>' : requestsCellHtml(usage)}</span>
     <span class="num muted d">${escapeHtml(lastUsed)}</span>
     <button class="more" type="button" data-menu="key" data-key-id="${key.id}" aria-label="Actions for ${escapeHtml(name)}" aria-haspopup="menu" aria-expanded="false">${icon("more")}</button>
-    <span class="l2"><span class="key-mask">${escapeHtml(maskKey(key.key))}</span> \u00b7 ${escapeHtml([keyScopeText(key), metrics.lastRequestAt ? lastUsed : ""].filter(Boolean).join(" \u00b7 "))}</span>
+    <span class="l2">${phoneParts.join(" \u00b7 ")}</span>
   </div>${open ? keyDetailHtml(key) : ""}`;
 }
 
@@ -446,7 +424,8 @@ function renderKeys() {
   const activeCount = keys.filter(isKeyActive).length;
   const filter = state.keyFilter.trim().toLowerCase();
   $("#keys-count").textContent = String(activeCount);
-  const matches = keys
+  const account = accountById(state.keyAccountId);
+  const matches = (account ? keysUsing(account.id) : [...keys])
     .filter((key) => !filter || keyMatches(key, filter))
     .sort(compareKeys);
   const listed = matches.filter((key) => filter || !key.revokedAt);
@@ -471,7 +450,7 @@ function renderKeys() {
   } else if (matches.length) {
     body =
       listed.length || open
-        ? `<div class="row thead t-key"><span>Label</span><span class="d">Key</span><span class="d">Access</span><span class="num">Requests ${escapeHtml(usageWindowLabel(state.keyUsageWindowMs))}</span><span class="num d">Last used</span><span></span></div><div class="group-rows">${listed.map(keyRowHtml).join("")}</div>`
+        ? `<div class="row thead t-key"><span>Key</span>${PROVIDERS.map((provider) => `<span class="d">${escapeHtml(providerName(provider))} goes to</span>`).join("")}<span class="num">Requests ${escapeHtml(usageWindowLabel(shownWindow("keys")))}</span><span class="num d">Last used</span><span></span></div><div class="group-rows">${listed.map(keyRowHtml).join("")}</div>`
         : "";
     if (revoked.length) {
       body += `<section class="revoked-group" aria-label="Revoked keys">
@@ -480,8 +459,14 @@ function renderKeys() {
       </section>`;
     }
   } else {
-    body = `<div class="empty-state"><p>No keys match \u201c${escapeHtml(state.keyFilter.trim())}\u201d.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
+    const reason = filter
+      ? `match \u201c${escapeHtml(state.keyFilter.trim())}\u201d`
+      : "route here";
+    body = `<div class="empty-state"><p>No keys ${reason}.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
   }
+
+  if (account)
+    body = `<p class="list-note muted">Keys that go to ${escapeHtml(accountName(account))} \u00b7 <button class="link small" type="button" data-action="clear-filter">Show all keys</button></p>${body}`;
 
   const list = $("#keys-list");
   renderWithMotion(
