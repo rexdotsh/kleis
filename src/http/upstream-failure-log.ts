@@ -1,25 +1,28 @@
 import type { Provider } from "../db/schema";
-import { logError, logWarn } from "../utils/log";
+import { readUpstreamErrorFields } from "../providers/proxies/upstream-error";
+import type { ProxyEndpoint } from "../providers/proxy-endpoints";
+import { hashLogId, logError, logWarn } from "../utils/log";
 
 const LOG_INTERVAL_MS = 60_000;
+const MAX_LINES_PER_WINDOW = 10;
 const MAX_FAILURE_KEYS = 256;
 const FLUSH_INTERVAL_MS = 1000;
 
 type UpstreamFailureFields = {
   provider: Provider;
   providerAccountId: string;
-  endpoint: string;
+  apiKeyId: string;
+  endpoint: ProxyEndpoint;
   status: number;
-  errorType: string | null;
-  errorCode: string | null;
+  payload: unknown;
   elapsedMs: number;
-  requestIdHash: string | null;
+  requestId: string | null;
 };
 
 type FailureEntry = {
-  fields: UpstreamFailureFields;
+  fields: { provider: Provider; status: number; errorCode: string | null };
   loggedAt: number;
-  suppressedCount: number;
+  count: number;
 };
 
 type SummaryReason = "window_expired" | "evicted" | "shutdown";
@@ -32,13 +35,13 @@ export const createUpstreamFailureLogger = (
   let timer: ReturnType<typeof setInterval> | null = null;
 
   const summarize = (entry: FailureEntry, reason: SummaryReason): void => {
-    if (!entry.suppressedCount) {
+    if (entry.count <= MAX_LINES_PER_WINDOW) {
       return;
     }
     const log = entry.fields.status >= 500 ? logError : logWarn;
     log("proxy_upstream_response_failed", {
       ...entry.fields,
-      suppressedCount: entry.suppressedCount,
+      suppressedCount: entry.count - MAX_LINES_PER_WINDOW,
       summaryReason: reason,
       windowMs: now() - entry.loggedAt,
     });
@@ -63,33 +66,41 @@ export const createUpstreamFailureLogger = (
   };
 
   const record = (fields: UpstreamFailureFields): void => {
-    const key = [
-      fields.provider,
-      fields.providerAccountId,
-      fields.endpoint,
-      fields.status,
-      fields.errorType,
-      fields.errorCode,
-    ].join("\0");
+    const { provider, status } = fields;
+    const { errorType, errorCode } = readUpstreamErrorFields(fields.payload);
+    const key = [provider, status, errorCode].join("\0");
     const time = now();
-    const previous = entries.get(key);
-    if (previous && time - previous.loggedAt < LOG_INTERVAL_MS) {
-      previous.suppressedCount++;
-      previous.fields = fields;
-      return;
-    }
-    if (previous) {
-      summarize(previous, "window_expired");
-    } else if (entries.size === MAX_FAILURE_KEYS) {
-      const oldest = entries.entries().next().value;
-      if (oldest !== undefined) {
-        summarize(oldest[1], "evicted");
-        entries.delete(oldest[0]);
+    let entry = entries.get(key);
+    if (!entry || time - entry.loggedAt >= LOG_INTERVAL_MS) {
+      if (entry) {
+        summarize(entry, "window_expired");
+      } else if (entries.size === MAX_FAILURE_KEYS) {
+        const oldest = entries.entries().next().value;
+        if (oldest !== undefined) {
+          summarize(oldest[1], "evicted");
+          entries.delete(oldest[0]);
+        }
       }
+      entry = {
+        fields: { provider, status, errorCode },
+        loggedAt: time,
+        count: 0,
+      };
+      entries.set(key, entry);
     }
-    entries.set(key, { fields, loggedAt: time, suppressedCount: 0 });
-    const log = fields.status >= 500 ? logError : logWarn;
-    log("proxy_upstream_response_failed", fields);
+    entry.count++;
+    if (entry.count > MAX_LINES_PER_WINDOW) return;
+
+    const log = status >= 500 ? logError : logWarn;
+    log("proxy_upstream_response_failed", {
+      ...entry.fields,
+      errorType,
+      endpoint: fields.endpoint,
+      elapsedMs: fields.elapsedMs,
+      providerAccountIdHash: hashLogId(fields.providerAccountId),
+      apiKeyIdHash: hashLogId(fields.apiKeyId),
+      requestIdHash: hashLogId(fields.requestId),
+    });
     if (!timer) {
       timer = setInterval(
         () => flush("window_expired"),
