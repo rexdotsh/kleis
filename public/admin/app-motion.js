@@ -63,7 +63,11 @@ exits.className = document.documentElement.className;
 const exitHost = document.createElement("div");
 exitHost.inert = true;
 exitHost.setAttribute("aria-hidden", "true");
-exitHost.attachShadow({ mode: "open" }).append(exitStyles, exits);
+// <use> only finds symbols in its own tree.
+const exitIcons = document
+  .querySelector("symbol")
+  .parentElement.cloneNode(true);
+exitHost.attachShadow({ mode: "open" }).append(exitStyles, exitIcons, exits);
 document.body.append(exitHost);
 
 // `place` is where in the page an element that isn't positioned was shown, and
