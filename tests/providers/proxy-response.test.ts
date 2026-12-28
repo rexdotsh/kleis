@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { compactionDigest } from "../../src/domain/providers/conversation-request";
 import { prepareClaudeProxyRequest } from "../../src/providers/proxies/claude-proxy";
 import { prepareCodexProxyRequest } from "../../src/providers/proxies/codex-proxy";
 import { createOpenAiSseUsagePassthrough } from "../../src/providers/proxies/openai-sse-passthrough";
@@ -388,6 +389,130 @@ test.each([
     }
   }
 );
+
+const summary = { type: "compaction", content: "private 🦀 summary\n" };
+const compacted = {
+  iterations: [
+    { type: "compaction", input_tokens: 12000 },
+    { type: "message", input_tokens: 4200 },
+  ],
+};
+const message = { type: "message", content: [summary], usage: compacted };
+
+test("Claude JSON only identifies a replayable block from a successful compaction", async () => {
+  for (const [body, status, expected] of [
+    [message, 200, compactionDigest(summary)],
+    [message, 400, undefined],
+    [{ ...message, usage: { input_tokens: 42 } }, 200, undefined],
+    [
+      { ...message, content: [{ type: "text", text: summary.content }] },
+      200,
+      undefined,
+    ],
+    [
+      { ...message, content: [{ type: "compaction", content: null }] },
+      200,
+      undefined,
+    ],
+  ] as const) {
+    const usages: TokenUsage[] = [];
+    const response = await prepare("claude", {
+      onTokenUsage: (usage) => usages.push(usage),
+    }).transformResponse(Response.json(body, { status }));
+    expect(await response.json()).toEqual(body);
+    expect(usages).toHaveLength(1);
+    expect(usages[0]?.compactionDigest).toBe(expected);
+    expect(JSON.stringify(usages)).not.toContain("private");
+  }
+});
+
+const start = event({
+  type: "message_start",
+  message: { usage: { input_tokens: 1 } },
+});
+const blockStart = event({
+  type: "content_block_start",
+  index: 0,
+  content_block: { type: "compaction", content: null },
+});
+const delta = (content: string | null) =>
+  event({
+    type: "content_block_delta",
+    index: 0,
+    delta: { type: "compaction_delta", content },
+  });
+const blockStop = event({ type: "content_block_stop", index: 0 });
+const block = blockStart + delta(summary.content) + blockStop;
+const billed = event({ type: "message_delta", usage: compacted });
+const stop = terminal("claude");
+
+test("fragmented Claude SSE delivers an exact replay digest with final usage before the outcome", async () => {
+  const bytes = encoder.encode(start + block + billed + stop);
+  const split = bytes.indexOf(0xf0) + 1;
+  const calls: (TokenUsage | number)[] = [];
+  const response = await prepare("claude", {
+    onTokenUsage: (usage) => calls.push(usage),
+    onStreamEnd: (status) => calls.push(status),
+  }).transformResponse(
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, split));
+          controller.enqueue(bytes.subarray(split));
+          controller.close();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } }
+    )
+  );
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  expect(calls).toEqual([
+    expect.objectContaining({
+      inputTokens: 16200,
+      lastCall: expect.objectContaining({ inputTokens: 4200 }),
+      compactionDigest: compactionDigest(summary),
+    }),
+    200,
+  ]);
+  expect(JSON.stringify(calls)).not.toContain("private");
+});
+
+test("Claude SSE cannot mark an incomplete, failed or unconfirmed compaction", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    for (const tail of [
+      billed + stop,
+      block + stop,
+      block + billed,
+      block +
+        billed +
+        event({ type: "error", error: { type: "api_error" } }) +
+        stop,
+      blockStart + delta(summary.content) + billed + stop,
+      blockStart +
+        delta(summary.content) +
+        delta(null) +
+        blockStop +
+        billed +
+        stop,
+      delta(summary.content) + blockStop + billed + stop,
+    ]) {
+      const usages: TokenUsage[] = [];
+      const response = await prepare("claude", {
+        onTokenUsage: (usage) => usages.push(usage),
+      }).transformResponse(
+        new Response(start + tail, {
+          headers: { "content-type": "text/event-stream" },
+        })
+      );
+      expect(await response.text()).toBe(start + tail);
+      expect(usages).toHaveLength(1);
+      expect(usages[0]?.compactionDigest).toBeUndefined();
+    }
+  } finally {
+    warn.mockRestore();
+  }
+});
 
 test("Claude only parses declared JSON and passes other bytes through", async () => {
   const bytes = encoder.encode('{ "usage": { "input_tokens": 10 } }');

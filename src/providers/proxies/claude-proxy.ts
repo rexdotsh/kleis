@@ -10,6 +10,7 @@ import {
   CLAUDE_SYSTEM_IDENTITY,
 } from "../constants";
 import { requireProxyEndpointRoute } from "../proxy-endpoints";
+import { compactionDigest } from "../../domain/providers/conversation-request";
 import { CLAUDE_SESSION_HEADERS } from "../../usage/prompt-cache";
 import {
   readAnthropicUsageFromResponse,
@@ -153,7 +154,6 @@ const buildUpstreamUrl = (search: string): string => {
   return upstream.toString();
 };
 
-// Events that never carry usage, errors, tool names or the end of the stream.
 // Text deltas make up almost all of a stream, so they skip JSON parsing.
 const CLAUDE_PASSTHROUGH_EVENTS = new Set([
   "content_block_delta",
@@ -178,12 +178,15 @@ const readSseEventName = (chunk: string): string | null => {
 const transformSseEventChunk = (
   chunk: string,
   toolNames: ClaudeToolNames,
-  observePayload: (payload: unknown) => void
+  observePayload: (payload: unknown) => void,
+  inCompaction: boolean
 ): string => {
   const eventName = readSseEventName(chunk);
   if (
     eventName !== null &&
     CLAUDE_PASSTHROUGH_EVENTS.has(eventName) &&
+    !inCompaction &&
+    !(eventName === "content_block_start" && chunk.includes('"compaction"')) &&
     !chunk.includes('"tool_use"')
   ) {
     return chunk;
@@ -232,12 +235,18 @@ const maybeTransformClaudeStreamResponse = (
     onTokenUsage,
     onStreamEnd,
     createProtocol: ({ log }) => {
+      let started = false;
+      let compactionIndex: number | null = null;
+      let digest: string | null = null;
       const observePayload = (payload: unknown): void => {
         if (!isObjectRecord(payload)) {
           return;
         }
 
         if (payload.type === "message_start") {
+          started = true;
+          compactionIndex = null;
+          digest = null;
           const message = isObjectRecord(payload.message)
             ? payload.message
             : null;
@@ -249,6 +258,39 @@ const maybeTransformClaudeStreamResponse = (
           sawStreamUsage = true;
           Object.assign(streamUsage, usage);
           return;
+        }
+
+        if (payload.type === "content_block_start") {
+          const block = payload.content_block;
+          if (
+            started &&
+            endStatus === null &&
+            isObjectRecord(block) &&
+            block.type === "compaction" &&
+            typeof payload.index === "number" &&
+            Number.isSafeInteger(payload.index) &&
+            payload.index >= 0
+          ) {
+            compactionIndex = payload.index;
+            digest = compactionDigest(block);
+          }
+          return;
+        }
+
+        if (compactionIndex !== null && payload.index === compactionIndex) {
+          if (payload.type === "content_block_delta") {
+            // The delta replaces the summary; null means compaction failed.
+            // https://unpkg.com/@anthropic-ai/sdk@0.128.0/src/lib/BetaMessageStream.ts
+            const delta = payload.delta;
+            if (isObjectRecord(delta) && delta.type === "compaction_delta") {
+              digest = compactionDigest({
+                type: "compaction",
+                content: delta.content,
+              });
+            }
+          } else if (payload.type === "content_block_stop") {
+            compactionIndex = null;
+          }
         }
 
         if (payload.type === "message_delta") {
@@ -283,11 +325,14 @@ const maybeTransformClaudeStreamResponse = (
         }
 
         if (payload.type === "message_stop") {
+          if (compactionIndex !== null || !streamUsage.compacted) digest = null;
+          compactionIndex = null;
           endStatus ??= 200;
           return;
         }
 
         if (payload.type === "error") {
+          digest = null;
           endStatus ??= readStreamErrorStatus(payload);
           if (response.ok) {
             log("claude_sse_error_event", {
@@ -300,10 +345,18 @@ const maybeTransformClaudeStreamResponse = (
 
       return {
         transformEvent: (event) =>
-          transformSseEventChunk(event, toolNames, observePayload),
+          transformSseEventChunk(
+            event,
+            toolNames,
+            observePayload,
+            compactionIndex !== null
+          ),
         getUsage: () => (sawStreamUsage ? { ...streamUsage } : null),
         getEndStatus: () => endStatus,
         onEof(rest): void {
+          if (endStatus === 200 && digest && !rest.trim()) {
+            streamUsage.compactionDigest = digest;
+          }
           // OpenCode treats an EOF without message_stop as an interrupted stream.
           if (endStatus === null) {
             log("claude_sse_missing_message_stop", {
@@ -338,7 +391,25 @@ const transformClaudeResponse = async (
   }
   return transformJsonResponse({
     response,
-    readUsage: readAnthropicUsageFromResponse,
+    readUsage: (payload) => {
+      const usage = readAnthropicUsageFromResponse(payload);
+      if (
+        response.ok &&
+        usage?.compacted &&
+        isObjectRecord(payload) &&
+        payload.type === "message" &&
+        Array.isArray(payload.content)
+      ) {
+        for (let i = payload.content.length - 1; i >= 0; i--) {
+          const block: unknown = payload.content[i];
+          if (!isObjectRecord(block) || block.type !== "compaction") continue;
+          const digest = compactionDigest(block);
+          if (digest) usage.compactionDigest = digest;
+          break;
+        }
+      }
+      return usage;
+    },
     transformPayload: (payload) =>
       transformClaudeResponsePayload(payload, toolNames),
     onTokenUsage,
