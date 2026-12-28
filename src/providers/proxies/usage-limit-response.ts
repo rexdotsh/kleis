@@ -1,6 +1,10 @@
 import type { Provider } from "../../db/schema";
 import { isObjectRecord } from "../../utils/object";
 import {
+  claudeWindowScope,
+  limitAppliesToModel,
+} from "../account-tracking/limit-scope";
+import {
   CLAUDE_WINDOW_HEADERS,
   type LiveLimits,
 } from "../account-tracking/live-limits";
@@ -41,44 +45,65 @@ const retryReset = (headers: Headers, now: number): number | null => {
   ]);
 };
 
+const claudeLimitHints = (headers: Headers, now: number) => {
+  const header = (name: string) =>
+    headers.get(`anthropic-ratelimit-unified-${name}`);
+  const seconds = nonnegativeNumber(header("reset"));
+  return {
+    rejected: header("status") === "rejected",
+    claim: header("representative-claim")?.trim() ?? "",
+    unifiedReset: futureTimestamp(
+      seconds === null ? null : seconds * 1000,
+      now
+    ),
+  };
+};
+
 const exhaustedResets = (
   limits: LiveLimits | null,
   headers: Headers,
   provider: Provider,
+  model: string,
   now: number
 ): number[] => {
   if (provider === "claude") {
-    const header = (name: string) =>
-      headers.get(`anthropic-ratelimit-unified-${name}`);
-    const rejected = header("status") === "rejected";
-    const claim = header("representative-claim")?.trim();
-    const windowHeaders = Object.entries(CLAUDE_WINDOW_HEADERS);
-    const claimedHeader = windowHeaders.find(([key]) => key === claim)?.[1];
-    const utilization = claimedHeader
-      ? nonnegativeNumber(header(`${claimedHeader}-utilization`))
-      : null;
-    if (!rejected && (utilization ?? 0) < 1) return [];
+    const hints = claudeLimitHints(headers, now);
+    const { rejected, claim } = hints;
+    const applies = (key: string) =>
+      limitAppliesToModel(claudeWindowScope(key), model);
     const windows = limits?.provider === "claude" ? limits.windows : {};
-    const reset = nonnegativeNumber(header("reset"));
-    const unifiedReset = timestamp(reset === null ? null : reset * 1000);
-    if (claim) {
-      const claimedReset = futureTimestamp(
-        timestamp(Date.parse(windows[claim]?.resetsAt ?? "")) ?? unifiedReset,
-        now
+    let unifiedReset = hints.unifiedReset;
+    const resets: number[] = [];
+    let claimFull = false;
+    for (const [key, name] of Object.entries(CLAUDE_WINDOW_HEADERS)) {
+      // Cached percentages round near-full fractions up to 100%.
+      const fraction = headers.get(
+        `anthropic-ratelimit-unified-${name}-utilization`
       );
-      return claimedReset === null ? [] : [claimedReset];
+      const full = (nonnegativeNumber(fraction) ?? 0) >= 1;
+      if (key === claim) {
+        claimFull = full;
+        continue;
+      }
+      const at = futureTimestamp(Date.parse(windows[key]?.resetsAt ?? ""), now);
+      if (at === null) continue;
+      if (full && applies(key)) resets.push(at);
+      else if (at === unifiedReset) {
+        // A unified hint can repeat a window that doesn't block this model.
+        unifiedReset = null;
+      }
     }
-    const resets = windowHeaders
-      .filter(
-        ([, name]) =>
-          (nonnegativeNumber(header(`${name}-utilization`)) ?? 0) >= 1
-      )
-      .map(([key]) =>
-        futureTimestamp(Date.parse(windows[key]?.resetsAt ?? ""), now)
-      )
-      .filter((value): value is number => value !== null);
-    const unifiedFuture = futureTimestamp(unifiedReset, now);
-    return resets.length || unifiedFuture === null ? resets : [unifiedFuture];
+    // A rejected claim is itself evidence of exhaustion, even without a reading.
+    const claimBlocks = (rejected || claimFull) && applies(claim);
+    const claimedAt = windows[claim]?.resetsAt;
+    const claimedReset = claimBlocks
+      ? futureTimestamp(claimedAt ? Date.parse(claimedAt) : unifiedReset, now)
+      : null;
+    if (!rejected && claimedReset === null) return [];
+    if (claimedReset !== null) resets.push(claimedReset);
+    if (!claim && !resets.length && unifiedReset !== null)
+      resets.push(unifiedReset);
+    return resets;
   }
   if (provider !== "codex") return [];
   const activeLimit =
@@ -192,8 +217,17 @@ export const createUsageLimitResponse = (input: {
     name.includes("retry")
   );
   for (const name of retryHeaders) headers.delete(name);
-  if (!fail && reset !== null) {
-    headers.set("retry-after", String(Math.ceil((reset - input.now) / 1000)));
+  let retryAt = reset;
+  if (!fail && retryAt === null && input.provider === "claude") {
+    // Back off even on a bare rejection without inventing a model reset.
+    const { rejected, unifiedReset } = claudeLimitHints(headers, input.now);
+    if (rejected) {
+      const cap = input.now + 60_000;
+      retryAt = Math.min(unifiedReset ?? cap, cap);
+    }
+  }
+  if (!fail && retryAt !== null) {
+    headers.set("retry-after", String(Math.ceil((retryAt - input.now) / 1000)));
   }
   headers.set("content-type", "application/json");
   return Response.json(body, { status: 429, headers });
@@ -202,6 +236,7 @@ export const createUsageLimitResponse = (input: {
 export const rewriteUsageLimitResponse = (input: {
   response: Response;
   provider: Provider;
+  model: string;
   accountLabel: string | null;
   liveLimits: LiveLimits | null;
   errorPayload: unknown;
@@ -230,6 +265,7 @@ export const rewriteUsageLimitResponse = (input: {
     input.liveLimits,
     input.response.headers,
     input.provider,
+    input.model,
     input.now
   );
   const bodyLimited =
