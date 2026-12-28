@@ -20,7 +20,12 @@ export const decodeUpstreamResponse = (response: Response): Response => {
     .get("content-encoding")
     ?.trim()
     .toLowerCase();
-  if (!response.body || !encoding || encoding === "identity") {
+  if (
+    !response.body ||
+    response.headers.get("content-length") === "0" ||
+    !encoding ||
+    encoding === "identity"
+  ) {
     return response;
   }
   const format = encoding === "br" ? "brotli" : encoding;
