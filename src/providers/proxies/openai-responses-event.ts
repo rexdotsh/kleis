@@ -38,6 +38,16 @@ export const readOpenAiResponsesEventShapeIssue = (
   };
 };
 
+export const readOpenAiIncompleteReason = (
+  response: unknown
+): "max_output_tokens" | "content_filter" | "unknown" => {
+  const details = isObjectRecord(response) ? response.incomplete_details : null;
+  const reason = isObjectRecord(details) ? details.reason : null;
+  return reason === "max_output_tokens" || reason === "content_filter"
+    ? reason
+    : "unknown";
+};
+
 export const normalizeOpenAiResponsesEvent = (
   payload: Record<string, unknown>
 ): Record<string, unknown> => {
