@@ -1,4 +1,5 @@
 import { isAccountVisible } from "./app-account-visibility.js";
+import { renderCapacity } from "./app-capacity.js";
 import {
   $,
   accountById,
@@ -481,8 +482,10 @@ function renderDashboard(rawData) {
     kpisHtml(data, metrics, windowLabel),
     overviewPanelHtml(data, metrics),
     requestChartHtml(data, width),
+    '<section id="capacity"></section>',
     `<div class="tables">${providerTableHtml(data, metrics)}${topKeysHtml(data, metrics)}</div>`,
   ].join("");
+  renderCapacity();
 
   const plot = el.querySelector(".plot");
   if (plot?.querySelector(".plot-svg")) {

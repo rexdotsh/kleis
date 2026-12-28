@@ -1,4 +1,5 @@
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
+import type { WeeklyWindow } from "../../db/schema";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
 import {
   type AccountQuota,
@@ -141,55 +142,46 @@ const toWindow = (
   };
 };
 
-// Limits from the cached snapshot only; reading them never contacts a
-// provider. Shared by every endpoint that shows limits outside the admin.
-export const describeAccountLimits = (
-  account: ProviderAccountRecord
-): AccountLimits => {
-  const tracked = isTrackingAccount(account) ? account : null;
-  const quota = tracked ? getCachedProviderAccountQuota(tracked) : null;
-  const fetchedAt = quota?.fetchedAt ?? null;
-  const data = quota?.data;
-  const windows: [string, RawWindow | undefined, LimitScope][] = [];
-  let savedResets: number | null = null;
+const quotaWindows = (data: AccountQuota["data"] | undefined) => {
+  const windows: [string, RawWindow | undefined, LimitScope, string?][] = [];
   if (data?.provider === "codex") {
     const status = data.status;
-    windows.push(
-      [
-        spanLabel(status?.primaryWindow?.windowSeconds, "5h"),
-        status?.primaryWindow,
-        ALL,
-      ],
-      [
-        spanLabel(status?.secondaryWindow?.windowSeconds, "7d"),
-        status?.secondaryWindow,
-        ALL,
-      ]
-    );
+    const add = (
+      window: RawWindow | undefined,
+      fallback: string,
+      name?: string
+    ) => {
+      const span = spanLabel(window?.windowSeconds, fallback);
+      const weekly = window?.windowSeconds
+        ? window.windowSeconds === 604_800
+        : fallback === "7d";
+      windows.push([
+        name ? `${name} ${span}` : span,
+        window,
+        name ? UNKNOWN : ALL,
+        weekly ? (name ?? "All models") : "",
+      ]);
+    };
+    add(status?.primaryWindow, "5h");
+    add(status?.secondaryWindow, "7d");
     for (const limit of status?.additionalRateLimits ?? []) {
       const name = limit.limitName ?? limit.meteredFeature ?? "Extra";
-      windows.push(
-        [
-          `${name} ${spanLabel(limit.primaryWindow?.windowSeconds, "5h")}`,
-          limit.primaryWindow,
-          UNKNOWN,
-        ],
-        [
-          `${name} ${spanLabel(limit.secondaryWindow?.windowSeconds, "7d")}`,
-          limit.secondaryWindow,
-          UNKNOWN,
-        ]
-      );
+      add(limit.primaryWindow, "5h", name);
+      add(limit.secondaryWindow, "7d", name);
     }
-    savedResets =
-      (tracked ? peekCodexResetCredits(tracked)?.availableCount : null) ??
-      status?.resetCreditsAvailable ??
-      null;
   } else if (data?.provider === "claude") {
     const usage = data.subscription;
-    windows.push(["5h", usage?.fiveHour, ALL], ["7d", usage?.sevenDay, ALL]);
+    windows.push(
+      ["5h", usage?.fiveHour, ALL],
+      ["7d", usage?.sevenDay, ALL, "All models"]
+    );
     for (const [key, window] of Object.entries(usage?.modelWindows ?? {})) {
-      windows.push([claudeWindowLabel(key), window, claudeWindowScope(key)]);
+      windows.push([
+        claudeWindowLabel(key),
+        window,
+        claudeWindowScope(key),
+        key.replace(/^seven_day_/u, "").replaceAll("_", " "),
+      ]);
     }
     for (const limit of usage?.limits ?? []) {
       if (limit.kind === "weekly_scoped") {
@@ -200,9 +192,80 @@ export const describeAccountLimits = (
             resetsAt: limit.resetsAt ?? null,
           },
           claudeLimitScope(limit.modelDisplayName, limit.modelId),
+          limit.modelDisplayName ??
+            limit.modelId?.replace(/^claude-/u, "") ??
+            limit.surface ??
+            "Scoped",
         ]);
       }
     }
+  }
+  return windows;
+};
+
+// Use the same family for a scoped limit whether Claude names it by ID,
+// display name or seven_day_* key.
+const weeklyFamily = (scope: LimitScope, fallback: string) => {
+  const model = scope.kind === "model" && scope.models[0];
+  if (!model) return fallback;
+  return model
+    .replace(/^claude-/u, "")
+    .replace(
+      /^([a-z]+)-(\d+(?:-\d+)*)$/u,
+      (_, family: string, version: string) =>
+        `${family} ${version.replaceAll("-", ".")}`
+    );
+};
+
+export const weeklyWindows = (
+  data: AccountQuota["data"],
+  fetchedAt: number
+): WeeklyWindow[] => {
+  const families = new Map<string, WeeklyWindow>();
+  for (const [label, raw, scope, family] of quotaWindows(data)) {
+    if (!family) continue;
+    const window = toWindow(label, raw, scope, fetchedAt);
+    if (!window) continue;
+    const name = weeklyFamily(scope, family);
+    // Claude can describe the same pool in both seven_day_* and weekly_scoped.
+    const key = name.toLowerCase();
+    const previous = families.get(key);
+    const reset = window.resetsAt;
+    const used = reset !== null && reset <= fetchedAt ? 0 : window.usedPercent;
+    if (
+      !previous ||
+      previous.used < used ||
+      (previous.used === used && previous.reset === null)
+    ) {
+      families.set(key, {
+        family: name.charAt(0).toUpperCase() + name.slice(1),
+        used,
+        reset:
+          reset ??
+          (previous?.reset && previous.reset > fetchedAt
+            ? previous.reset
+            : null),
+      });
+    }
+  }
+  return [...families.values()];
+};
+
+// Reading cached limits never contacts a provider.
+export const describeAccountLimits = (
+  account: ProviderAccountRecord
+): AccountLimits => {
+  const tracked = isTrackingAccount(account) ? account : null;
+  const quota = tracked ? getCachedProviderAccountQuota(tracked) : null;
+  const fetchedAt = quota?.fetchedAt ?? null;
+  const data = quota?.data;
+  let savedResets: number | null = null;
+  if (data?.provider === "codex") {
+    savedResets =
+      (tracked ? peekCodexResetCredits(tracked)?.availableCount : null) ??
+      data.status?.resetCreditsAvailable ??
+      null;
+  } else if (data?.provider === "claude") {
     const resets = describeClaudeResets(account);
     savedResets =
       resets && resets.unavailable !== "checking" ? resets.saved : null;
@@ -213,7 +276,7 @@ export const describeAccountLimits = (
     label: account.label,
     enabled: account.enabled,
     fetchedAt,
-    windows: windows
+    windows: quotaWindows(data)
       .map(([label, window, scope]) =>
         toWindow(label, window, scope, fetchedAt)
       )

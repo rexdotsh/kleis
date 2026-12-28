@@ -1,10 +1,18 @@
 import type { Database } from "../../db";
 import {
+  type CapacitySample,
+  RETENTION_MS,
+  sampleBucket,
+  writeCapacitySamples,
+} from "../../db/repositories/capacity";
+import {
   type ProviderAccountSnapshotWrite,
   upsertProviderAccountSnapshots,
 } from "../../db/repositories/provider-account-snapshots";
 import { isConstraintError } from "../../db/repositories/provider-accounts";
 import { errorLogFields, logError } from "../../utils/log";
+import { weeklyWindows } from "./account-limits";
+import type { AccountQuota } from "./provider-account-tracking";
 
 const MIN_WRITE_INTERVAL_MS = 5 * 60_000;
 const FLUSH_TICK_MS = 30_000;
@@ -15,7 +23,10 @@ export type QuotaSignature = { plan: string | null; resets: number[] };
 
 type SnapshotAccount = { id: string; accountId: string | null };
 
-type Pending = ProviderAccountSnapshotWrite & { dueAt: number };
+type Pending = ProviderAccountSnapshotWrite & {
+  dueAt: number;
+  data?: AccountQuota["data"];
+};
 
 const isImmediateChange = (
   previous: QuotaSignature | undefined,
@@ -44,6 +55,7 @@ const mergePending = (older: Pending, newer: Pending): Pending => {
   }
   if (sameIdentity && !newer.quota && older.quota) {
     merged.quota = older.quota;
+    if (older.data) merged.data = older.data;
   }
   return merged;
 };
@@ -55,6 +67,8 @@ export const createAccountSnapshotStore = (database: Database) => {
   const pending = new Map<string, Pending>();
   const lastWrittenAt = new Map<string, number>();
   const signatures = new Map<string, QuotaSignature>();
+  const sampled = new Map<string, number>();
+  let nextPrune = 0;
   let flushing: Promise<void> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -70,10 +84,9 @@ export const createAccountSnapshotStore = (database: Database) => {
     ensureTimer();
   };
 
-  const write = async (rows: Pending[]): Promise<void> => {
+  const write = async (rows: Pending[], now: number): Promise<void> => {
     try {
       await upsertProviderAccountSnapshots(database, rows);
-      return;
     } catch (error) {
       const [row] = rows;
       if (row && rows.length === 1) {
@@ -89,11 +102,45 @@ export const createAccountSnapshotStore = (database: Database) => {
         });
         return;
       }
+      // One deleted account must not drop everyone else's snapshot.
+      for (const row of rows) await write([row], now);
+      return;
     }
-    // One deleted account must not drop everyone else's snapshot.
-    for (const row of rows) {
-      await write([row]);
+    try {
+      await sample(rows, now);
+    } catch (error) {
+      logError("capacity_sample_failed", errorLogFields(error));
     }
+  };
+
+  const sample = async (rows: Pending[], now: number) => {
+    const samples: CapacitySample[] = [];
+    for (const { providerAccountId, accountIdentity, quota, data } of rows) {
+      const observedAt = quota?.fetchedAt;
+      if (!observedAt || !data || observedAt < now - RETENTION_MS) continue;
+      const bucketStart = sampleBucket(observedAt);
+      if (
+        sampled.get(`${providerAccountId}:${accountIdentity}`) === bucketStart
+      )
+        continue;
+      const windows = weeklyWindows(data, observedAt);
+      if (windows.length)
+        samples.push({
+          providerAccountId,
+          accountIdentity,
+          observedAt,
+          bucketStart,
+          windows,
+        });
+    }
+    const prune = now >= nextPrune;
+    await writeCapacitySamples(database, samples, prune ? now : null);
+    if (prune) nextPrune = now + 3_600_000;
+    for (const row of samples)
+      sampled.set(
+        `${row.providerAccountId}:${row.accountIdentity}`,
+        row.bucketStart
+      );
   };
 
   const flush = async (input: { onlyDue?: boolean } = {}): Promise<void> => {
@@ -111,7 +158,7 @@ export const createAccountSnapshotStore = (database: Database) => {
       pending.delete(row.providerAccountId);
       lastWrittenAt.set(row.providerAccountId, now);
     }
-    flushing = write(rows).finally(() => {
+    flushing = write(rows, now).finally(() => {
       flushing = null;
     });
     await flushing;
@@ -158,12 +205,7 @@ export const createAccountSnapshotStore = (database: Database) => {
     },
     recordQuota(
       account: SnapshotAccount,
-      quota: {
-        fetchedAt: number | null;
-        error: string | null;
-        errorStatus: number | null;
-        data: unknown;
-      },
+      quota: Omit<AccountQuota, "source">,
       signature: QuotaSignature
     ): void {
       const now = Date.now();
@@ -177,6 +219,7 @@ export const createAccountSnapshotStore = (database: Database) => {
       enqueue({
         providerAccountId: account.id,
         accountIdentity: account.accountId ?? "",
+        data: quota.data,
         quota: {
           json: JSON.stringify(quota.data),
           fetchedAt: quota.fetchedAt,

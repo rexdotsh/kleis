@@ -58,6 +58,9 @@ const sessionState = () => ({
   // Like sharedReauthLinks, by connect link.
   sharedConnectLinks: new Map(),
   dashboardData: null,
+  capacity: null,
+  capacityRequest: null,
+  capacityFamilies: new Map(),
   dashboardError: null,
   dashboardLoading: false,
   // "failures", "cache" or null: the panel open under the Overview numbers.

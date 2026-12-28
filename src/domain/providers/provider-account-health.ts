@@ -15,6 +15,18 @@ const accountCache = createLookupCache<ProviderAccountRecord[]>(15_000);
 // they end.
 const CLAUDE_REAUTHORIZE_WARNING_MS = 30 * 24 * 60 * 60_000;
 
+// Codex can renew expired tokens. A failed limit sync alone doesn't mean
+// the provider rejected the sign-in.
+export const needsReauthorization = (
+  account: Pick<
+    ProviderAccountRecord,
+    "provider" | "expiresAt" | "lastRefreshStatus"
+  >,
+  now: number
+) =>
+  account.lastRefreshStatus === "reauthorize" ||
+  (account.provider === "claude" && account.expiresAt <= now);
+
 const emptyCounts = () => ({
   total: 0,
   enabled: 0,
