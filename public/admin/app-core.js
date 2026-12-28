@@ -59,6 +59,7 @@ const sessionState = () => ({
   sharedConnectLinks: new Map(),
   dashboardData: null,
   capacity: null,
+  capacityRequest: null,
   capacityFamilies: new Map(),
   dashboardError: null,
   dashboardLoading: false,

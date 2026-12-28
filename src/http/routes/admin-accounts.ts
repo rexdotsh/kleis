@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { db } from "../../db";
 import { withLimitScopes } from "../../domain/providers/account-limits";
+import { needsReauthorization } from "../../domain/providers/provider-account-health";
 import {
   completeProviderOAuth,
   importProviderAccount,
@@ -189,6 +190,7 @@ const toAdminAccountView = (account: ProviderAccountRecord) => ({
   expiresAt: account.expiresAt,
   lastRefreshAt: account.lastRefreshAt,
   lastRefreshStatus: account.lastRefreshStatus,
+  needsReauthorization: needsReauthorization(account, Date.now()),
   createdAt: account.createdAt,
   updatedAt: account.updatedAt,
 });

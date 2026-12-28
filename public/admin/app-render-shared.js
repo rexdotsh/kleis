@@ -740,10 +740,10 @@ const isSignInExpired = (account) =>
   account.provider === "claude" &&
   tokenStatus(account.expiresAt).class !== "active";
 
-// A token the provider rejects ends up as "reauthorize". A limits check that
-// answers 401 or 403 proves less: the account may still serve requests.
+// A Claude sign-in can expire while the page is open.
 const needsReauthorization = (account) =>
-  isSignInExpired(account) || account.lastRefreshStatus === "reauthorize";
+  isSignInExpired(account) ||
+  (account.needsReauthorization ?? account.lastRefreshStatus === "reauthorize");
 
 const isRateLimited = (quota) => quota?.errorStatus === 429;
 
@@ -797,19 +797,14 @@ function accountIssues(account) {
   const refreshedAt = account.lastRefreshAt
     ? relativeTime(account.lastRefreshAt)
     : "";
-  if (isSignInExpired(account)) {
+  if (needsReauthorization(account)) {
     issues.push({
       group: "broken",
       severity: "err",
       text: "needs reauthorization",
-      when: `expired ${relativeTime(account.expiresAt)}`,
-    });
-  } else if (account.lastRefreshStatus === "reauthorize") {
-    issues.push({
-      group: "broken",
-      severity: "err",
-      text: "needs reauthorization",
-      when: refreshedAt,
+      when: isSignInExpired(account)
+        ? `expired ${relativeTime(account.expiresAt)}`
+        : refreshedAt,
     });
   } else if (isRefreshRetrying(account)) {
     const expired = tokenStatus(account.expiresAt).class === "expired";

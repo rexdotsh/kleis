@@ -11,18 +11,11 @@ const localTime = (at) => `${shortDate(at)} · ${clock.format(at)}`;
 const percent = (value) => `${Math.round(value * 10) / 10}%`;
 
 export async function loadCapacity() {
-  const { accountsRequestSeq, dashboardRequestSeq } = state;
-  let data;
-  try {
-    data = await api("/admin/usage/capacity");
-  } catch {
-    data = { error: true };
-  }
-  if (
-    state.accountsRequestSeq !== accountsRequestSeq ||
-    state.dashboardRequestSeq !== dashboardRequestSeq
-  )
-    return;
+  const request = api("/admin/usage/capacity");
+  state.capacityRequest = request;
+  const data = await request.catch(() => ({ error: true }));
+  if (state.capacityRequest !== request) return;
+  state.capacityRequest = null;
   state.capacity = data;
   renderCapacity();
 }

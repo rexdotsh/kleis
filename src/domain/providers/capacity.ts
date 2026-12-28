@@ -6,6 +6,7 @@ import {
 import { providers } from "../../db/schema";
 import { weeklyWindows } from "./account-limits";
 import { forecastCapacity, type Reading } from "./capacity-forecast";
+import { needsReauthorization } from "./provider-account-health";
 import {
   getCachedProviderAccountQuota,
   providerAccountSnapshotsRestored,
@@ -25,10 +26,7 @@ export const readCapacity = async (database: Database, now: number) => {
     let needsSignIn = 0;
     const families = new Map<string, Map<string, Reading[]>>();
     for (const account of accounts) {
-      if (
-        account.lastRefreshStatus === "reauthorize" ||
-        (provider === "claude" && account.expiresAt <= now)
-      ) {
+      if (needsReauthorization(account, now)) {
         needsSignIn++;
         continue;
       }

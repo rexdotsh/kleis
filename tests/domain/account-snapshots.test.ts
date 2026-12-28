@@ -316,6 +316,23 @@ describe("account snapshots", () => {
     upstream.mockRestore();
   });
 
+  test("Claude pools the same weekly model scope reported by name or by ID", async () => {
+    const now = Date.now();
+    for (const model of [
+      { modelDisplayName: "Fable 5.1" },
+      { modelId: "claude-fable-5-1" },
+    ]) {
+      await restoreQuota(await insertAccount("claude"), now, {
+        provider: "claude",
+        subscription: {
+          limits: [{ kind: "weekly_scoped", percent: 35, ...model }],
+        },
+      });
+    }
+    const pool = (await readCapacity(database, now)).pools[0];
+    expect(pool?.families.map((family) => family.remaining)).toEqual([130]);
+  });
+
   test("Codex capacity separates weekly feature limits and drops disabled accounts from cached history", async () => {
     const id = await insertAccount("codex");
     const now = Date.now();

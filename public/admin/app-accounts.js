@@ -1,4 +1,5 @@
 import { renderAccounts } from "./app-accounts-render.js";
+import { loadCapacity } from "./app-capacity.js";
 import {
   $,
   accountById,
@@ -138,17 +139,17 @@ async function loadAccounts() {
       $("#accounts-list").innerHTML =
         `<div class="empty-state"><p class="err">${escapeHtml(e.message)}</p></div>`;
     toast(e.message, "error");
-    state.accountsLoaded = true;
-    renderOverviewWhenReady();
+    runAction(finishAccountLoad(requestSeq));
   } finally {
     load.finish();
   }
 }
 
 async function finishAccountLoad(requestSeq, missingQuotas) {
-  await loadMissingQuotas(requestSeq, missingQuotas);
+  if (missingQuotas) await loadMissingQuotas(requestSeq, missingQuotas);
   if (requestSeq !== state.accountsRequestSeq) return;
   state.accountsLoaded = true;
+  runAction(loadCapacity());
   renderOverviewWhenReady();
 }
 

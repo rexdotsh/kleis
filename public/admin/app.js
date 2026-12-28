@@ -70,6 +70,7 @@ import {
   showDailyTokensTip,
 } from "./app-usage.js";
 import { renderDashboard } from "./app-usage-render.js";
+import { loadCapacity } from "./app-capacity.js";
 import { initPwa } from "./app-pwa.js";
 
 let menuAnchor = null;
@@ -446,10 +447,11 @@ $("#app").addEventListener("logout", () => {
   renderOpenCodeSetup();
   renderAddAccount();
 });
-const refreshTab = () =>
-  ({ usage: loadDashboard, accounts: loadAccounts, keys: loadKeys })[
-    activeTab()
-  ]();
+function refreshTab() {
+  const tab = activeTab();
+  if (tab === "usage") return Promise.all([loadDashboard(), loadCapacity()]);
+  return tab === "accounts" ? loadAccounts() : loadKeys();
+}
 $("#btn-refresh").addEventListener("click", () => runAction(refreshTab()));
 $("#btn-create-key").addEventListener("click", startCreateKey);
 $("#btn-import-account").addEventListener("click", () =>

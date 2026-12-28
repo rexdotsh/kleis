@@ -176,14 +176,11 @@ const quotaWindows = (data: AccountQuota["data"] | undefined) => {
       ["7d", usage?.sevenDay, ALL, "All models"]
     );
     for (const [key, window] of Object.entries(usage?.modelWindows ?? {})) {
-      const family = (CLAUDE_MODEL_WINDOWS[key] ?? key)
-        .replace(/^(?:claude-|seven_day_)/u, "")
-        .replaceAll("_", " ");
       windows.push([
         claudeWindowLabel(key),
         window,
         claudeWindowScope(key),
-        family,
+        key.replace(/^seven_day_/u, "").replaceAll("_", " "),
       ]);
     }
     for (const limit of usage?.limits ?? []) {
@@ -206,15 +203,30 @@ const quotaWindows = (data: AccountQuota["data"] | undefined) => {
   return windows;
 };
 
+// Use the same family for a scoped limit whether Claude names it by ID,
+// display name or seven_day_* key.
+const weeklyFamily = (scope: LimitScope, fallback: string) => {
+  const model = scope.kind === "model" && scope.models[0];
+  if (!model) return fallback;
+  return model
+    .replace(/^claude-/u, "")
+    .replace(
+      /^([a-z]+)-(\d+(?:-\d+)*)$/u,
+      (_, family: string, version: string) =>
+        `${family} ${version.replaceAll("-", ".")}`
+    );
+};
+
 export const weeklyWindows = (
   data: AccountQuota["data"],
   fetchedAt: number
 ): WeeklyWindow[] => {
   const families = new Map<string, WeeklyWindow>();
-  for (const [label, raw, scope, name] of quotaWindows(data)) {
-    if (!name) continue;
+  for (const [label, raw, scope, family] of quotaWindows(data)) {
+    if (!family) continue;
     const window = toWindow(label, raw, scope, fetchedAt);
     if (!window) continue;
+    const name = weeklyFamily(scope, family);
     // Claude can describe the same pool in both seven_day_* and weekly_scoped.
     const key = name.toLowerCase();
     const previous = families.get(key);
