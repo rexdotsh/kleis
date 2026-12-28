@@ -21,13 +21,30 @@ const resizes = new WeakMap();
 const keyOf = (element, name) =>
   `${element.parentElement.closest(".detail")?.dataset.detailFor ?? ""}/${name}`;
 
-function flipElements(container) {
-  const elements = new Map();
+// Closed <details> content still has boxes in browsers with checkVisibility;
+// in older ones (Safari before 17.4) it has none.
+const isShown = (element) =>
+  element.checkVisibility?.() ?? element.getClientRects().length > 0;
+
+// Reads only, so the whole container is laid out once.
+function measure(container) {
+  const measured = new Map();
   for (const element of container.querySelectorAll("[data-flip]")) {
-    if (element.checkVisibility())
-      elements.set(keyOf(element, element.dataset.flip), element);
+    if (!isShown(element)) continue;
+    const inside = element.parentElement.closest("[data-flip]");
+    // A detail belongs to the row above it.
+    const owner = element.matches(".detail")
+      ? element.previousElementSibling
+      : inside;
+    measured.set(keyOf(element, element.dataset.flip), {
+      element,
+      form: element.dataset.form,
+      inside,
+      owner: owner && keyOf(owner, owner.dataset.flip),
+      rect: element.getBoundingClientRect(),
+    });
   }
-  return elements;
+  return measured;
 }
 
 // The animation is over (or its tab was hidden), so it must not play again
@@ -38,30 +55,28 @@ for (const type of ["animationend", "animationcancel"]) {
   });
 }
 
-// The element itself disappears at once and the app relies on that, so a copy
-// plays the exit. `rect` is where an element that isn't positioned was shown,
-// and `travel` how far what it belongs to slides meanwhile.
-function playExit(element, rect = null, travel = 0) {
-  if (!prefersMotion()) return;
+// Exits play in a shadow root: to the app what left is gone, so no query, ID,
+// label or form can reach a copy. The classes on <html> style the copies too.
+const exitStyles = document.querySelector('link[rel="stylesheet"]').cloneNode();
+const exits = document.createElement("div");
+exits.className = document.documentElement.className;
+const exitHost = document.createElement("div");
+exitHost.inert = true;
+exitHost.setAttribute("aria-hidden", "true");
+exitHost.attachShadow({ mode: "open" }).append(exitStyles, exits);
+document.body.append(exitHost);
+
+// `place` is where in the page an element that isn't positioned was shown, and
+// `travel` how far what it belongs to slides meanwhile.
+function playExit(element, place = null, travel = 0) {
+  if (!(prefersMotion() && exitStyles.sheet)) return;
   const ghost = element.isConnected ? element.cloneNode(true) : element;
-  for (const node of [ghost, ...ghost.querySelectorAll("[id]")])
-    node.removeAttribute("id");
   ghost.hidden = false;
-  ghost.inert = true;
-  ghost.setAttribute("aria-hidden", "true");
   ghost.classList.remove("entering", "flipping", "flipping-lead");
   ghost.classList.add("leaving");
-  if (rect) {
-    Object.assign(ghost.style, {
-      position: "absolute",
-      top: `${rect.top + scrollY}px`,
-      left: `${rect.left + scrollX}px`,
-      width: `${rect.width}px`,
-      height: `${rect.height}px`,
-      margin: "0",
-    });
-  }
-  document.body.append(ghost);
+  if (place)
+    Object.assign(ghost.style, { position: "absolute", margin: "0", ...place });
+  exits.append(ghost);
   if (Math.abs(travel) >= 1)
     ghost.animate(
       { transform: ["none", `translateY(${travel}px)`] },
@@ -110,8 +125,7 @@ function transitionFrom(carried, container) {
 
 // Takes the detail out of the flow while its height changes: the spacer has
 // the final height, so the rows below only have to slide.
-function resizeDetail(detail, from) {
-  const { height, width } = detail.getBoundingClientRect();
+function resizeDetail(detail, from, { height, width }) {
   if (Math.abs(height - from) < 1) return;
   const spacer = document.createElement("div");
   spacer.style.height = `${height}px`;
@@ -151,37 +165,48 @@ function slideFrom(element, offset) {
   slide.finished.then(done, done);
 }
 
-function animateChanges(before, after) {
+// Only writes: a read in here would lay the page out again for every row.
+function animateChanges(before, after, scroll) {
+  const moved = (key) =>
+    after.has(key) && before.has(key)
+      ? before.get(key).rect.top - after.get(key).rect.top
+      : 0;
   const gone = new Set();
   for (const [key, { element, inside, owner, rect }] of before) {
     if (after.has(key)) continue;
     gone.add(element);
     if (gone.has(inside)) continue;
-    const top = after.get(owner)?.getBoundingClientRect().top;
-    playExit(element, rect, top ? top - before.get(owner).rect.top : 0);
-  }
-  for (const [key, element] of after) {
-    const previous = before.get(key);
-    if (!(previous && element.matches(".detail"))) continue;
-    resizeDetail(element, previous.rect.height);
-    if (previous.form === element.dataset.form) continue;
-    for (const child of element.children) child.classList.add("entering");
+    const place = {
+      top: `${rect.top + scroll.y}px`,
+      left: `${rect.left + scroll.x}px`,
+      width: `${rect.width}px`,
+      height: `${rect.height}px`,
+    };
+    playExit(element, place, -moved(owner));
   }
   let lead = null;
   let leadDistance = 0;
   const offsets = new Map();
-  // Parents come before their children, which are measured with the parent's
-  // slide applied and only add their own.
-  for (const [key, element] of after) {
+  const shifts = new Map();
+  // Parents come before their children, which move with them and only add the
+  // rest of their own way.
+  for (const [key, { element, form, inside, owner, rect }] of after) {
     const previous = before.get(key);
+    if (previous && element.matches(".detail")) {
+      resizeDetail(element, previous.rect.height, rect);
+      if (previous.form !== form)
+        for (const child of element.children) child.classList.add("entering");
+    }
     if (!(previous || element.parentElement.closest(".entering")))
       element.classList.add("entering");
+    const shift = shifts.get(inside) ?? 0;
     // A newly opened detail travels with the row it belongs to.
-    const offset = previous
-      ? previous.rect.top - element.getBoundingClientRect().top
-      : (offsets.get(element.previousElementSibling) ?? 0);
+    const opened = element.matches(".detail") ? (offsets.get(owner) ?? 0) : 0;
+    const offset = previous ? moved(key) - shift : opened;
+    shifts.set(element, shift);
     if (Math.abs(offset) < 1) continue;
-    offsets.set(element, offset);
+    shifts.set(element, shift + offset);
+    offsets.set(key, offset);
     slideFrom(element, offset);
     if (Math.abs(offset) > leadDistance) {
       lead = element;
@@ -201,39 +226,22 @@ function renderWithMotion(container, update, { anchor = null } = {}) {
           ?.getBoundingClientRect().top
       : undefined;
   const topBefore = anchorTop();
-  const animate = prefersMotion() && container.checkVisibility();
-  const before = new Map();
-  let carried = null;
-  if (animate) {
-    for (const [key, element] of flipElements(container)) {
-      const inside = element.parentElement.closest("[data-flip]");
-      // A detail belongs to the row above it.
-      const owner = element.matches(".detail")
-        ? element.previousElementSibling
-        : inside;
-      before.set(key, {
-        element,
-        form: element.dataset.form,
-        inside,
-        owner: owner && keyOf(owner, owner.dataset.flip),
-        rect: element.getBoundingClientRect(),
-      });
-    }
-    carried = carriedAttributes(container);
-  }
+  const animate = prefersMotion() && isShown(container);
+  const before = animate ? measure(container) : new Map();
+  const carried = animate ? carriedAttributes(container) : null;
   // Everything was measured where it is shown; now stop the running motion so
   // the new layout is measured where it really is.
-  for (const detail of container.querySelectorAll(".detail"))
-    resizes.get(detail)?.();
+  for (const { element } of before.values()) resizes.get(element)?.();
   update();
+  for (const element of container.querySelectorAll("[data-flip]"))
+    slides.get(element)?.cancel();
   const topAfter = anchorTop();
   if (topBefore !== undefined && Math.abs(topAfter - topBefore) >= 1)
     window.scrollBy({ top: topAfter - topBefore, behavior: "instant" });
   if (!animate) return;
   transitionFrom(carried, container);
-  const after = flipElements(container);
-  for (const element of after.values()) slides.get(element)?.cancel();
-  animateChanges(before, after);
+  const after = measure(container);
+  animateChanges(before, after, { x: scrollX, y: scrollY });
 }
 
 export { playExit, renderWithMotion };
