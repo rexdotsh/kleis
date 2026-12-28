@@ -109,6 +109,7 @@
     <link rel="stylesheet" href="./styles.css" />
     <link rel="modulepreload" href="./app.js" />
     <link rel="modulepreload" href="./app-core.js" />
+    <link rel="modulepreload" href="./app-motion.js" />
     <link rel="modulepreload" href="./app-accounts.js" />
     <link rel="modulepreload" href="./app-accounts-render.js" />
     <link rel="modulepreload" href="./app-resets.js" />
@@ -124,7 +125,7 @@
   </head>
   <body>
     <div class="statusbar" aria-hidden="true"></div>
-    <div id="login-gate">
+    <div id="login-gate" class="login-gate">
       <div class="login-box">
         <div class="login-logo">
           <img
@@ -329,18 +330,24 @@
       </header>
 
       <main class="shell main">
-        <div id="offline" class="offline" role="status" hidden>
+        <div
+          id="offline"
+          class="offline"
+          role="status"
+          data-flip="offline"
+          hidden
+        >
           <span class="dot warn"></span>
           You're offline. Kleis will refresh when you reconnect.
         </div>
-        <section id="panel-usage" class="tab-panel active">
-          <div id="overview-loading" hidden></div>
+        <section id="panel-usage" class="tab-panel active" data-flip="panel">
+          <div id="overview-loading" data-flip="loading" hidden></div>
           <div id="attention" hidden></div>
-          <div id="dash-content" hidden></div>
+          <div id="dash-content" data-flip="dashboard" hidden></div>
         </section>
 
-        <section id="panel-accounts" class="tab-panel">
-          <div class="sh">
+        <section id="panel-accounts" class="tab-panel" data-flip="panel">
+          <div class="sh" data-flip="title">
             <h2>Accounts</h2>
             <span id="accounts-count" class="muted"></span>
             <div class="right">
@@ -360,6 +367,7 @@
             id="add-account"
             class="setup"
             aria-labelledby="add-account-title"
+            data-flip="add-account"
             hidden
           >
             <div class="setup-head">
@@ -378,7 +386,7 @@
             </div>
             <div class="add-account">
               <form id="sign-in"></form>
-              <div data-new-account>
+              <div data-new-account data-flip="connect">
                 <div class="setup-title">Or send a link</div>
                 <p class="setup-note">
                   Let someone add their own account, without admin access.
@@ -407,12 +415,12 @@
                     </button>
                   </div>
                 </form>
-                <div id="connect-links-list"></div>
+                <div id="connect-links-list" class="connect-links"></div>
               </div>
             </div>
-            <details class="collapsible" data-new-account>
+            <details class="collapsible" data-new-account data-flip="import">
               <summary>Import tokens manually</summary>
-              <div class="collapsible-body">
+              <div class="collapsible-body" data-flip="import-body">
                 <div class="field">
                   <label class="field-label" for="import-access-token">
                     Access token
@@ -426,7 +434,11 @@
                     spellcheck="false"
                   />
                 </div>
-                <div id="import-refresh-field" class="field">
+                <div
+                  id="import-refresh-field"
+                  class="field"
+                  data-flip="refresh-token"
+                >
                   <label class="field-label" for="import-refresh-token">
                     Refresh token
                   </label>
@@ -439,7 +451,7 @@
                     spellcheck="false"
                   />
                 </div>
-                <div class="field">
+                <div class="field" data-flip="expires">
                   <label class="field-label" for="import-expires-at">
                     Expires at (unix seconds or ms)
                   </label>
@@ -455,7 +467,7 @@
                     was made. Codex defaults to one hour from now.
                   </div>
                 </div>
-                <div class="field">
+                <div class="field" data-flip="account-id">
                   <label class="field-label" for="import-account-id">
                     Account ID (optional)
                   </label>
@@ -466,7 +478,7 @@
                     placeholder="provider-specific account id"
                   />
                 </div>
-                <div class="field">
+                <div class="field" data-flip="label">
                   <label class="field-label" for="import-label">
                     Label (optional)
                   </label>
@@ -477,7 +489,7 @@
                     placeholder="my-main-account"
                   />
                 </div>
-                <div class="field">
+                <div class="field" data-flip="metadata">
                   <label class="field-label" for="import-metadata">
                     Metadata (JSON, optional)
                   </label>
@@ -501,11 +513,11 @@
               </div>
             </details>
           </section>
-          <div id="accounts-list" class="list"></div>
+          <div id="accounts-list" class="list" data-flip="list"></div>
         </section>
 
-        <section id="panel-keys" class="tab-panel">
-          <div class="sh">
+        <section id="panel-keys" class="tab-panel" data-flip="panel">
+          <div class="sh" data-flip="title">
             <h2>API keys</h2>
             <span id="keys-count" class="muted"></span>
             <div class="right">
@@ -525,7 +537,7 @@
             </div>
           </div>
           <div id="opencode-setup" hidden></div>
-          <div id="keys-list" class="list"></div>
+          <div id="keys-list" class="list" data-flip="list"></div>
         </section>
       </main>
     </div>
@@ -633,7 +645,7 @@
     <script>
       "use strict";
       if (localStorage.getItem("kleis_admin_token")) {
-        document.getElementById("login-gate").classList.add("hidden");
+        document.getElementById("login-gate").hidden = true;
       }
     </script>
     <script type="module" src="./app.js"></script>

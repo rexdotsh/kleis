@@ -16,6 +16,7 @@ import {
   accountById,
   copyToClipboard,
   escapeHtml,
+  isLoadingUsage,
   keyById,
   logout,
   resolveConfirm,
@@ -70,6 +71,7 @@ import {
   showDailyTokensTip,
 } from "./app-usage.js";
 import { renderDashboard } from "./app-usage-render.js";
+import { renderWithMotion } from "./app-motion.js";
 import { initPwa } from "./app-pwa.js";
 
 let menuAnchor = null;
@@ -451,6 +453,19 @@ const refreshTab = () =>
     activeTab()
   ]();
 $("#btn-refresh").addEventListener("click", () => runAction(refreshTab()));
+// The icon finishes its turn instead of snapping back.
+$("#btn-refresh").addEventListener("animationiteration", (event) => {
+  if (!isLoadingUsage()) event.currentTarget.classList.remove("refreshing");
+});
+// Opening a <details> moves what is below it, like opening a row does.
+$("#app").addEventListener("click", (event) => {
+  const details = event.target.closest("summary")?.parentElement;
+  if (!details) return;
+  event.preventDefault();
+  renderWithMotion(details.closest(".tab-panel"), () => {
+    details.open = !details.open;
+  });
+});
 $("#btn-create-key").addEventListener("click", startCreateKey);
 $("#btn-import-account").addEventListener("click", () =>
   runAction(importAccount())

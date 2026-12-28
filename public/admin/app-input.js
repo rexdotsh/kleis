@@ -200,10 +200,8 @@ async function setExpanded(tab, id) {
   state[list.expandedField] = id;
   if (state[list.editingField] !== id) state[list.editingField] = null;
   if (id) state[list.cursorField] = id;
-  state.enteringDetail = id ? `${list.kind}:${id}` : null;
-  state.motionAnchor = state.enteringDetail;
+  state.motionAnchor = id ? `${list.kind}:${id}` : null;
   list.render();
-  state.enteringDetail = null;
   state.motionAnchor = null;
   if (id) revealDetail(list.container, id);
   return true;
@@ -464,8 +462,8 @@ function switchToTab(name) {
 // Lists the keys that route to an account.
 function showKeysOf(id) {
   state.keyAccountId = id;
-  switchToTab("keys");
   clearFilter("#keys-filter", "keyFilter", renderKeys);
+  switchToTab("keys");
 }
 
 const isTyping = (target) =>

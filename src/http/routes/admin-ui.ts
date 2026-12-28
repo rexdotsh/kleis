@@ -67,6 +67,7 @@ const JAVASCRIPT_FILES = [
   "app-input.js",
   "app-keys.js",
   "app-keys-render.js",
+  "app-motion.js",
   "app-oauth.js",
   "app-pwa.js",
   "app-render-shared.js",

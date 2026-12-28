@@ -19,6 +19,7 @@ import {
   formatCount,
   normalizeUsage,
 } from "./app-render-shared.js";
+import { renderWithMotion } from "./app-motion.js";
 import {
   DASHBOARD_LOADING_HTML,
   renderDashboard,
@@ -45,12 +46,13 @@ function dailyTokensBodyHtml(id) {
   const peak = Math.max(0, ...days.map((day) => day.totalTokens || 0));
   const bars = days.length
     ? days.map(
-        (day) =>
-          `<span class="daily-bar${day.totalTokens ? "" : " zero"}" style="height:${peak ? ((day.totalTokens || 0) / peak) * 100 : 0}%"></span>`
+        (day, index) =>
+          `<span data-carry="day:${index}" class="daily-bar${day.totalTokens ? "" : " zero"}" style="height:${peak ? ((day.totalTokens || 0) / peak) * 100 : 0}%"></span>`
       )
     : Array.from(
         { length: DAILY_TOKEN_DAYS },
-        () => '<span class="daily-bar zero"></span>'
+        (_, index) =>
+          `<span data-carry="day:${index}" class="daily-bar zero" style="height:0%"></span>`
       );
   let summary = "&nbsp;";
   if (entry?.data) {
@@ -70,7 +72,10 @@ function dailyTokensBodyHtml(id) {
 
 function renderDailyTokens(id) {
   const slot = document.querySelector(`[data-daily-for="${id}"]`);
-  if (slot) slot.innerHTML = dailyTokensBodyHtml(id);
+  if (slot)
+    renderWithMotion(slot, () => {
+      slot.innerHTML = dailyTokensBodyHtml(id);
+    });
 }
 
 function showDailyTokensTip(plot, clientX) {

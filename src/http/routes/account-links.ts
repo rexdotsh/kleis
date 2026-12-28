@@ -21,7 +21,7 @@ const STYLES = `
 :root{color-scheme:dark;--page:#0a0a0b;--surface:#141416;--line:#222225;--line-strong:#2e2e32;--line-focus:#48484e;--text:#e6e4df;--muted:#86857f;--accent:#d4a24e;--accent-hover:#c39345;--ok:#7fb069;--err:#e5534b}
 *{margin:0;padding:0;box-sizing:border-box}
 body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font:13px/20px "Geist",ui-sans-serif,sans-serif;color:var(--text);background:var(--page);-webkit-font-smoothing:antialiased}
-main{width:min(400px,100%)}
+main{width:min(400px,100%);animation:panel-in 220ms cubic-bezier(0.2,0.8,0.2,1)}
 .logo{display:flex;gap:10px;align-items:center;font-size:16px;font-weight:500;letter-spacing:-0.01em}
 .logo img{border-radius:22.5%;box-shadow:0 0 0 1px rgba(255,255,255,0.08)}
 .sub{margin:2px 0 24px;color:var(--muted)}
@@ -45,6 +45,27 @@ input::placeholder{color:var(--muted)}
 .open{margin-bottom:20px}
 .code{padding:12px;margin-bottom:20px;font:500 20px/28px "Geist Mono",ui-monospace,monospace;letter-spacing:0.08em;text-align:center;border:1px solid var(--line-strong);border-radius:8px;user-select:all}
 p a{color:var(--text)}
+input,.btn{transition:color 120ms ease,background-color 120ms ease,border-color 120ms ease,transform 80ms ease}
+.btn:active{transform:scale(0.97)}
+.btn.is-busy{position:relative;color:transparent}
+.btn.is-busy::after{content:"";position:absolute;inset:0;width:12px;height:12px;margin:auto;border:1.5px solid var(--page);border-top-color:transparent;border-radius:50%;animation:spin 700ms linear infinite}
+.btn.ghost.is-busy::after{border-color:var(--muted);border-top-color:transparent}
+.waiting::before{content:"";display:inline-block;width:6px;height:6px;margin:0 8px 2px 0;background:currentColor;border-radius:50%;animation:pulse 1.2s ease-in-out infinite}
+@keyframes panel-in{from{opacity:0;transform:translateY(4px)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{50%{opacity:0.25}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:1ms!important;animation-iteration-count:1!important;transition-duration:1ms!important}}
+`;
+
+// Shows the pressed button as busy until the next page arrives, and clears it
+// when the browser brings this page back from its cache.
+const BUSY_SCRIPT = `
+document.addEventListener("submit", (event) => {
+  event.submitter?.classList.add("is-busy");
+});
+addEventListener("pageshow", () => {
+  document.querySelector(".is-busy")?.classList.remove("is-busy");
+});
 `;
 
 // Reloads the page once the sign-in it shows has moved on.
@@ -70,7 +91,7 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy": `default-src 'none'; style-src ${cspHash(STYLES)}; script-src ${cspHash(WATCH_SCRIPT)}; connect-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+  "Content-Security-Policy": `default-src 'none'; style-src ${cspHash(STYLES)}; script-src ${cspHash(WATCH_SCRIPT)} ${cspHash(BUSY_SCRIPT)}; connect-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
 } as const;
 
 const PROVIDER_NAMES = { claude: "Claude", codex: "Codex" } as const;
@@ -115,6 +136,7 @@ const page = (
         }
         ${body}
       </main>
+      ${raw(`<script>${BUSY_SCRIPT}</script>`)}
     </body>
   </html>`;
 
@@ -233,7 +255,7 @@ const deviceCodePage = (
           >Open OpenAI sign-in</a
         >
       </div>
-      <p role="status">
+      <p class="waiting" role="status">
         Waiting for you to approve. This page updates by itself, and the code
         works for 15 minutes.
       </p>
@@ -244,7 +266,7 @@ const deviceCodePage = (
 const workingPage = (view: AccountLinkView) =>
   page(
     view.purpose,
-    html`<p role="status">One moment…</p>
+    html`<p class="waiting" role="status">One moment…</p>
       ${watchStatus(view.status)}`,
     view
   );

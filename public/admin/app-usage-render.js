@@ -13,6 +13,7 @@ import {
 import {
   DAY_MS,
   SKELETON_HTML,
+  UPDATING_HTML,
   accountIssues,
   accountName,
   cacheReadRate,
@@ -20,18 +21,19 @@ import {
   formatCompact,
   formatCount,
   isAccountServing,
+  isUpdatingLimits,
   keyName,
   normalizeUsage,
   secondsText,
   providerName,
   providerStatusMap,
   reauthorizeDeadline,
-  renderWithMotion,
   requestsCellHtml,
   shortDate,
   errorCount,
   usageWindowLabel,
 } from "./app-render-shared.js";
+import { renderWithMotion } from "./app-motion.js";
 import { expiringReset, resetUnblocks } from "./app-resets.js";
 import { issueAffects, keysUsing } from "./app-routes.js";
 
@@ -45,10 +47,11 @@ function usagePanelHtml({ title, columns, head, body }, message, loading) {
       ).join("")
     : `<p class="usage-note muted">${escapeHtml(message || "No usage in this window.")}</p>`;
   if (!(loading || message || body)) return "";
-  const status = message
+  const errorTag = message
     ? ` <span class="usage-status err" title="${escapeHtml(message)}">Unavailable</span>`
     : "";
-  return `<div class="usage-panel"><div class="list usage-table"><div class="row thead ${columns}"><span>${title}${status}</span>${head}</div>${body || placeholder}</div></div>`;
+  const status = loading ? "loading" : message ? "error" : "ready";
+  return `<div class="usage-panel" data-flip="${columns}:${status}"><div class="list usage-table"><div class="row thead ${columns}"><span>${title}${errorTag}</span>${head}</div>${body || placeholder}</div></div>`;
 }
 
 const DASHBOARD_LOADING_HTML = `<div class="kpis">${["Requests", "Rate-limited", "Errors", "Tokens", "Cache hit rate", "First response"].map((label) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="val"><span class="bone"></span></div><div class="sub">&nbsp;</div></div>`).join("")}</div><div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><span class="bone chart-bone"></span></div></div><div class="tables">${["By provider", "Top keys"].map((label) => `<div><div class="sh"><h2>${label}</h2></div><div class="list dashboard-table">${SKELETON_HTML}</div></div>`).join("")}</div>`;
@@ -69,12 +72,9 @@ function usageSlotHtml(kind, id) {
 function renderUsageSlot(kind, id) {
   const slot = document.querySelector(`[data-usage-for="${kind}:${id}"]`);
   if (!slot) return;
-  const list = slot.closest?.("#accounts-list, #keys-list");
-  const update = () => {
+  renderWithMotion(slot.closest(".tab-panel"), () => {
     slot.innerHTML = usageSlotHtml(kind, id);
-  };
-  if (list) renderWithMotion(list, update);
-  else update();
+  });
 }
 
 function modelListHtml(rows, message, loading) {
@@ -213,6 +213,7 @@ function affectedKeysText(keys) {
 }
 
 function attentionActions(account, group) {
+  if (isUpdatingLimits(account.id)) return UPDATING_HTML;
   const button = (label, action) =>
     `<button class="btn btn-sm" type="button" data-action="${action}" data-account-id="${account.id}" ${mutationAttributes(action, account.id)}>${label}</button>`;
   if (group === "blocked")
@@ -228,19 +229,21 @@ function attentionRowHtml({ account, issues, keys }) {
     .map((issue) => [issue.text, issue.when].filter(Boolean).join(", "))
     .join(" \u00b7 ");
   const affected = affectedKeysText(keys);
-  return `<div class="row attn" data-account-id="${account.id}" tabindex="0" role="button"><span class="dot ${severity}"></span><span class="name"><span class="ellipsis">${escapeHtml(accountName(account))}</span><span class="tag">${escapeHtml(providerName(account.provider))}</span></span><span class="ellipsis d" title="${escapeHtml(text)}">${escapeHtml(text)}</span><span class="muted small ellipsis d" title="${escapeHtml(keys.map(keyName).join(", "))}">${escapeHtml(affected)}</span><span class="attn-actions">${attentionActions(account, group)}</span><span class="l2">${escapeHtml(text)}${affected ? `<br>${escapeHtml(affected)}` : ""}</span></div>`;
+  return `<div class="row attn" data-flip="attention:${account.id}" data-account-id="${account.id}" tabindex="0" role="button"><span class="dot ${severity}"></span><span class="name"><span class="ellipsis">${escapeHtml(accountName(account))}</span><span class="tag">${escapeHtml(providerName(account.provider))}</span></span><span class="ellipsis d" title="${escapeHtml(text)}">${escapeHtml(text)}</span><span class="muted small ellipsis d" title="${escapeHtml(keys.map(keyName).join(", "))}">${escapeHtml(affected)}</span><span class="attn-actions">${attentionActions(account, group)}</span><span class="l2">${escapeHtml(text)}${affected ? `<br>${escapeHtml(affected)}` : ""}</span></div>`;
 }
 
 function renderAttention() {
-  const el = $("#attention");
-  if (!el || !state.overviewReady) return;
+  if (state.overviewReady) renderWithMotion($("#panel-usage"), updateAttention);
+}
+
+function updateAttention() {
   const items = attentionItems();
   const inGroup = (group) =>
     items.filter(({ issues }) => issues[0].group === group);
   const groups = ATTENTION_GROUPS.map(([group, label]) => {
     const rows = inGroup(group);
     return rows.length
-      ? `<div class="attn-group"><span class="cap">${label}</span><span class="muted small">${rows.length}</span></div><div class="group-rows">${rows.map(attentionRowHtml).join("")}</div>`
+      ? `<div class="attn-group" data-flip="attention:${group}"><span class="cap">${label}</span><span class="muted small">${rows.length}</span></div><div class="group-rows">${rows.map(attentionRowHtml).join("")}</div>`
       : "";
   }).join("");
   const hot = inGroup("hot")
@@ -249,9 +252,9 @@ function renderAttention() {
         `<button class="link small" type="button" data-account-id="${account.id}">${escapeHtml(`${accountName(account)} ${issues[0].text}`)}</button>`
     )
     .join("");
-  el.innerHTML =
+  $("#attention").innerHTML =
     groups || hot
-      ? `<div class="sh"><h2>Needs attention</h2></div><div class="list">${groups}${hot ? `<div class="attn-hot"><span class="cap">Running hot</span>${hot}</div>` : ""}</div>`
+      ? `<div class="sh" data-flip="attention"><h2>Needs attention</h2></div><div class="list">${groups}${hot ? `<div class="attn-hot" data-flip="attention:hot"><span class="cap">Running hot</span>${hot}</div>` : ""}</div>`
       : "";
   syncMutationControls();
 }
@@ -267,7 +270,7 @@ function deltaText(current, previous) {
 function kpiHtml({ label, value, sub = "", panel = "", cls = "" }) {
   const body = `<span class="kpi-label">${label}</span><span class="val${cls ? ` ${cls}` : ""}">${value}</span><span class="sub">${sub}</span>`;
   return panel
-    ? `<button class="kpi" type="button" data-panel="${panel}" aria-expanded="${state.overviewPanel === panel}">${body}</button>`
+    ? `<button class="kpi" type="button" data-carry="${label}" data-panel="${panel}" aria-expanded="${state.overviewPanel === panel}">${body}</button>`
     : `<div class="kpi">${body}</div>`;
 }
 
@@ -405,9 +408,9 @@ function cachePanelHtml(data, metrics) {
 
 function overviewPanelHtml(data, metrics) {
   if (state.overviewPanel === "failures" && data.failures?.length)
-    return `<div class="kpi-panel">${failuresPanelHtml(data)}</div>`;
+    return `<div class="kpi-panel" data-flip="failures">${failuresPanelHtml(data)}</div>`;
   if (state.overviewPanel === "cache" && cacheMisses(data).total)
-    return `<div class="kpi-panel">${cachePanelHtml(data, metrics)}</div>`;
+    return `<div class="kpi-panel" data-flip="cache">${cachePanelHtml(data, metrics)}</div>`;
   return "";
 }
 
@@ -467,10 +470,14 @@ function topKeysHtml(data, metrics) {
 function renderDashboard(rawData) {
   if (!state.accountsLoaded) return;
   state.overviewReady = true;
+  renderWithMotion($("#panel-usage"), () => updateDashboard(rawData));
+}
+
+function updateDashboard(rawData) {
   $("#overview-loading").hidden = true;
   $("#attention").hidden = false;
   $("#dash-content").hidden = false;
-  renderAttention();
+  updateAttention();
   const el = $("#dash-content");
   const data = rawData || {};
   const metrics = normalizeUsage(data?.totals);
@@ -481,7 +488,7 @@ function renderDashboard(rawData) {
     kpisHtml(data, metrics, windowLabel),
     overviewPanelHtml(data, metrics),
     requestChartHtml(data, width),
-    `<div class="tables">${providerTableHtml(data, metrics)}${topKeysHtml(data, metrics)}</div>`,
+    `<div class="tables" data-flip="tables">${providerTableHtml(data, metrics)}${topKeysHtml(data, metrics)}</div>`,
   ].join("");
 
   const plot = el.querySelector(".plot");
@@ -637,7 +644,7 @@ function requestChartHtml(data, width) {
     windowMs >= 2 * DAY_MS
       ? `${shortDate(first)} \u2013 ${shortDate(end)}`
       : `Last ${windowLabel}`;
-  return `<div class="chart">
+  return `<div class="chart" data-flip="chart">
     <div class="sh"><h2>Requests</h2><span class="muted small">per ${bucketLabel(size)}</span>
       <div class="right legend"><span><i class="sw"></i>${escapeHtml(range)}</span>${previous ? `<span><i class="sw prev"></i>Previous ${escapeHtml(windowLabel)}</span>` : ""}</div>
     </div>
@@ -646,7 +653,7 @@ function requestChartHtml(data, width) {
 }
 
 function emptyChartHtml() {
-  return '<div class="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><p class="usage-note muted">No usage in this window.</p></div></div>';
+  return '<div class="chart" data-flip="chart"><div class="sh"><h2>Requests</h2></div><div class="plot"><p class="usage-note muted">No usage in this window.</p></div></div>';
 }
 
 function showChartHover(plot, clientX) {

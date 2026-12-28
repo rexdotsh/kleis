@@ -147,7 +147,7 @@ function resetsLineHtml(account) {
   } else if (note?.link) {
     action = `<a class="link small" href="${CLAUDE_USAGE_URL}" target="_blank" rel="noopener">Open Claude settings</a>`;
   }
-  return `<div class="resets"><span class="fact-label">Saved resets</span><span class="resets-copy">${[
+  return `<div class="resets" data-flip="resets"><span class="fact-label">Saved resets</span><span class="resets-copy">${[
     resets.saved > 0 &&
       `<span class="resets-value">${resets.saved} left</span>`,
     ...details.map(escapeHtml),
