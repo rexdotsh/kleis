@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { routePath } from "hono/route";
 import { errorLogFields, logError } from "../utils/log";
 
 export const installErrorHandler = (app: Hono): void => {
@@ -14,7 +15,7 @@ export const installErrorHandler = (app: Hono): void => {
       logError("http_request_failed", {
         method: context.req.method,
         // Route templates exclude scoped model-discovery tokens and query strings.
-        path: context.req.routePath,
+        path: routePath(context),
         status,
         elapsedMs: Date.now() - context.get("requestStartedAt"),
         ...context.get("proxyLogContext"),

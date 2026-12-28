@@ -8,7 +8,7 @@ import {
   test,
 } from "bun:test";
 
-import type { Database } from "../../src/db";
+import { connectDatabase } from "../../src/db/connect";
 import type { ProviderAccountRecord } from "../../src/db/repositories/provider-accounts";
 import {
   listProviderAccountQuotas,
@@ -56,7 +56,7 @@ const fiveHourUtilization = (quota: unknown): unknown =>
 
 // Quota reads never refresh tokens for unexpired accounts, so no database
 // access happens in these tests.
-const database = {} as Database;
+const database = connectDatabase(":memory:", "");
 
 const trackingFetch = (
   usage: () => Response | Promise<Response>,

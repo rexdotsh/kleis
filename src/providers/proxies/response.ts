@@ -14,6 +14,31 @@ export const createProxyResponseHeaders = (source: HeadersInit): Headers => {
   return headers;
 };
 
+// Bun's fetch accepts a compressed body that was cut short. This doesn't.
+export const decodeUpstreamResponse = (response: Response): Response => {
+  const encoding = response.headers
+    .get("content-encoding")
+    ?.trim()
+    .toLowerCase();
+  if (
+    !response.body ||
+    response.headers.get("content-length") === "0" ||
+    !encoding ||
+    encoding === "identity"
+  ) {
+    return response;
+  }
+  const format = encoding === "br" ? "brotli" : encoding;
+  const decoder = new DecompressionStream(
+    format as CompressionFormat
+  ) as ReadableWritablePair<Uint8Array, Uint8Array>;
+  return new Response(response.body.pipeThrough(decoder), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: createProxyResponseHeaders(response.headers),
+  });
+};
+
 export const passthroughProxyResponse = (response: Response): Response =>
   new Response(response.body, {
     status: response.status,

@@ -188,12 +188,10 @@ describe.each(Object.keys(providers) as Provider[])(
         init?: RequestInit
       ) => {
         const path = new URL(String(input)).pathname;
-        if (
-          !(
-            path.endsWith("/rate-limit-reset-credits/consume") ||
-            path.endsWith("/reset_rate_limits")
-          )
-        ) {
+        if (!(
+          path.endsWith("/rate-limit-reset-credits/consume") ||
+          path.endsWith("/reset_rate_limits")
+        )) {
           if (path !== provider.usagePath)
             return Response.json(provider.discovery(path, available));
           usageReads++;

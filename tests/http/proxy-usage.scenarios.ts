@@ -8,6 +8,7 @@ import {
 } from "bun:test";
 import { Hono } from "hono";
 import { migrate } from "drizzle-orm/libsql/migrator";
+import { gzipSync } from "node:zlib";
 import { installErrorHandler } from "../../src/http/error-handler";
 import CODEX_DEFAULT_INSTRUCTIONS from "../../src/providers/codex-default-instructions.txt";
 import {
@@ -853,6 +854,32 @@ test("route records one successful SSE request including latest tokens", async (
   }
 });
 
+test.each(["application/json", "text/event-stream"])(
+  "a gzipped %s response cut short is an error",
+  async (type) => {
+    const original = globalThis.fetch;
+    // Only a real response goes through Bun's own decoding.
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(gzipSync(complete).subarray(0, -9), {
+          headers: { "content-encoding": "gzip", "content-type": type },
+        }),
+    });
+    globalThis.fetch = ((_input, init) =>
+      original(server.url, init)) as typeof fetch;
+    try {
+      const response = await request();
+      if (type === "application/json") expect(response.status).toBe(500);
+      else await expect(response.text()).rejects.toThrow();
+      await flushProxyUsage();
+    } finally {
+      globalThis.fetch = original;
+      await server.stop(true);
+    }
+  }
+);
+
 test("Claude compaction usage iterations are counted once in JSON and SSE", async () => {
   const onDemand = {
     input_tokens: 0,
@@ -1576,7 +1603,7 @@ test("exhausted 429s expose only the blocking window's reset and account", async
               "retry-after": "61",
               "retry-after-ms": "61000",
               "x-request-id": "fake-request",
-              "content-encoding": "gzip",
+              "content-encoding": "identity",
               "content-length": "999",
             },
           }
