@@ -1,12 +1,12 @@
 {
   "name": "kleis",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "bun run --hot --no-clear-screen src/index.ts",
     "build": "bun build src/index.ts --target=bun --outdir=dist --packages=external",
     "start": "bun run src/index.ts",
-    "typecheck": "tsgo --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "oxfmt --check && oxlint",
     "fix": "oxlint --fix && oxfmt",
     "format": "oxfmt",
@@ -16,22 +16,22 @@
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
-    "@hono/zod-validator": "^0.7.6",
-    "@libsql/client": "^0.15.15",
-    "@libsql/core": "^0.15.15",
-    "drizzle-orm": "^0.45.1",
-    "hono": "^4.12.2",
-    "ws": "8.21.0",
-    "zod": "^4.3.6"
+    "@hono/zod-validator": "^0.9.3",
+    "@libsql/client": "^0.18.0",
+    "@libsql/core": "^0.18.0",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.6",
+    "ws": "8.23.4",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "1.4.4",
-    "@types/ws": "8.18.1",
-    "@typescript/native-preview": "^7.0.0-dev.20260223.1",
-    "drizzle-kit": "^0.31.9",
-    "lefthook": "^2.1.1",
-    "oxfmt": "0.73.0",
-    "oxlint": "1.88.0",
-    "oxlint-tsgolint": "7.0.2004"
+    "@types/bun": "1.5.0",
+    "@types/ws": "8.18.2",
+    "drizzle-kit": "^0.31.11",
+    "lefthook": "^2.3.3",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "typescript": "^7.1.2"
   }
 }

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM oven/bun:1.4.4 AS base
+FROM oven/bun:1.5.0 AS base
 WORKDIR /usr/src/app
 # Mount point for a local SQLite database; a fresh volume inherits this owner.
 RUN install -d -o bun -g bun data

@@ -188,7 +188,9 @@ const isErrorCausedBy = (
   for (let depth = 0; depth < 4 && current instanceof Error; depth++) {
     if (
       current.message.toLowerCase().includes(message) ||
-      ("code" in current && String(current.code).startsWith(code))
+      ("code" in current && String(current.code).startsWith(code)) ||
+      ("extendedCode" in current &&
+        String(current.extendedCode).startsWith(code))
     ) {
       return true;
     }
