@@ -336,13 +336,32 @@ for (const [listId, open] of [
 }
 
 $("#attention").addEventListener("click", (event) => {
-  const row = event.target.closest(".row[data-account-id]");
+  const button = event.target.closest("button[data-action]");
+  if (button) {
+    const { action, accountId } = button.dataset;
+    if (action === "share-reauth-link") {
+      runAction(
+        accountActions[action](accountId).then(() => showAccount(accountId))
+      );
+    } else runAction(accountActions[action](accountId));
+    return;
+  }
+  const row = event.target.closest("[data-account-id]");
   if (row) runAction(showAccount(row.dataset.accountId));
 });
 
 $("#dash-content").addEventListener("click", (event) => {
   if (event.target.closest('[data-action="go-keys"]')) {
     switchToTab("keys");
+    return;
+  }
+  const kpi = event.target.closest("[data-panel]");
+  if (kpi) {
+    const { panel } = kpi.dataset;
+    state.overviewPanel = state.overviewPanel === panel ? null : panel;
+    const index = [...kpi.parentElement.children].indexOf(kpi);
+    renderDashboard(state.dashboardData);
+    $(".kpis").children[index].focus({ preventScroll: true });
     return;
   }
   const row = event.target.closest(".row[data-key-id]");

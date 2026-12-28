@@ -1,6 +1,7 @@
 import type { ProviderAccountRecord } from "../../db/repositories/provider-accounts";
 import { toMillisecondsTimestamp } from "../../utils/timestamp";
 import {
+  type AccountQuota,
   getCachedProviderAccountQuota,
   isTrackingAccount,
   peekCodexResetCredits,
@@ -83,6 +84,33 @@ const claudeLimitScope = (
     return { kind: "model", models: [modelId] };
   }
   return UNKNOWN;
+};
+
+// The admin draws the provider's own windows, so each limit on some models
+// carries its scope. One without a scope is unknown.
+export const withLimitScopes = (quota: AccountQuota | null) => {
+  const data = quota?.data;
+  if (data?.provider !== "claude" || !data.subscription) return quota;
+  const { modelWindows, limits } = data.subscription;
+  return {
+    ...quota,
+    data: {
+      ...data,
+      subscription: {
+        ...data.subscription,
+        modelWindows: Object.fromEntries(
+          Object.entries(modelWindows ?? {}).map(([key, window]) => [
+            key,
+            window && { ...window, scope: claudeWindowScope(key) },
+          ])
+        ),
+        limits: (limits ?? []).map((limit) => ({
+          ...limit,
+          scope: claudeLimitScope(limit.modelDisplayName, limit.modelId),
+        })),
+      },
+    },
+  };
 };
 
 const toWindow = (

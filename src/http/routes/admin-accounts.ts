@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 
 import { db } from "../../db";
+import { withLimitScopes } from "../../domain/providers/account-limits";
 import {
   completeProviderOAuth,
   importProviderAccount,
@@ -204,7 +205,7 @@ export const adminAccountsRoutes = new Hono()
       accounts: accounts.map((account) => ({
         ...toAdminAccountView(account),
         reauthLink: reauthLinks.get(account.id) ?? null,
-        quota: quotas.get(account.id) ?? null,
+        quota: withLimitScopes(quotas.get(account.id) ?? null),
         profile: profiles.get(account.id) ?? null,
         claudeResets: describeClaudeResets(account),
         codexResets: describeCodexResets(account),
@@ -220,7 +221,9 @@ export const adminAccountsRoutes = new Hono()
     ]);
     const quotas = await listProviderAccountQuotas(db, accounts);
     return context.json({
-      quotas: Object.fromEntries(quotas),
+      quotas: Object.fromEntries(
+        [...quotas].map(([id, quota]) => [id, withLimitScopes(quota)])
+      ),
       profiles: Object.fromEntries(peekProviderAccountProfiles(accounts)),
       claudeResets: Object.fromEntries(
         accounts.map((account) => [account.id, describeClaudeResets(account)])

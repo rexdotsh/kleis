@@ -1,4 +1,4 @@
-import type { Provider } from "../db/schema";
+import { type Provider, providers } from "../db/schema";
 import {
   buildProxyRoutePath,
   requireProxyProviderByCanonical,
@@ -234,4 +234,37 @@ export const isModelInScope = (input: {
   const parsedModel = parseModelForProxyRoute(input.model, input.route);
   const candidates = modelScopeCandidates(parsedModel, input.route);
   return candidates.some((candidate) => modelScopes.includes(candidate));
+};
+
+// The models a key can request from each provider it can reach, without their
+// prefix; null is every model. Each scoped model is tried on the provider's own
+// route, so "openai/…" never reaches Claude.
+export const reachableModels = ({
+  providerScopes,
+  modelScopes,
+}: {
+  providerScopes: readonly Provider[] | null;
+  modelScopes: readonly string[] | null;
+}): Partial<Record<Provider, string[] | null>> => {
+  const reachable: Partial<Record<Provider, string[] | null>> = {};
+  for (const provider of providers) {
+    if (providerScopes?.length && !providerScopes.includes(provider)) continue;
+    if (!modelScopes?.length) {
+      reachable[provider] = null;
+      continue;
+    }
+    const routes = proxyRouteTable.filter(
+      (route) => route.provider === provider
+    );
+    const models = modelScopes.flatMap((model) => {
+      const route = routes.find((candidate) =>
+        isModelInScope({ model, route: candidate, modelScopes })
+      );
+      return (
+        (route && parseModelForProxyRoute(model, route).upstreamModel) ?? []
+      );
+    });
+    if (models.length) reachable[provider] = models;
+  }
+  return reachable;
 };

@@ -21,6 +21,7 @@ import {
   restoreProviderAccountSnapshots,
   setAccountSnapshotStore,
 } from "../../src/domain/providers/provider-account-tracking";
+import { withLimitScopes } from "../../src/domain/providers/account-limits";
 import { createLimitsRoutes } from "../../src/http/routes/limits";
 
 test("a key reads cached limits of only the accounts it may route to", async () => {
@@ -286,4 +287,43 @@ test("each window says which models it limits", async () => {
     setAccountSnapshotStore(null);
     client.close();
   }
+});
+
+test("the admin gets the same scopes on the provider's own windows", () => {
+  const window = { utilization: 100 };
+  const scoped = (modelDisplayName: string | null) => ({
+    kind: "weekly_scoped",
+    percent: 100,
+    modelDisplayName,
+    modelId: null,
+  });
+  const quota = withLimitScopes({
+    data: {
+      provider: "claude",
+      subscription: {
+        modelWindows: {
+          seven_day_overage_included: window,
+          seven_day_cowork: window,
+          seven_day_opus: null,
+        },
+        limits: [scoped("Sonnet 4.6"), scoped(null)],
+      },
+    },
+  } as unknown as Parameters<typeof withLimitScopes>[0]);
+  expect(quota?.data).toMatchObject({
+    subscription: {
+      modelWindows: {
+        seven_day_overage_included: {
+          utilization: 100,
+          scope: { kind: "model", models: ["claude-fable"] },
+        },
+        seven_day_cowork: { scope: { kind: "unknown" } },
+        seven_day_opus: null,
+      },
+      limits: [
+        { scope: { kind: "model", models: ["claude-sonnet-4-6"] } },
+        { scope: { kind: "unknown" } },
+      ],
+    },
+  });
 });

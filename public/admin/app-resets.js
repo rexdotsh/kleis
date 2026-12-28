@@ -4,6 +4,7 @@ import {
   accountName,
   accountWindows,
   claudeWindowLabel,
+  hasReset,
   isWindowFull,
   kbd,
   limitSeverity,
@@ -29,10 +30,12 @@ const canUseReset = (account) => Boolean(account?.resets?.offer);
 // A window whose reset time has passed is empty, whatever it last showed.
 const currentWindows = (account) =>
   accountWindows(account).map((window) =>
-    window.resetsAt && window.resetsAt <= Date.now()
-      ? { ...window, percent: 0 }
-      : window
+    hasReset(window) ? { ...window, percent: 0 } : window
   );
+
+// Whether a reset would make a blocked account usable.
+const resetUnblocks = (account) =>
+  canUseReset(account) && clearedWindows(account).some(isWindowFull);
 
 // The limits a reset clears, as the account's own windows.
 function clearedWindows(account) {
@@ -140,8 +143,7 @@ function resetsLineHtml(account) {
   ].filter(Boolean);
   let action = "";
   if (canUseReset(account)) {
-    const blocked = clearedWindows(account).some(isWindowFull);
-    action = `<button class="btn btn-sm${blocked ? " btn-primary" : ""}" type="button" data-action="use-reset" data-account-id="${account.id}" ${mutationAttributes("use-reset", account.id)}>Use reset${kbd("U")}</button>`;
+    action = `<button class="btn btn-sm${resetUnblocks(account) ? " btn-primary" : ""}" type="button" data-action="use-reset" data-account-id="${account.id}" ${mutationAttributes("use-reset", account.id)}>Use reset${kbd("U")}</button>`;
   } else if (note?.link) {
     action = `<a class="link small" href="${CLAUDE_USAGE_URL}" target="_blank" rel="noopener">Open Claude settings</a>`;
   }
@@ -278,6 +280,7 @@ function resetToast({ outcome, resetsLeft }) {
 
 export {
   canUseReset,
+  resetUnblocks,
   expiringReset,
   resetTagHtml,
   resetsLineHtml,

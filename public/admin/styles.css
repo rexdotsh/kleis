@@ -857,7 +857,7 @@ button.row {
 /* Accounts */
 
 .t-acc {
-  grid-template-columns: minmax(0, 1fr) 196px 112px 160px 24px;
+  grid-template-columns: minmax(0, 1fr) 336px 144px 168px 24px;
 }
 .reset small {
   margin-right: 3px;
@@ -882,15 +882,23 @@ button.row {
 }
 .meter-label {
   min-width: 3ch;
+  white-space: nowrap;
   color: var(--faint);
 }
 .meter-bar {
   position: relative;
-  width: 28px;
+  width: 36px;
   height: 3px;
-  overflow: hidden;
   background: var(--line-strong);
   border-radius: 2px;
+}
+.pace {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 1px;
+  background: var(--text);
+  opacity: 0.7;
 }
 .meter-bar i {
   position: absolute;
@@ -1053,8 +1061,8 @@ button.row {
 }
 
 .bar {
+  position: relative;
   height: 2px;
-  overflow: hidden;
   background: var(--line-strong);
   border-radius: 1px;
 }
@@ -1152,18 +1160,86 @@ button.row {
   margin-bottom: 40px;
 }
 .attn {
-  grid-template-columns: 6px 200px minmax(0, 1fr) 140px 16px;
+  grid-template-columns: 6px 200px minmax(0, 1fr) 220px 184px;
 }
-.attn > svg {
-  color: var(--muted);
+.attn-group,
+.attn-hot {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  height: 36px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.group-rows + .attn-group {
+  margin-top: 8px;
+}
+.attn-hot {
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  height: auto;
+  min-height: 36px;
+  margin-top: 8px;
+}
+.attn-actions {
+  display: flex;
+  gap: 4px;
+  justify-content: flex-end;
 }
 .kpis {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 24px;
+}
+.kpi {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border: 0;
 }
 .kpi-label {
   color: var(--muted);
+}
+button.kpi .kpi-label::after {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 0 2px 7px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(45deg);
+}
+button.kpi[aria-expanded="true"] .kpi-label {
+  color: var(--text);
+}
+button.kpi[aria-expanded="true"] .kpi-label::after {
+  margin-bottom: -1px;
+  transform: rotate(-135deg);
+}
+@media (hover: hover) {
+  button.kpi:hover .kpi-label {
+    color: var(--text);
+  }
+}
+.kpi-panel {
+  margin-top: 24px;
+}
+.kpi-panel .row {
+  height: 36px;
+}
+.t-fail {
+  grid-template-columns: minmax(0, 1fr) 96px 72px 120px;
+}
+.t-miss {
+  grid-template-columns: minmax(0, 1fr) minmax(60px, 200px) repeat(
+      var(--providers),
+      72px
+    ) 56px;
 }
 .val {
   margin-top: 8px;
@@ -1813,10 +1889,10 @@ input[type="checkbox"].toggle:checked::after {
   height: 28px;
 }
 .t-model {
-  grid-template-columns: minmax(0, 1fr) 96px 56px 56px 64px;
+  grid-template-columns: minmax(0, 1fr) 128px 56px 56px;
 }
 .t-bykey {
-  grid-template-columns: minmax(0, 1fr) 96px 56px 56px 56px 64px;
+  grid-template-columns: minmax(0, 1fr) 128px 56px 56px 56px;
 }
 .usage-slot:empty {
   display: none;
@@ -2110,6 +2186,12 @@ input[type="checkbox"].toggle:checked::after {
 /* Narrower screens */
 
 @media (max-width: 1180px) {
+  .t-acc {
+    grid-template-columns: minmax(0, 1fr) 212px 144px 160px 24px;
+  }
+  .meter.model {
+    display: none;
+  }
   .top-right {
     width: 468px;
     flex-basis: 468px;
@@ -2160,6 +2242,27 @@ input[type="checkbox"].toggle:checked::after {
   .top-ctl[data-for="usage"] .seg {
     margin-right: auto;
   }
+  .attn {
+    grid-template-columns: 6px minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    align-content: center;
+    height: auto;
+    min-height: 56px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  .attn .d {
+    display: none;
+  }
+  .attn .l2 {
+    display: block;
+    grid-column: 2 / -1;
+    padding-left: 0;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--muted);
+    white-space: normal;
+  }
   .kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -2187,7 +2290,7 @@ input[type="checkbox"].toggle:checked::after {
   .wide-only {
     display: none;
   }
-  .usage-table .thead {
+  :is(.usage-table, .kpi-panel) .thead {
     display: grid;
   }
   .access-row {
@@ -2266,7 +2369,7 @@ input[type="checkbox"].toggle:checked::after {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  :is(.t-acc, .t-key, .attn):not(.thead, .group) {
+  :is(.t-acc, .t-key):not(.thead, .group) {
     align-content: center;
     row-gap: 2px;
     height: auto;
@@ -2286,17 +2389,15 @@ input[type="checkbox"].toggle:checked::after {
   .t-key {
     grid-template-columns: minmax(0, 1fr) auto 24px;
   }
-  .attn {
-    grid-template-columns: 6px minmax(0, 1fr) auto;
-    column-gap: 12px;
+  .attn-group,
+  .attn-hot {
+    padding: 0 16px;
   }
-  .attn > svg,
-  .attn > span:empty:not(.dot) {
-    display: none;
+  .t-fail {
+    grid-template-columns: minmax(0, 1fr) 80px 48px;
   }
-  .attn .l2 {
-    grid-column: 2 / -1;
-    padding-left: 0;
+  .t-miss {
+    grid-template-columns: minmax(0, 1fr) repeat(var(--providers), 56px);
   }
   .t-keys {
     grid-template-columns: minmax(0, 1fr) 88px 64px;
@@ -2322,10 +2423,7 @@ input[type="checkbox"].toggle:checked::after {
   .kpi {
     padding: 12px 16px 12px 0;
   }
-  .kpi:first-child {
-    grid-column: 1 / -1;
-  }
-  .kpi:nth-child(odd):not(:first-child) {
+  .kpi:nth-child(even) {
     padding-left: 16px;
   }
   .val {

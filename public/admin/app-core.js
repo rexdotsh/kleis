@@ -60,6 +60,8 @@ const sessionState = () => ({
   dashboardData: null,
   dashboardError: null,
   dashboardLoading: false,
+  // "failures", "cache" or null: the panel open under the Overview numbers.
+  overviewPanel: null,
 });
 
 const state = {
