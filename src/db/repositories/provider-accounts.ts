@@ -179,12 +179,16 @@ const findProviderAccountWithSameSlot = async (
     : null;
 };
 
-export const isUniqueConstraintError = (error: unknown): boolean => {
+const isErrorCausedBy = (
+  error: unknown,
+  message: string,
+  code: string
+): boolean => {
   let current = error;
   for (let depth = 0; depth < 4 && current instanceof Error; depth++) {
     if (
-      current.message.toLowerCase().includes("unique constraint failed") ||
-      ("code" in current && current.code === "SQLITE_CONSTRAINT_UNIQUE")
+      current.message.toLowerCase().includes(message) ||
+      ("code" in current && String(current.code).startsWith(code))
     ) {
       return true;
     }
@@ -192,6 +196,16 @@ export const isUniqueConstraintError = (error: unknown): boolean => {
   }
   return false;
 };
+
+export const isUniqueConstraintError = (error: unknown): boolean =>
+  isErrorCausedBy(
+    error,
+    "unique constraint failed",
+    "SQLITE_CONSTRAINT_UNIQUE"
+  );
+
+export const isConstraintError = (error: unknown): boolean =>
+  isErrorCausedBy(error, "constraint failed", "SQLITE_CONSTRAINT");
 
 type UpsertProviderAccountInput = {
   provider: Provider;
