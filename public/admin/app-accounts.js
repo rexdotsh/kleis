@@ -22,11 +22,11 @@ import {
   showLoading,
 } from "./app-render-shared.js";
 import {
+  canUseReset,
   resetConfirmation,
-  resetFeedback,
-  resetOfferFor,
-  resetProviders,
-} from "./app-reset-credits.js";
+  resetPlanKey,
+  resetToast,
+} from "./app-resets.js";
 import {
   invalidateUsageDetails,
   pruneUsageDetails,
@@ -92,12 +92,9 @@ async function loadAccounts() {
       ...account,
       quota: account.quota || state.accountsById.get(account.id)?.quota,
       profile: account.profile || state.accountsById.get(account.id)?.profile,
-      claudeResets: account.quota
-        ? account.claudeResets
-        : state.accountsById.get(account.id)?.claudeResets,
-      codexResets: account.quota
-        ? account.codexResets
-        : state.accountsById.get(account.id)?.codexResets,
+      resets: account.quota
+        ? (account.claudeResets ?? account.codexResets)
+        : state.accountsById.get(account.id)?.resets,
     }));
     state.accountsById = usageMapFromList(state.accounts, "id");
     for (const id of state.sharedReauthLinks.keys()) {
@@ -181,14 +178,7 @@ async function loadMissingQuotas(requestSeq, missingQuotas) {
         account.profile = profile;
         changed = true;
       }
-      if (claudeResets && account.id in claudeResets) {
-        account.claudeResets = claudeResets[account.id];
-        changed = true;
-      }
-      if (codexResets && account.id in codexResets) {
-        account.codexResets = codexResets[account.id];
-        changed = true;
-      }
+      account.resets = claudeResets[account.id] ?? codexResets[account.id];
     }
     settleLimitsUpdating();
     if (changed) {
@@ -395,41 +385,45 @@ async function refreshAccountAction(request, id) {
   await loadAccounts();
 }
 
-async function redeemResetCreditAction(request, accountId) {
-  const account = accountById(accountId);
-  const offer = resetOfferFor(account);
-  if (!offer?.canUse) return;
-  const confirmation = resetConfirmation(account, offer);
-  const confirmed = await request.confirm(
-    confirmation.title,
-    confirmation.message,
-    confirmation.action,
-    { extrasHtml: confirmation.extrasHtml, danger: confirmation.danger }
-  );
-  if (!confirmed) return;
-
-  let feedback;
-  let respondedAt = Date.now();
-  try {
-    const response = await request(
-      `/admin/accounts/${accountId}/tracking/${account.provider}/reset-credits/consume`,
-      { method: "POST", body: JSON.stringify({ resetId: offer.resetId }) }
+async function useResetAction(request, accountId) {
+  let account = accountById(accountId);
+  if (!canUseReset(account)) return;
+  // Limits can load while the dialog is open, so the answer only counts for
+  // the reset and limits it showed.
+  let confirmedPlan = null;
+  while (resetPlanKey(account) !== confirmedPlan) {
+    const message = confirmedPlan
+      ? "The limits or the reset just changed. Check again."
+      : "";
+    confirmedPlan = resetPlanKey(account);
+    const { title, ...options } = resetConfirmation(account);
+    const confirmed = await request.confirm(
+      title,
+      message,
+      "Use reset",
+      options
     );
-    feedback = resetProviders[account.provider].resultToast(response.result);
-    respondedAt = response.respondedAt ?? respondedAt;
-  } catch (error) {
-    feedback = { message: error.message, type: "error" };
+    if (!confirmed) return;
+    account = accountById(accountId);
+    if (!canUseReset(account)) {
+      toast("That reset is no longer available. None was spent.", "error");
+      return;
+    }
   }
-  if (!request.isCurrent()) return;
-  if (feedback.changed) awaitLimitsAfterReset(accountId, respondedAt);
-  const refreshed = await loadAccounts();
-  if (!request.isCurrent()) return;
-  const { message, type } = resetFeedback(
-    feedback,
-    offer,
-    refreshed?.find((entry) => entry.id === accountId)
-  );
-  toast(message, type);
+  try {
+    const used = await request(
+      `/admin/accounts/${accountId}/tracking/${account.provider}/reset-credits/consume`,
+      {
+        method: "POST",
+        body: JSON.stringify({ resetId: account.resets.offer.grantId }),
+      }
+    );
+    toast(...resetToast(used));
+    if (["used", "already_used"].includes(used.outcome))
+      awaitLimitsAfterReset(accountId, used.respondedAt);
+  } finally {
+    if (request.isCurrent()) await loadAccounts();
+  }
 }
 
 function startEditAccount(id) {
@@ -547,10 +541,7 @@ const revokeConnectLink = mutation(
   "revoke-connect-link",
   revokeConnectLinkAction
 );
-const redeemResetCredit = mutation(
-  "redeem-reset-credit",
-  redeemResetCreditAction
-);
+const useReset = mutation("use-reset", useResetAction);
 const saveAccountEdits = mutation(
   "save-account",
   saveAccountEditsAction,
@@ -576,7 +567,7 @@ export {
   revokeReauthLink,
   createConnectLink,
   revokeConnectLink,
-  redeemResetCredit,
+  useReset,
   saveAccountEdits,
   importAccount,
 };

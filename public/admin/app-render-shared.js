@@ -181,6 +181,18 @@ function untilText(timestamp) {
   return `in ${Math.floor(diff / DAY_MS)}d`;
 }
 
+function resetCountdown(timestamp, now = Date.now()) {
+  if (!Number.isFinite(timestamp)) return "\u2014";
+  const diff = timestamp - now;
+  if (diff <= 0) return "now";
+  if (diff < 60_000) return "in <1m";
+  const minutes = Math.floor(diff / 60_000);
+  if (diff < 3_600_000) return `in ${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (diff < DAY_MS) return `in ${hours}h ${minutes % 60}m`;
+  return `in ${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
 const SKELETON_HTML = Array.from(
   { length: 6 },
   (_, index) =>
@@ -645,6 +657,9 @@ function tightestWindow(account) {
   return tightest;
 }
 
+const isWindowFull = (window) =>
+  window.percent >= 100 && !(window.resetsAt && window.resetsAt <= Date.now());
+
 function limitSeverity(percent) {
   if (percent >= 100) return "err";
   return percent >= 80 ? "warn" : "";
@@ -763,7 +778,6 @@ function isAccountServing(account, statuses = providerStatusMap()) {
 }
 
 export {
-  CLAUDE_LIMIT_NAMES,
   claudeWindowLabel,
   relativeTime,
   tokenStatus,
@@ -790,6 +804,7 @@ export {
   hasTraffic,
   actionMutationAttributes,
   untilText,
+  resetCountdown,
   SKELETON_HTML,
   accountColumnsHtml,
   kbd,
@@ -807,6 +822,7 @@ export {
   quotaTimestamp,
   CODEX_PLAN_LABELS,
   accountWindows,
+  isWindowFull,
   limitSeverity,
   reauthorizeDeadline,
   needsReauthorization,

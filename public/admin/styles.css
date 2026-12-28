@@ -1046,39 +1046,6 @@ button.row {
   -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
 }
-.reset-line {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-  min-width: 0;
-  width: 100%;
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 18px;
-  color: var(--muted);
-}
-.reset-copy {
-  flex: 0 1 auto;
-  min-width: 4ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.reset-line .link {
-  display: inline-flex;
-  flex-shrink: 0;
-  gap: 6px;
-  align-items: center;
-  color: var(--text);
-  white-space: nowrap;
-}
-.reset-line a.link {
-  display: block;
-  flex-shrink: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .fact .bar {
   display: block;
   max-width: 160px;
@@ -1610,6 +1577,23 @@ input[type="checkbox"]:disabled {
   margin-top: 4px;
   color: var(--muted);
 }
+.popover-text:empty {
+  display: none;
+}
+.reset-plan {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 6px 14px;
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 17px;
+}
+.reset-plan > :nth-child(3n) {
+  text-align: right;
+}
+.reset-verdict {
+  color: var(--text);
+}
 .confirm-notes {
   display: grid;
   gap: 6px;
@@ -1623,10 +1607,6 @@ input[type="checkbox"]:disabled {
   gap: 8px;
   justify-content: flex-end;
   margin-top: 14px;
-}
-.confirm-check {
-  margin-top: 12px;
-  color: var(--text);
 }
 @keyframes pop-in {
   from {
@@ -1847,7 +1827,7 @@ input[type="checkbox"].toggle:checked::after {
 .resets {
   display: flex;
   gap: 4px 16px;
-  align-items: baseline;
+  align-items: center;
   padding-bottom: 20px;
 }
 .resets .fact-label {
@@ -1862,13 +1842,6 @@ input[type="checkbox"].toggle:checked::after {
 }
 .resets-value {
   color: var(--text);
-}
-.resets-action .link {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  color: var(--text);
-  white-space: nowrap;
 }
 .daily-head,
 .daily-axis {
@@ -2413,10 +2386,6 @@ input[type="checkbox"].toggle:checked::after {
   .fact .bar {
     margin: 6px 0 2px;
   }
-  .reset-line .link {
-    min-height: 32px;
-    padding-right: 16px;
-  }
   .create-form {
     padding: 16px;
     border-radius: 0;
@@ -2426,12 +2395,6 @@ input[type="checkbox"].toggle:checked::after {
   }
   .shortcuts {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 360px) {
-  .reset-line {
-    gap: 2px;
   }
 }
 
@@ -2681,9 +2644,6 @@ input[type="checkbox"].toggle:checked::after {
     margin-top: 6px;
     font-size: 15px;
     line-height: 21px;
-  }
-  .confirm-check {
-    font-size: 15px;
   }
   .popover-actions {
     flex-direction: column-reverse;

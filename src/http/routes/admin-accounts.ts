@@ -19,12 +19,11 @@ import {
   queryCodexThreadUsage,
 } from "../../domain/providers/provider-account-tracking";
 import {
-  claimClaudeReset,
   describeClaudeResets,
   describeCodexResets,
-  redeemCodexResetCredit,
   ResetSpendConflict,
   ResetSpendError,
+  spendSavedReset,
 } from "../../domain/providers/reset-spends";
 import {
   reauthLinkUnsupportedReason,
@@ -350,13 +349,10 @@ export const adminAccountsRoutes = new Hono()
         );
       }
       try {
-        const result =
-          provider === "codex"
-            ? await redeemCodexResetCredit(db, id, resetId)
-            : await claimClaudeReset(db, id, resetId);
-        // Limits read after this time show the spend's effect.
-        return result
-          ? context.json({ result, respondedAt: Date.now() })
+        const used = await spendSavedReset(db, id, resetId);
+        // Limits read after this time show the reset's effect.
+        return used
+          ? context.json({ ...used, respondedAt: Date.now() })
           : context.json(accountNotFoundBody, 404);
       } catch (error) {
         if (error instanceof ResetSpendConflict) {

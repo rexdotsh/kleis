@@ -23,10 +23,10 @@ import {
 } from "../../src/domain/providers/provider-account-tracking";
 import { readCodexLiveLimits } from "../../src/providers/account-tracking/live-limits";
 import {
-  claimClaudeReset,
-  redeemCodexResetCredit,
+  describeCodexResets,
   ResetSpendConflict,
   ResetSpendError,
+  spendSavedReset,
 } from "../../src/domain/providers/reset-spends";
 import { createResetDatabase } from "../helpers/reset-database";
 
@@ -39,7 +39,6 @@ const providers = {
   codex: {
     items: ["credit_fake_a", "credit_fake_b"],
     metadata: { provider: "codex", chatgptAccountId: null, email: null },
-    spend: redeemCodexResetCredit,
     usagePath: "/backend-api/wham/usage",
     discovery: (path: string, items: readonly string[]) =>
       path.endsWith("/rate-limit-reset-credits")
@@ -58,7 +57,6 @@ const providers = {
       provider: "claude",
       organizationUuid: "00000000-0000-4000-8000-000000000001",
     },
-    spend: claimClaudeReset,
     usagePath: "/api/oauth/usage",
     discovery: (path: string, items: readonly string[]) =>
       path === "/api/oauth/usage"
@@ -155,7 +153,7 @@ describe.each(Object.keys(providers) as Provider[])(
       account: ProviderAccountRecord,
       item = available[0] ?? "",
       client = database
-    ) => provider.spend(client, account.id, item);
+    ) => spendSavedReset(client, account.id, item);
 
     const failure = (promise: Promise<unknown>) =>
       promise.then(
@@ -511,6 +509,34 @@ describe.each(Object.keys(providers) as Provider[])(
         );
         await spend(account);
         expect(sent).toHaveLength(1);
+      }
+    );
+
+    test.skipIf(name !== "codex")(
+      "the credit that expires first is offered, never an expired or spent one",
+      async () => {
+        const originalFetchMock = globalThis.fetch;
+        const credit = (id: string, expiresInMs: number, status: string) => ({
+          id,
+          status,
+          reset_type: "codex_rate_limits",
+          expires_at: new Date(Date.now() + expiresInMs).toISOString(),
+        });
+        const credits = [
+          credit("later", 5 * 24 * 60 * MINUTE, "available"),
+          credit("expired", -MINUTE, "available"),
+          credit("spent", 60 * MINUTE, "redeemed"),
+          credit("sooner", 24 * 60 * MINUTE, "available"),
+        ];
+        globalThis.fetch = ((input: string | URL | Request) =>
+          String(input).endsWith("/rate-limit-reset-credits")
+            ? Promise.resolve(Response.json({ available_count: 2, credits }))
+            : originalFetchMock(input)) as typeof fetch;
+        const account = await addAccount();
+        expect(describeCodexResets(account)).toMatchObject({
+          saved: 2,
+          offer: { grantId: "sooner" },
+        });
       }
     );
 
