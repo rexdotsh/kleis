@@ -26,7 +26,7 @@ const isIdle = () =>
     state.creatingKey ||
     state.editingKeyId ||
     state.editingAccountId ||
-    state.activeOAuth ||
+    state.signIn ||
     $("#login-token").value
   ) &&
   $("#menu").hidden &&

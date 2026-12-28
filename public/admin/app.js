@@ -102,7 +102,10 @@ function openMenu(anchor) {
   if (!menu.innerHTML) return;
   menu.dataset.kind = kind;
   menu.dataset.title =
-    anchor.closest(".row")?.querySelector(".name")?.textContent.trim() ?? "";
+    anchor
+      .closest(".row")
+      ?.querySelector(".name .ellipsis")
+      ?.textContent.trim() ?? "";
   menu.hidden = false;
 
   const rect = anchor.getBoundingClientRect();
