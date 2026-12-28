@@ -1,6 +1,7 @@
 import { loadAccounts } from "./app-accounts.js";
 import { $, resolveConfirm, runAction, state, toast } from "./app-core.js";
 import { loadKeys } from "./app-keys.js";
+import { playExit, renderWithMotion } from "./app-motion.js";
 import { loadDashboard } from "./app-usage.js";
 
 const root = document.documentElement;
@@ -107,7 +108,9 @@ function watchLifecycle() {
   });
 
   const syncOnline = () => {
-    $("#offline").hidden = navigator.onLine;
+    renderWithMotion($(".main"), () => {
+      $("#offline").hidden = navigator.onLine;
+    });
   };
   window.addEventListener("offline", syncOnline);
   window.addEventListener("online", () => {
@@ -121,34 +124,17 @@ function watchLifecycle() {
   if (standalone) navigator.storage?.persist?.().catch(() => undefined);
 }
 
-/* Bottom sheets on phones */
-
-// The menu and confirm sheets hide at once (the rest of the app relies on
-// that), so a copy plays the slide-down instead.
-function playSheetExit(sheet) {
-  const ghost = sheet.cloneNode(true);
-  ghost.removeAttribute("id");
-  for (const node of ghost.querySelectorAll("[id]")) node.removeAttribute("id");
-  ghost.hidden = false;
-  ghost.inert = true;
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.classList.add("sheet-leaving");
-  document.body.append(ghost);
-  const remove = () => ghost.remove();
-  ghost.addEventListener("animationend", remove, { once: true });
-  setTimeout(remove, 400);
-}
+/* Menus and dialogs, which are bottom sheets on phones */
 
 function trackSheets() {
   const sheets = [$("#menu"), $("#confirm")];
+  const shortcuts = $("#shortcuts");
   const scrim = $("#scrim");
   let leavingTimer = 0;
   const observer = new MutationObserver((records) => {
     for (const { target, oldValue } of records) {
       const wasOpen = oldValue === null;
-      if (wasOpen && target.hidden && sheetLayout.matches) {
-        playSheetExit(target);
-      }
+      if (wasOpen && target.hidden) playExit(target);
       target.style.transform = "";
       target.style.transition = "";
     }
@@ -162,7 +148,7 @@ function trackSheets() {
     }
     scrim.classList.toggle("on", open);
   });
-  for (const sheet of sheets) {
+  for (const sheet of [...sheets, shortcuts]) {
     observer.observe(sheet, {
       attributes: true,
       attributeFilter: ["hidden"],

@@ -30,6 +30,7 @@ import {
   hasTraffic,
   icon,
   kbd,
+  keyColumnsHtml,
   keyName,
   maskKey,
   normalizeUsage,
@@ -37,7 +38,6 @@ import {
   providerName,
   relativeTime,
   renderPreservingForm,
-  renderWithMotion,
   requestsCellHtml,
   shortDate,
   shortId,
@@ -46,7 +46,13 @@ import {
   usageFact,
   usageWindowLabel,
 } from "./app-render-shared.js";
-import { keyRoutes, keysUsing, routeIssue } from "./app-routes.js";
+import { renderWithMotion } from "./app-motion.js";
+import {
+  areRoutesPending,
+  keyRoutes,
+  keysUsing,
+  routeIssue,
+} from "./app-routes.js";
 import { requestUsageDetail } from "./app-usage.js";
 import { usageSlotHtml } from "./app-usage-render.js";
 
@@ -229,7 +235,7 @@ function keyFormHtml(mode, key = null) {
   const submit = create
     ? `<button id="btn-submit-key" class="btn btn-primary btn-sm" data-action="submit-key" ${mutationAttributes("submit-key")} type="button">Create key</button>`
     : `<button id="btn-save-key" class="btn btn-primary btn-sm" data-action="save-key" data-key-id="${key.id}" ${mutationAttributes("save-key", key.id)} type="button">Save</button>`;
-  return `<div class="${create ? "create-form" : "detail"} inline-form" data-form="${create ? "create-key" : `edit-key:${key.id}`}"${key ? ` data-detail-for="${key.id}"` : ""}>
+  return `<div class="${create ? "create-form" : "detail"} inline-form" data-flip="${create ? "create-key" : `detail:${key.id}`}" data-form="${create ? "create-key" : `edit-key:${key.id}`}"${key ? ` data-detail-for="${key.id}"` : ""}>
     ${create ? '<div class="form-title">New API key</div>' : ""}
     <div class="form-rows">${rows.join("")}</div>
     ${formFoot(submit, create ? "cancel-create-key" : "cancel-edit-key")}
@@ -253,9 +259,18 @@ function routeHtml(route) {
   return `<span class="route" title="${escapeHtml(title)}"><span class="dot ${issue?.severity ?? ""}"></span><span class="ellipsis">${name}</span>${issue?.severity ? `<span class="small ellipsis ${issue.severity}">${escapeHtml(issue.text)}</span>` : route.pinned ? "" : '<span class="tag">Primary</span>'}</span>`;
 }
 
-const routeCellHtml = (routes, provider) => {
+const ROUTE_PENDING_HTML =
+  '<span class="bone" style="width:60%" aria-label="Loading accounts"></span>';
+
+const routeCellHtml = (key, routes, provider) => {
   const route = routes.find((candidate) => candidate.provider === provider);
-  return `<span class="d">${route ? routeHtml(route) : '<span class="muted">\u2014</span>'}</span>`;
+  const pending = route && areRoutesPending();
+  const html = pending
+    ? ROUTE_PENDING_HTML
+    : route
+      ? routeHtml(route)
+      : '<span class="muted">\u2014</span>';
+  return `<span class="d" data-flip="route:${key.id}:${provider}:${pending ? "pending" : "known"}">${html}</span>`;
 };
 
 const modelCountText = (key) =>
@@ -265,9 +280,11 @@ const modelCountText = (key) =>
 
 function routeFact(route) {
   const { provider, account, pinned } = route;
+  const label = `${escapeHtml(providerName(provider))} goes to`;
+  if (areRoutesPending()) return fact(label, ROUTE_PENDING_HTML);
   const issue = routeIssue(route);
   return fact(
-    `${escapeHtml(providerName(provider))} goes to`,
+    label,
     account
       ? `<button class="link ellipsis" type="button" data-action="show-account" data-account-id="${account.id}">${escapeHtml(accountName(account))}</button>`
       : "No account",
@@ -335,7 +352,7 @@ function keyDetailHtml(key) {
   const button = (label, action, shortcut = "", cls = "btn btn-ghost btn-sm") =>
     `<button class="${cls}" data-action="${action}" data-key-id="${key.id}" ${actionMutationAttributes(action, key.id)} type="button">${label}${shortcut ? kbd(shortcut) : ""}</button>`;
   const keyLine = revealed
-    ? `<div class="key-line"><code>${escapeHtml(key.key)}</code>${button("Copy", "copy-key")}${button("Hide", "toggle-key")}</div>`
+    ? `<div class="key-line" data-flip="secret"><code>${escapeHtml(key.key)}</code>${button("Copy", "copy-key")}${button("Hide", "toggle-key")}</div>`
     : "";
   const actions = keyMenuItems(key)
     .filter(
@@ -352,12 +369,11 @@ function keyDetailHtml(key) {
         `btn btn-ghost btn-sm${item.danger ? " btn-remove" : ""}`
       )
     );
-  const entering = state.enteringDetail === `key:${key.id}` ? " entering" : "";
-  return `<div class="detail${entering}" data-detail-for="${key.id}" data-flip="detail:${key.id}">
+  return `<div class="detail" data-detail-for="${key.id}" data-flip="detail:${key.id}">
     ${keyLine}
     <div class="facts">${keyFacts(key)}</div>
-    ${hasTraffic(usageForKey(key.id)) ? `<div class="usage-slot usage-grid" data-usage-for="key:${key.id}">${usageSlotHtml("key", key.id)}</div>` : ""}
-    <div class="actions">${actions.join("")}<div class="right"><span>Collapse <span class="kbd">esc</span></span></div></div>
+    ${hasTraffic(usageForKey(key.id)) ? `<div class="usage-slot usage-grid" data-flip="usage" data-usage-for="key:${key.id}">${usageSlotHtml("key", key.id)}</div>` : ""}
+    <div class="actions" data-flip="actions">${actions.join("")}<div class="right"><span>Collapse <span class="kbd">esc</span></span></div></div>
   </div>`;
 }
 
@@ -383,20 +399,23 @@ function keyRowHtml(key) {
   const cursor = state.cursorKeyId === key.id ? " cursor" : "";
   const routes = active ? keyRoutes(key) : [];
   const models = modelCountText(key);
+  const phoneRoutes = areRoutesPending()
+    ? ['<span class="updating">Loading accounts\u2026</span>']
+    : routes.map((route) => {
+        const severity = routeIssue(route)?.severity;
+        const text = `${providerName(route.provider)} ${route.account ? accountName(route.account) : "none"}`;
+        return severity
+          ? `<span class="${severity}">${escapeHtml(text)}</span>`
+          : escapeHtml(text);
+      });
   const phoneParts = [
-    ...routes.map((route) => {
-      const severity = routeIssue(route)?.severity;
-      const text = `${providerName(route.provider)} ${route.account ? accountName(route.account) : "none"}`;
-      return severity
-        ? `<span class="${severity}">${escapeHtml(text)}</span>`
-        : escapeHtml(text);
-    }),
+    ...(active ? phoneRoutes : []),
     metrics.lastRequestAt && escapeHtml(lastUsed),
   ].filter(Boolean);
 
-  return `<div class="row t-key${open ? " open" : ""}${active || open ? "" : " dim"}${revoked ? " revoked" : ""}${cursor}" data-key-id="${key.id}" data-flip="key:${key.id}" tabindex="0" role="button" aria-expanded="${open}">
-    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${tag ? `<span class="tag${expiringSoon ? " warn" : ""}">${escapeHtml(tag)}</span>` : ""}${models ? `<span class="tag" title="${escapeHtml(key.modelScopes.join(", "))}">${models}</span>` : ""}</span>
-    ${PROVIDERS.map((provider) => routeCellHtml(routes, provider)).join("")}
+  return `<div data-carry="key:${key.id}" class="row t-key${open ? " open" : ""}${active || open ? "" : " dim"}${revoked ? " revoked" : ""}${cursor}" data-key-id="${key.id}" data-flip="key:${key.id}" tabindex="0" role="button" aria-expanded="${open}">
+    <span class="name"><span class="dot ${dot}" data-carry="dot:${key.id}"></span><span class="ellipsis">${escapeHtml(name)}</span>${tag ? `<span class="tag${expiringSoon ? " warn" : ""}">${escapeHtml(tag)}</span>` : ""}${models ? `<span class="tag" title="${escapeHtml(key.modelScopes.join(", "))}">${models}</span>` : ""}</span>
+    ${PROVIDERS.map((provider) => routeCellHtml(key, routes, provider)).join("")}
     <span class="num">${revoked && !metrics.requestCount ? '<span class="muted">\u2014</span>' : requestsCellHtml(usage)}</span>
     <span class="num muted d">${escapeHtml(lastUsed)}</span>
     <button class="more" type="button" data-menu="key" data-key-id="${key.id}" aria-label="Actions for ${escapeHtml(name)}" aria-haspopup="menu" aria-expanded="false">${icon("more")}</button>
@@ -446,31 +465,31 @@ function renderKeys() {
   if (!keys.length) {
     body = createForm
       ? ""
-      : '<div class="empty-state"><p>No API keys yet.</p><button class="btn btn-primary btn-sm" type="button" data-action="open-create-key">Create a key</button></div>';
+      : '<div class="empty-state" data-flip="empty"><p>No API keys yet.</p><button class="btn btn-primary btn-sm" type="button" data-action="open-create-key">Create a key</button></div>';
   } else if (matches.length) {
     body =
       listed.length || open
-        ? `<div class="row thead t-key"><span>Key</span>${PROVIDERS.map((provider) => `<span class="d">${escapeHtml(providerName(provider))} goes to</span>`).join("")}<span class="num">Requests ${escapeHtml(usageWindowLabel(shownWindow("keys")))}</span><span class="num d">Last used</span><span></span></div><div class="group-rows">${listed.map(keyRowHtml).join("")}</div>`
+        ? `${keyColumnsHtml(`Requests ${escapeHtml(usageWindowLabel(shownWindow("keys")))}`)}<div class="group-rows">${listed.map(keyRowHtml).join("")}</div>`
         : "";
     if (revoked.length) {
       body += `<section class="revoked-group" aria-label="Revoked keys">
         ${disclosureHeadingHtml({ id: "revoked", label: "Revoked", count: revoked.length, open, cursor: state.cursorKeyId, action: "toggle-revoked" })}
-        <div id="revoked-rows" class="group-rows"${open ? "" : " hidden"}>${open ? revoked.map(keyRowHtml).join("") : ""}</div>
+        <div id="revoked-rows" class="group-rows disclosure-rows" data-flip="rows:revoked"${open ? "" : " hidden"}>${open ? revoked.map(keyRowHtml).join("") : ""}</div>
       </section>`;
     }
   } else {
     const reason = filter
       ? `match \u201c${escapeHtml(state.keyFilter.trim())}\u201d`
       : "route here";
-    body = `<div class="empty-state"><p>No keys ${reason}.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
+    body = `<div class="empty-state" data-flip="empty"><p>No keys ${reason}.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
   }
 
   if (account)
-    body = `<p class="list-note muted">Keys that go to ${escapeHtml(accountName(account))} \u00b7 <button class="link small" type="button" data-action="clear-filter">Show all keys</button></p>${body}`;
+    body = `<p class="list-note muted" data-flip="note">Keys that go to ${escapeHtml(accountName(account))} \u00b7 <button class="link small" type="button" data-action="clear-filter">Show all keys</button></p>${body}`;
 
   const list = $("#keys-list");
   renderWithMotion(
-    list,
+    $("#panel-keys"),
     () => renderPreservingForm(list, `${createForm}${body}`),
     {
       anchor: state.motionAnchor,
@@ -558,7 +577,10 @@ const setupKeys = () =>
         normalizeUsage(usageForKey(a.id)).requestCount
     );
 
-function renderOpenCodeSetup() {
+const renderOpenCodeSetup = () =>
+  renderWithMotion($("#panel-keys"), updateOpenCodeSetup);
+
+function updateOpenCodeSetup() {
   const panel = $("#opencode-setup");
   $("#btn-opencode")?.setAttribute("aria-expanded", String(state.setupOpen));
   if (!panel) return;
@@ -580,7 +602,7 @@ function renderOpenCodeSetup() {
     ? `<pre class="snippet-block">${escapeHtml(setupSnippet(key, { maskKey: !state.revealedKeyIds.has(key.id) }))}</pre>
       <p class="setup-note">Then pick a model marked Kleis in <span class="mono">/models</span>. Needs OpenCode v2.</p>`
     : '<p class="setup-note">No active keys yet. Create one first.</p>';
-  panel.innerHTML = `<div class="setup">
+  panel.innerHTML = `<div class="setup" data-flip="setup">
     <div class="setup-head">
       <span class="setup-title">Use with OpenCode</span>
       ${keys.length ? `<select id="setup-key" class="field-input" aria-label="Key">${options}</select>` : ""}

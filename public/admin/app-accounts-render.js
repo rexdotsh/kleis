@@ -14,6 +14,7 @@ import {
 import {
   CODEX_PLAN_LABELS,
   PROVIDERS,
+  UPDATING_HTML,
   accountColumnsHtml,
   accountIssues,
   accountName,
@@ -30,6 +31,7 @@ import {
   isAccountServing,
   isRateLimited,
   isRateLimitedWithData,
+  isUpdatingLimits,
   kbd,
   windowSeverity,
   decidingWindow,
@@ -41,7 +43,6 @@ import {
   reauthorizeDeadline,
   relativeTime,
   renderPreservingForm,
-  renderWithMotion,
   requestsCellHtml,
   resetCountdown,
   shortDate,
@@ -52,6 +53,7 @@ import {
   usageFact,
   usageWindowLabel,
 } from "./app-render-shared.js";
+import { renderWithMotion } from "./app-motion.js";
 import { keysUsing } from "./app-routes.js";
 import {
   dailyTokensBodyHtml,
@@ -106,7 +108,7 @@ function limitMetersHtml(account, windows) {
       ]
         .filter(Boolean)
         .join(", ");
-      return `<span class="meter${severity ? ` ${severity}` : ""}${window.named ? " model" : ""}" title="${escapeHtml(title)}"><span class="meter-label">${escapeHtml(window.label)}</span><span class="meter-bar"><i style="width:${window.percent}%"></i>${paceMarkHtml(window)}</span><span class="meter-pct">${percent}%</span></span>`;
+      return `<span class="meter${severity ? ` ${severity}` : ""}${window.named ? " model" : ""}" title="${escapeHtml(title)}"><span class="meter-label">${escapeHtml(window.label)}</span><span class="meter-bar"><i data-carry="bar:${account.id}:${escapeHtml(window.label)}" style="width:${window.percent}%"></i>${paceMarkHtml(window)}</span><span class="meter-pct">${percent}%</span></span>`;
     })
     .join("");
 }
@@ -126,8 +128,6 @@ function limitSummaryText(account, windows) {
     .join(" \u00b7 ");
 }
 
-const UPDATING_HTML =
-  '<span class="updating" role="status">Updating limits\u2026</span>';
 const UNCONFIRMED_TAG =
   '<span class="tag" title="The limits read after the reset hasn\'t arrived yet">Couldn\'t confirm yet</span>';
 
@@ -156,7 +156,7 @@ function accountRowHtml(account, serving, grouped = false) {
   const countdown = resetCountdown(reset?.resetsAt ?? undefined);
   const usage = accountUsageForId(account.id);
   const wait = state.limitsUpdating.get(account.id);
-  const updating = wait && !wait.timedOut;
+  const updating = isUpdatingLimits(account.id);
   const limitParts = [
     limitSummaryText(account, windows),
     reset &&
@@ -172,9 +172,9 @@ function accountRowHtml(account, serving, grouped = false) {
   ].filter(Boolean);
   const cursor = state.cursorAccountId === account.id ? " cursor" : "";
 
-  return `<div class="row t-acc${open ? " open" : ""}${serving ? "" : " dim"}${cursor}" data-account-id="${account.id}" data-flip="account:${account.id}" tabindex="0" role="button" aria-expanded="${open}">
-    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${account.isPrimary ? '<span class="tag tag-primary">Primary</span>' : ""}${isFreeTierAccount(account) ? `<span class="tag">${grouped ? escapeHtml(providerName(account.provider)) : "Free"}</span>` : ""}${account.enabled === false ? '<span class="tag">Disabled</span>' : ""}${serving ? resetTagHtml(account) : ""}${wait?.timedOut ? UNCONFIRMED_TAG : ""}<span class="row-links d">${renewHtml}${keysHtml}</span></span>
-    <span class="meters d${updating ? " stale" : ""}">${limitMetersHtml(account, windows)}</span>
+  return `<div data-carry="account:${account.id}" class="row t-acc${open ? " open" : ""}${serving ? "" : " dim"}${cursor}" data-account-id="${account.id}" data-flip="account:${account.id}" tabindex="0" role="button" aria-expanded="${open}">
+    <span class="name"><span class="dot ${dot}" data-carry="dot:${account.id}"></span><span class="ellipsis">${escapeHtml(name)}</span>${account.isPrimary ? '<span class="tag tag-primary">Primary</span>' : ""}${isFreeTierAccount(account) ? `<span class="tag">${grouped ? escapeHtml(providerName(account.provider)) : "Free"}</span>` : ""}${account.enabled === false ? '<span class="tag">Disabled</span>' : ""}${serving ? resetTagHtml(account) : ""}${wait?.timedOut ? UNCONFIRMED_TAG : ""}<span class="row-links d">${renewHtml}${keysHtml}</span></span>
+    <span class="meters d${updating ? " stale" : ""}" data-flip="limits:${account.id}:${windows.length ? "known" : "pending"}" data-carry="limits:${account.id}">${limitMetersHtml(account, windows)}</span>
     ${updating ? `<span class="num d reset muted">${UPDATING_HTML}</span>` : `<span class="num d reset ${resetSeverity || "muted"}">${reset ? `<small>${escapeHtml(reset.label)}</small> ` : ""}${escapeHtml(countdown)}</span>`}
     <span class="num">${requestsCellHtml(usage)}</span>
     <button class="more" type="button" data-menu="account" data-account-id="${account.id}" aria-label="Actions for ${escapeHtml(name)}" aria-haspopup="menu" aria-expanded="false">${icon("more")}</button>
@@ -194,8 +194,7 @@ function resetText(window) {
 function limitFacts(account) {
   const quota = account.quota;
   const windows = accountWindows(account);
-  const wait = state.limitsUpdating.get(account.id);
-  const stale = wait && !wait.timedOut ? " stale" : "";
+  const stale = isUpdatingLimits(account.id) ? " stale" : "";
   if (!quota)
     return [
       fact("Rate limits", '<span class="muted">\u2014</span>', [
@@ -208,7 +207,7 @@ function limitFacts(account) {
       escapeHtml(window.named ? window.label : `${window.label} window`),
       `<span class="${severity}${stale}">${Math.round(window.percent)}%</span>`,
       [escapeHtml(resetText(window)), paceText(window)],
-      `<span class="bar${severity ? ` ${severity}` : ""}${stale}"><i style="width:${window.percent}%"></i>${paceMarkHtml(window)}</span>`
+      `<span class="bar${severity ? ` ${severity}` : ""}${stale}"><i data-carry="bar:${escapeHtml(window.label)}" style="width:${window.percent}%"></i>${paceMarkHtml(window)}</span>`
     );
   });
   if (isRateLimitedWithData(quota))
@@ -225,7 +224,7 @@ function limitFacts(account) {
     );
   else if (quota.error)
     facts.push(
-      `<div class="fact"><div class="fact-label">Limit sync</div><div class="fact-value err">Failed</div><div class="fact-sub clamp" title="${escapeHtml(quota.error)}">${escapeHtml(quota.error)}</div></div>`
+      `<div class="fact" data-flip="fact:Limit sync"><div class="fact-label">Limit sync</div><div class="fact-value err">Failed</div><div class="fact-sub clamp" title="${escapeHtml(quota.error)}">${escapeHtml(quota.error)}</div></div>`
     );
   else if (!facts.length)
     facts.push(fact("Rate limits", '<span class="muted">None reported</span>'));
@@ -265,25 +264,28 @@ function reauthLinkLine(account) {
   if (!url) return "";
   const button = (label, action) =>
     `<button class="btn btn-ghost btn-sm" data-action="${action}" data-account-id="${account.id}" type="button">${label}</button>`;
-  return `<div class="key-line"><code>${escapeHtml(url)}</code>${button("Copy", "copy-reauth-link")}${button("Hide", "hide-reauth-link")}</div>
-    <p class="reauth-link-hint">Shown once. Send it to the account's owner; it works for one sign-in until ${escapeHtml(longDate(account.reauthLink.expiresAt))}.</p>`;
+  return `<div data-flip="link"><div class="key-line"><code>${escapeHtml(url)}</code>${button("Copy", "copy-reauth-link")}${button("Hide", "hide-reauth-link")}</div>
+    <p class="reauth-link-hint">Shown once. Send it to the account's owner; it works for one sign-in until ${escapeHtml(longDate(account.reauthLink.expiresAt))}.</p></div>`;
 }
 
-function renderConnectLinks() {
+function updateConnectLinks() {
   $("#connect-links-list").innerHTML = state.connectLinks
     .map((link) => {
       const url = state.sharedConnectLinks.get(link.id);
       const button = (label, action) =>
         `<button class="btn btn-ghost btn-sm" data-action="${action}" data-link-id="${link.id}" type="button">${label}</button>`;
-      return `<div class="row static connect-link"><span class="ellipsis">${escapeHtml(link.label)}</span><span class="small muted">${escapeHtml(providerName(link.provider))}, until ${escapeHtml(shortDate(link.expiresAt))}</span>${button("Revoke", "revoke-connect-link")}</div>${
+      return `<div data-flip="link:${link.id}"><div class="row static connect-link"><span class="ellipsis">${escapeHtml(link.label)}</span><span class="small muted">${escapeHtml(providerName(link.provider))}, until ${escapeHtml(shortDate(link.expiresAt))}</span>${button("Revoke", "revoke-connect-link")}</div>${
         url
-          ? `<div class="key-line"><code>${escapeHtml(url)}</code>${button("Copy", "copy-connect-link")}${button("Hide", "hide-connect-link")}</div>
-    <p class="reauth-link-hint">Shown once. Send it to the account's owner; it works for one sign-in.</p>`
+          ? `<div data-flip="url:${link.id}"><div class="key-line"><code>${escapeHtml(url)}</code>${button("Copy", "copy-connect-link")}${button("Hide", "hide-connect-link")}</div>
+    <p class="reauth-link-hint">Shown once. Send it to the account's owner; it works for one sign-in.</p></div>`
           : ""
-      }`;
+      }</div>`;
     })
     .join("");
 }
+
+const renderConnectLinks = () =>
+  renderWithMotion($("#panel-accounts"), updateConnectLinks);
 
 function tokenFact(account) {
   if (account.provider === "claude") return signInFact(account);
@@ -377,7 +379,7 @@ function accountFact(account) {
 }
 
 function accountEditHtml(account) {
-  return `<div class="detail inline-form" data-form="account:${account.id}" data-detail-for="${account.id}">
+  return `<div class="detail inline-form" data-form="account:${account.id}" data-detail-for="${account.id}" data-flip="detail:${account.id}">
     <div class="form-rows">
       ${formRow(
         "Label",
@@ -394,7 +396,7 @@ function accountEditHtml(account) {
       ${formRow(
         "Metadata",
         "Provider settings stored with the account.",
-        `<details class="json-edit"><summary>Show JSON</summary><textarea id="edit-account-metadata" class="field-input" rows="7" aria-label="Metadata JSON" placeholder='{"chatgptAccountId":"org_123"}'>${escapeHtml(formatMetadataForInput(account.metadata))}</textarea><p class="field-hint">Must be a JSON object. Leave empty to clear.</p></details>`
+        `<details class="json-edit"><summary>Show JSON</summary><textarea id="edit-account-metadata" class="field-input" data-flip="json" rows="7" aria-label="Metadata JSON" placeholder='{"chatgptAccountId":"org_123"}'>${escapeHtml(formatMetadataForInput(account.metadata))}</textarea><p class="field-hint">Must be a JSON object. Leave empty to clear.</p></details>`
       )}
     </div>
     ${formFoot(`<button id="btn-save-account" class="btn btn-primary btn-sm" data-action="save-account" data-account-id="${account.id}" ${mutationAttributes("save-account", account.id)} type="button">Save</button>`, "cancel-edit-account")}
@@ -419,10 +421,8 @@ function accountDetailHtml(account) {
   let synced = account.quota?.fetchedAt
     ? `<span>${limitsSourceText(account.quota)}${wait?.timedOut ? " \u00b7 couldn't confirm the new limits yet" : ""}</span>`
     : "";
-  if (wait && !wait.timedOut) synced = UPDATING_HTML;
-  const entering =
-    state.enteringDetail === `account:${account.id}` ? " entering" : "";
-  return `<div class="detail${entering}" data-detail-for="${account.id}" data-flip="detail:${account.id}">
+  if (isUpdatingLimits(account.id)) synced = UPDATING_HTML;
+  return `<div class="detail" data-detail-for="${account.id}" data-flip="detail:${account.id}">
     ${reauthLinkLine(account)}
     <div class="facts">${[
       ...limitFacts(account),
@@ -433,9 +433,9 @@ function accountDetailHtml(account) {
       accountFact(account),
     ].join("")}</div>
     ${resetsLineHtml(account)}
-    ${hasDailyTokens(account.id) ? `<div class="daily-tokens" data-daily-for="${account.id}">${dailyTokensBodyHtml(account.id)}</div>` : ""}
-    ${hasTraffic(accountUsageForId(account.id)) ? `<div class="usage-slot usage-grid" data-usage-for="account:${account.id}">${usageSlotHtml("account", account.id)}</div>` : ""}
-    <div class="actions">
+    ${hasDailyTokens(account.id) ? `<div class="daily-tokens" data-flip="daily" data-daily-for="${account.id}">${dailyTokensBodyHtml(account.id)}</div>` : ""}
+    ${hasTraffic(accountUsageForId(account.id)) ? `<div class="usage-slot usage-grid" data-flip="usage" data-usage-for="account:${account.id}">${usageSlotHtml("account", account.id)}</div>` : ""}
+    <div class="actions" data-flip="actions">
       ${(needsReauthorization(account) || reauthorizeDeadline(account)) && supportsOAuth ? button("Reauthorize", "reauthorize-account", "A", "btn btn-primary btn-sm") : ""}
       ${account.provider === "claude" ? button("Share reauthorize link", "share-reauth-link", "L") : ""}
       ${account.reauthLink ? button("Revoke link", "revoke-reauth-link") : ""}
@@ -463,7 +463,7 @@ function groupHtml(provider, status, count) {
   const enabled = status?.enabled !== false;
   const name = providerName(provider);
   return `<div class="group t-acc" data-flip="group:${provider}">
-    <span class="group-name"><span class="cap">${escapeHtml(name)}</span><span class="muted small">${count}</span><button class="switch" type="button" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(name)} enabled" title="${enabled ? "Enabled" : "Disabled"}" data-action="toggle-provider" data-provider="${provider}" data-enabled="${enabled ? "false" : "true"}" ${mutationAttributes("toggle-provider", provider)}></button>${enabled ? "" : '<span class="tag">Disabled</span>'}</span>
+    <span class="group-name"><span class="cap">${escapeHtml(name)}</span><span class="muted small">${count}</span><button class="switch" data-carry="provider:${provider}" type="button" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(name)} enabled" title="${enabled ? "Enabled" : "Disabled"}" data-action="toggle-provider" data-provider="${provider}" data-enabled="${enabled ? "false" : "true"}" ${mutationAttributes("toggle-provider", provider)}></button>${enabled ? "" : '<span class="tag">Disabled</span>'}</span>
     ${accountColumnsHtml(`Requests ${escapeHtml(usageWindowLabel(shownWindow("accounts")))}`)}
   </div>`;
 }
@@ -503,35 +503,15 @@ function freeTierGroupHtml(accounts, statuses) {
     : "";
   return `<section class="free-tier-group" aria-label="Free tier accounts">
     ${disclosureHeadingHtml({ id: "free-tier", label: "Free tier", count: accounts.length, open, cursor: state.cursorAccountId, action: "toggle-free-tier", note: open ? "Shown in pickers" : "Hidden from pickers" })}
-    <div id="free-tier-rows"${open ? "" : " hidden"}>${open ? '<p class="free-tier-hint">Visibility only. Routing is unchanged.</p>' : ""}${rows}</div>
+    <div id="free-tier-rows" class="disclosure-rows" data-flip="rows:free-tier"${open ? "" : " hidden"}>${open ? '<p class="free-tier-hint">Visibility only. Routing is unchanged.</p>' : ""}${rows}</div>
   </section>`;
 }
 
-function renderAccounts() {
-  renderAttention();
-  renderConnectLinks();
-  const { accounts } = state;
-  const filter = state.accountFilter.trim().toLowerCase();
-  const matches = filter
-    ? accounts.filter((account) => accountMatches(account, filter))
-    : accounts;
-  $("#accounts-count").textContent = filter
-    ? `${matches.length} of ${accounts.length}`
-    : accounts.length
-      ? String(accounts.length)
-      : "";
-
-  if (!accounts.length) {
-    $("#accounts-list").innerHTML =
-      '<div class="empty-state"><p>No accounts connected yet.</p><button class="btn btn-primary btn-sm" type="button" data-action="add-account">Add an account</button></div>';
-    return;
-  }
-  if (!matches.length) {
-    $("#accounts-list").innerHTML =
-      `<div class="empty-state"><p>No accounts match \u201c${escapeHtml(state.accountFilter.trim())}\u201d.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
-    return;
-  }
-
+function accountListHtml(matches, filter) {
+  if (!state.accounts.length)
+    return '<div class="empty-state" data-flip="empty"><p>No accounts connected yet.</p><button class="btn btn-primary btn-sm" type="button" data-action="add-account">Add an account</button></div>';
+  if (!matches.length)
+    return `<div class="empty-state" data-flip="empty"><p>No accounts match \u201c${escapeHtml(state.accountFilter.trim())}\u201d.</p><button class="link small" type="button" data-action="clear-filter">Clear filter</button></div>`;
   const statuses = providerStatusMap();
   const visible = [];
   const free = [];
@@ -544,13 +524,36 @@ function renderAccounts() {
     });
     (shown ? visible : free).push(account);
   }
-  const groups =
-    accountGroupsHtml(visible, statuses) + freeTierGroupHtml(free, statuses);
+  return (
+    accountGroupsHtml(visible, statuses) + freeTierGroupHtml(free, statuses)
+  );
+}
 
-  const list = $("#accounts-list");
-  renderWithMotion(list, () => renderPreservingForm(list, groups), {
-    anchor: state.motionAnchor,
-  });
+function renderAccounts() {
+  renderAttention();
+  const { accounts } = state;
+  const filter = state.accountFilter.trim().toLowerCase();
+  const matches = filter
+    ? accounts.filter((account) => accountMatches(account, filter))
+    : accounts;
+  $("#accounts-count").textContent = filter
+    ? `${matches.length} of ${accounts.length}`
+    : accounts.length
+      ? String(accounts.length)
+      : "";
+
+  renderWithMotion(
+    $("#panel-accounts"),
+    () => {
+      updateConnectLinks();
+      renderPreservingForm(
+        $("#accounts-list"),
+        accountListHtml(matches, filter)
+      );
+    },
+    { anchor: state.motionAnchor }
+  );
+  if (!matches.length) return;
   syncMutationControls();
   const expanded = state.expandedAccountId;
   if (

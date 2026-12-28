@@ -5,6 +5,10 @@ import {
   providerStatusMap,
 } from "./app-render-shared.js";
 
+// Keys can load before the accounts they route to.
+const areRoutesPending = () =>
+  !(state.accountsLoaded || state.providerStatuses.length);
+
 // Mirrors findRoutingCandidates and selectRoutedAccount on the server: a key's
 // pins for a provider win over its primary account, even while disabled.
 function keyRoutes(key) {
@@ -65,4 +69,4 @@ function issueAffects({ scope }, key, provider) {
   );
 }
 
-export { issueAffects, keyRoutes, keysUsing, routeIssue };
+export { areRoutesPending, issueAffects, keyRoutes, keysUsing, routeIssue };

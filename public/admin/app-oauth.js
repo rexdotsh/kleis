@@ -18,6 +18,7 @@ import {
 } from "./app-core.js";
 import { readLocation, switchToTab, syncWindowButtons } from "./app-input.js";
 import { loadKeys } from "./app-keys.js";
+import { playExit, renderWithMotion } from "./app-motion.js";
 import { PROVIDERS, accountName, providerName } from "./app-render-shared.js";
 import { loadDashboard } from "./app-usage.js";
 import { renderAttention } from "./app-usage-render.js";
@@ -69,7 +70,9 @@ async function handleLogin() {
 function enterApp() {
   state.sessionActive = true;
   $("#login-token").value = "";
-  $("#login-gate").classList.add("hidden");
+  const gate = $("#login-gate");
+  if (!gate.hidden) playExit(gate);
+  gate.hidden = true;
   $("#app").classList.add("visible");
   const { tab, windowMs, adding } = readLocation();
   state.windowMs = windowMs;
@@ -156,7 +159,9 @@ async function completeSignIn() {
   const error = $("#sign-in .oauth-flow-error");
   signIn.step = "completing";
   setButtonBusy(button, true);
-  error.hidden = true;
+  renderWithMotion($("#panel-accounts"), () => {
+    error.hidden = true;
+  });
   try {
     await api(`/admin/accounts/${signIn.provider}/oauth/complete`, {
       method: "POST",
@@ -166,8 +171,10 @@ async function completeSignIn() {
     if (state.signIn !== signIn) return;
     signIn.step = "ready";
     setButtonBusy(button, false);
-    error.textContent = `${e.message}. If this code was already used or has expired, start over.`;
-    error.hidden = false;
+    renderWithMotion($("#panel-accounts"), () => {
+      error.textContent = `${e.message}. If this code was already used or has expired, start over.`;
+      error.hidden = false;
+    });
     return;
   }
   if (state.signIn === signIn) {
@@ -178,7 +185,7 @@ async function completeSignIn() {
 }
 
 const segButtonHtml = (attribute, value, label, on) =>
-  `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" ${attribute}="${value}">${label}</button>`;
+  `<button type="button" data-carry="${value}" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" ${attribute}="${value}">${label}</button>`;
 
 function signInHtml({ accountId, provider, mode, step, flow, error }) {
   const claudeNote = accountId
@@ -194,9 +201,10 @@ function signInHtml({ accountId, provider, mode, step, flow, error }) {
       provider === "codex"
         ? `<div class="field"><div class="seg seg-full" role="radiogroup" aria-label="Sign in with">${segButtonHtml("data-mode", "browser", "Browser", mode === "browser")}${segButtonHtml("data-mode", "headless", "Device code", mode === "headless")}</div><p class="field-hint">Use a device code over SSH or on a remote machine.</p></div>`
         : "";
-    return `${title}${note}${modes}${error ? `<p class="oauth-flow-error" role="alert">${escapeHtml(error)}</p>` : ""}<button class="btn btn-primary btn-block" type="submit">Continue</button>`;
+    return `<div class="sign-in-step" data-flip="choose:${provider}">${title}${note}${modes}${error ? `<p class="oauth-flow-error" role="alert" data-flip="error">${escapeHtml(error)}</p>` : ""}<button class="btn btn-primary btn-block" type="submit" data-flip="continue">Continue</button></div>`;
   }
   const url = escapeHtml(flow?.authorizationUrl);
+  const loaded = flow ? "ready" : "loading";
   const device = flow ? flow.method === "auto" : mode === "headless";
   const link = flow
     ? `<a class="mono ellipsis" href="${url}" target="_blank" rel="noopener">${url}</a><button class="btn btn-ghost btn-sm" type="button" data-copy-url>Copy</button>`
@@ -205,26 +213,29 @@ function signInHtml({ accountId, provider, mode, step, flow, error }) {
     ? escapeHtml((flow.instructions || "").replace(/^Enter code:\s*/i, ""))
     : '<span class="bone"></span>';
   const second = device
-    ? `<span class="field-label">2 \u00b7 Enter this code on that page</span><div class="device-code">${deviceCode}</div>`
+    ? `<span class="field-label">2 \u00b7 Enter this code on that page</span><div class="device-code" data-flip="code:${loaded}">${deviceCode}</div>`
     : `<label class="field-label" for="oauth-code">2 \u00b7 Paste the code you get back</label><input id="oauth-code" class="field-input mono" type="text" placeholder="${provider === "codex" ? "Code or callback URL" : "Authorization code"}" autocomplete="off" spellcheck="false"${flow ? "" : " disabled"}>`;
-  return `${title}${note}
-    <div class="field"><span class="field-label">1 \u00b7 Open this link and approve</span><div class="input-row">${link}</div></div>
+  return `<div class="sign-in-step" data-flip="flow:${provider}">${title}${note}
+    <div class="field"><span class="field-label">1 \u00b7 Open this link and approve</span><div class="input-row" data-flip="link:${loaded}">${link}</div></div>
     <div class="field">${second}</div>
-    <p class="oauth-flow-error" role="alert" hidden></p>
-    <div class="flow-actions"><button class="btn btn-primary" type="submit"${flow ? "" : " disabled"}>${device ? "I\u2019ve approved it" : accountId ? "Reauthorize" : "Add account"}</button><button class="btn btn-ghost" type="button" data-restart>Start over</button></div>`;
+    <p class="oauth-flow-error" role="alert" data-flip="error" hidden></p>
+    <div class="flow-actions" data-flip="continue"><button class="btn btn-primary" type="submit"${flow ? "" : " disabled"}>${device ? "I\u2019ve approved it" : accountId ? "Reauthorize" : "Add account"}</button><button class="btn btn-ghost" type="button" data-restart>Start over</button></div></div>`;
 }
 
 function renderAddAccount() {
+  renderWithMotion($("#panel-accounts"), updateAddAccount);
+  // Cleared once the closing panel no longer needs it.
+  if (!state.signIn) $("#sign-in").replaceChildren();
+}
+
+function updateAddAccount() {
   const { signIn } = state;
   $("#add-account").hidden = !signIn;
   $("#btn-add-account").setAttribute(
     "aria-expanded",
     String(Boolean(signIn && !signIn.accountId))
   );
-  if (!signIn) {
-    $("#sign-in").replaceChildren();
-    return;
-  }
+  if (!signIn) return;
   const account = accountById(signIn.accountId);
   $("#add-account-title").textContent = account
     ? `Reauthorize ${accountName(account)}`

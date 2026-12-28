@@ -4,7 +4,6 @@ import {
   accountById,
   api,
   clearImportFields,
-  escapeHtml,
   mutation,
   parseOptionalJsonObject,
   runAction,
@@ -19,6 +18,7 @@ import {
   accountName,
   normalizeUsage,
   providerLabel,
+  renderListError,
   showLoading,
 } from "./app-render-shared.js";
 import {
@@ -134,11 +134,10 @@ async function loadAccounts() {
     return accounts;
   } catch (e) {
     if (requestSeq !== state.accountsRequestSeq) return;
-    if (!state.accounts.length)
-      $("#accounts-list").innerHTML =
-        `<div class="empty-state"><p class="err">${escapeHtml(e.message)}</p></div>`;
+    if (!state.accounts.length) renderListError($("#accounts-list"), e.message);
     toast(e.message, "error");
     state.accountsLoaded = true;
+    if (state.keysLoaded) renderKeys();
     renderOverviewWhenReady();
   } finally {
     load.finish();
@@ -272,14 +271,7 @@ async function toggleProviderAction(request, provider, enabled) {
   );
   const previous = status?.enabled;
   if (status) status.enabled = enabled;
-  document
-    .querySelector(
-      `[data-action="toggle-provider"][data-provider="${provider}"]`
-    )
-    ?.setAttribute("aria-checked", String(enabled));
-  setTimeout(() => {
-    if (request.isCurrent()) renderAccounts();
-  }, 180);
+  renderAccounts();
   try {
     await request(`/admin/accounts/providers/${provider}`, {
       method: "PATCH",

@@ -43,6 +43,11 @@
   --cursor: rgba(255, 255, 255, 0.04);
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-pop: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-state: 120ms;
+  --t-pop: 140ms;
+  --t-switch: 160ms;
+  --t-enter: 220ms;
+  --t-move: 260ms;
   --font-sans: "Geist", ui-sans-serif, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, monospace;
 }
@@ -212,15 +217,10 @@ code,
   border-radius: 50%;
   animation: updating-pulse 1.2s ease-in-out infinite;
 }
-@keyframes updating-pulse {
-  50% {
-    opacity: 0.25;
-  }
-}
 
 /* Login */
 
-#login-gate {
+.login-gate {
   position: fixed;
   inset: 0;
   z-index: 1000;
@@ -229,12 +229,10 @@ code,
   justify-content: center;
   background: var(--page);
 }
-#login-gate.hidden {
-  display: none;
-}
 .login-box {
   position: relative;
   width: min(320px, calc(100vw - 48px));
+  animation: panel-in var(--t-enter) var(--ease-out);
 }
 .brand-mark {
   flex: none;
@@ -285,6 +283,7 @@ code,
   margin-top: 12px;
   font-size: 12px;
   color: var(--err);
+  animation: panel-in var(--t-enter) var(--ease-out);
 }
 .login-error:empty {
   display: none;
@@ -307,11 +306,6 @@ code,
   background: transparent;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
-  transition:
-    background 120ms ease,
-    color 120ms ease,
-    border-color 120ms ease,
-    transform 80ms ease;
 }
 @media (hover: hover) {
   .btn:hover:not(:disabled) {
@@ -328,7 +322,6 @@ code,
   margin-right: -2px;
   font-size: 11px;
   color: var(--faint);
-  transition: color 120ms ease;
 }
 @media (hover: hover) {
   .btn:hover .kbd {
@@ -428,6 +421,7 @@ code,
   place-content: center;
   color: var(--text);
   font-size: 11px;
+  animation: pop-in var(--t-pop) var(--ease-pop);
 }
 @media (hover: hover) {
   .link:hover {
@@ -461,10 +455,6 @@ a.link {
   background: none;
   border: 0;
   border-radius: 6px;
-  transition:
-    color 120ms ease,
-    background 120ms ease,
-    transform 80ms ease;
 }
 .icon-btn {
   width: 28px;
@@ -514,7 +504,11 @@ a.link {
   padding: 0 max(var(--gutter), env(safe-area-inset-right)) 0
     max(var(--gutter), env(safe-area-inset-left));
 }
+/* Above sliding content, which passes under it. */
 .top {
+  position: relative;
+  z-index: 3;
+  background: var(--page);
   border-bottom: 1px solid var(--line);
 }
 .top-inner {
@@ -542,7 +536,6 @@ a.link {
   color: var(--muted);
   background: none;
   border: 0;
-  transition: color 120ms ease;
 }
 .tab.active {
   color: var(--text);
@@ -552,7 +545,7 @@ a.link {
     color: var(--text);
   }
 }
-.tab.active::after {
+.tab::after {
   content: "";
   position: absolute;
   right: 12px;
@@ -560,6 +553,10 @@ a.link {
   left: 12px;
   height: 1px;
   background: var(--accent);
+  opacity: 0;
+}
+.tab.active::after {
+  opacity: 1;
 }
 .tab:focus-visible {
   outline-offset: -4px;
@@ -625,6 +622,7 @@ a.link {
   cursor: text;
   flex: 1;
   max-width: 240px;
+  animation: panel-in var(--t-enter) var(--ease-out);
 }
 .filter:focus-within {
   border-color: var(--line-focus);
@@ -644,7 +642,7 @@ a.link {
   appearance: none;
 }
 .filter:focus-within .kbd {
-  visibility: hidden;
+  opacity: 0;
 }
 
 /* Page */
@@ -658,13 +656,7 @@ a.link {
 }
 .tab-panel.active {
   display: block;
-  animation: panel-in 220ms var(--ease-out);
-}
-@keyframes panel-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
+  animation: panel-in var(--t-enter) var(--ease-out);
 }
 .sh {
   display: flex;
@@ -702,7 +694,6 @@ a.link {
 }
 .row {
   border-top: 1px solid var(--line);
-  transition: background-color 90ms ease;
 }
 .row[tabindex],
 button.row {
@@ -733,20 +724,6 @@ button.row {
 }
 .row.open.cursor {
   background: #18181a;
-}
-.flipping {
-  position: relative;
-  z-index: 1;
-  background-color: var(--page);
-}
-.flipping.cursor {
-  background: linear-gradient(var(--cursor), var(--cursor)) var(--page);
-}
-:is(.row.open, .detail).flipping {
-  background: var(--surface);
-}
-.flipping-lead {
-  z-index: 2;
 }
 button.row {
   width: 100%;
@@ -834,19 +811,6 @@ button.row {
 .meter-pending {
   width: 132px;
   height: 6px;
-}
-@keyframes shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: 0 0;
-  }
-}
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 /* Accounts */
@@ -971,7 +935,7 @@ button.row {
   display: flex;
   margin-left: 4px;
   color: var(--muted);
-  transition: transform 160ms ease;
+  transition: transform var(--t-switch) ease;
 }
 .disclosure-heading:hover .disclosure-chevron {
   color: var(--text);
@@ -1005,22 +969,6 @@ button.row {
 .detail {
   padding: 4px 12px 8px 30px;
   cursor: auto;
-}
-.detail.entering {
-  animation: detail-in 260ms var(--ease-out);
-}
-.detail-resize {
-  position: relative;
-}
-@keyframes detail-in {
-  from {
-    clip-path: inset(0 0 100% 0);
-    opacity: 0.3;
-  }
-  to {
-    clip-path: inset(0);
-    opacity: 1;
-  }
 }
 .facts {
   display: grid;
@@ -1129,13 +1077,7 @@ button.row {
   border-radius: 8px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   transform-origin: top right;
-  animation: menu-in 140ms var(--ease-pop);
-}
-@keyframes menu-in {
-  from {
-    opacity: 0;
-    transform: scale(0.97) translateY(-2px);
-  }
+  animation: menu-in var(--t-pop) var(--ease-pop);
 }
 .menu-item {
   display: flex;
@@ -1225,6 +1167,9 @@ button.kpi .kpi-label::after {
   border-right: 1px solid currentColor;
   border-bottom: 1px solid currentColor;
   transform: rotate(45deg);
+  transition:
+    transform var(--t-switch) ease,
+    margin var(--t-switch) ease;
 }
 button.kpi[aria-expanded="true"] .kpi-label {
   color: var(--text);
@@ -1279,9 +1224,11 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   color: var(--muted);
 }
 
+#dash-content {
+  transition: opacity var(--t-state) ease;
+}
 #dash-content.is-loading {
   opacity: 0.55;
-  transition: opacity 120ms ease;
 }
 .chart {
   margin-top: 40px;
@@ -1364,6 +1311,7 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 6px;
+  animation: pop-in var(--t-pop) var(--ease-pop);
 }
 
 .tables {
@@ -1399,10 +1347,10 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   gap: 64px;
   align-items: start;
 }
-#add-account-provider button {
+.setup-head .seg button {
   font-family: var(--font-sans);
 }
-#sign-in > .btn {
+.sign-in-step > .btn {
   margin-top: 16px;
 }
 .connect-link-create {
@@ -1415,10 +1363,10 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
 .connect-link-create .btn {
   height: auto;
 }
-#connect-links-list {
+.connect-links {
   margin-top: 16px;
 }
-#connect-links-list .row {
+.connect-links .row {
   padding: 0;
 }
 .input-row {
@@ -1491,7 +1439,7 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   border-right: 1px solid currentColor;
   border-bottom: 1px solid currentColor;
   transform: rotate(-45deg);
-  transition: transform 120ms ease;
+  transition: transform var(--t-switch) ease;
 }
 .collapsible[open] > summary::before {
   transform: rotate(45deg);
@@ -1526,7 +1474,6 @@ button.kpi[aria-expanded="true"] .kpi-label::after {
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   outline: none;
-  transition: border-color 120ms ease;
 }
 .field-input:focus {
   border-color: var(--line-focus);
@@ -1611,7 +1558,7 @@ input[type="checkbox"]:disabled {
   border: 1px solid var(--line-strong);
   border-radius: 10px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
-  animation: pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: pop-in var(--t-pop) var(--ease-pop);
 }
 .popover:focus {
   outline: none;
@@ -1654,22 +1601,6 @@ input[type="checkbox"]:disabled {
   justify-content: flex-end;
   margin-top: 14px;
 }
-@keyframes pop-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 1ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important;
-  }
-}
-
 .form-title {
   margin-bottom: 4px;
   font-weight: 500;
@@ -1761,7 +1692,7 @@ input[type="checkbox"].toggle {
   background: var(--line-strong);
   border: 0;
   border-radius: 7px;
-  transition: background 160ms ease;
+  transition: background var(--t-switch) ease;
 }
 .switch::after,
 input[type="checkbox"].toggle::after {
@@ -1775,8 +1706,8 @@ input[type="checkbox"].toggle::after {
   border-radius: 50%;
   clip-path: none;
   transition:
-    transform 160ms var(--ease-out),
-    background 160ms ease;
+    transform var(--t-switch) var(--ease-out),
+    background var(--t-switch) ease;
 }
 .switch[aria-checked="true"],
 input[type="checkbox"].toggle:checked {
@@ -1918,6 +1849,10 @@ input[type="checkbox"].toggle:checked::after {
   background: var(--muted);
   border-radius: 1px 1px 0 0;
   opacity: 0.55;
+  transition:
+    height var(--t-move) var(--ease-out),
+    background-color var(--t-state) ease,
+    opacity var(--t-state) ease;
 }
 .daily-bar.zero {
   background: var(--line-strong);
@@ -1959,7 +1894,6 @@ input[type="checkbox"].toggle:checked::after {
   padding: 16px;
   background: var(--surface);
   border-radius: 8px;
-  animation: detail-in 220ms var(--ease-out);
 }
 .setup-head {
   display: flex;
@@ -2041,12 +1975,13 @@ input[type="checkbox"].toggle:checked::after {
   border: 1px solid var(--line-strong);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  animation: toast-in 220ms var(--ease-pop) both;
+  animation: toast-in var(--t-enter) var(--ease-pop) both;
 }
 .toast.error {
   color: var(--err);
 }
-.toast.removing {
+.toast.leaving {
+  z-index: 2000;
   animation: toast-out 180ms ease both;
 }
 .toast-action {
@@ -2061,31 +1996,6 @@ input[type="checkbox"].toggle:checked::after {
 @media (hover: hover) {
   .toast-action:hover {
     color: var(--text);
-  }
-}
-@keyframes toast-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.98);
-  }
-}
-@keyframes toast-out {
-  to {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-}
-@keyframes dot-pop {
-  0% {
-    box-shadow: 0 0 0 0 rgba(212, 162, 78, 0.55);
-    transform: scale(0.5);
-  }
-  55% {
-    transform: scale(1.25);
-  }
-  100% {
-    box-shadow: 0 0 0 3px var(--accent-soft);
-    transform: none;
   }
 }
 .dot.pop {
@@ -2111,7 +2021,7 @@ input[type="checkbox"].toggle:checked::after {
   border-radius: 10px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   transform-origin: top right;
-  animation: menu-in 160ms var(--ease-pop);
+  animation: menu-in var(--t-pop) var(--ease-pop);
 }
 .shortcuts dl {
   display: grid;
@@ -2151,6 +2061,204 @@ input[type="checkbox"].toggle:checked::after {
   .btn .kbd,
   .filter .kbd {
     display: none;
+  }
+}
+
+/* Motion
+
+   One pattern per kind of change, shared by every screen:
+   state      colours and opacity on hover, press, focus and selection
+   entering   something new fades up; what opens from a row or button unrolls
+   leaving    the same in reverse, played by a copy (see app-motion.js)
+   flipping   something pushed around slides to its new place
+   Everything ends in the reduced-motion rule below. */
+
+:where(
+  a,
+  button,
+  input,
+  select,
+  summary,
+  .btn,
+  .icon-btn,
+  .kbd,
+  .tab,
+  .tab-icon,
+  .filter,
+  .row,
+  .row > *,
+  .dot,
+  .meters,
+  .kpi-label,
+  .access-provider span
+),
+.tab::after {
+  transition:
+    color var(--t-state) ease,
+    background-color var(--t-state) ease,
+    border-color var(--t-state) ease,
+    opacity var(--t-state) ease,
+    transform 80ms ease;
+}
+:is(.meter-bar, .bar) i {
+  transition: width var(--t-move) var(--ease-out);
+}
+
+:where(.entering) {
+  animation: panel-in var(--t-enter) var(--ease-out);
+}
+:where(.leaving) {
+  pointer-events: none;
+  animation: fade-out var(--t-state) ease both;
+}
+:where(.leaving *) {
+  animation: none;
+}
+:is(
+  .detail,
+  .create-form,
+  .setup,
+  .kpi-panel,
+  .collapsible-body,
+  .disclosure-rows
+) {
+  &.entering {
+    animation: detail-in var(--t-move) var(--ease-out);
+  }
+  &.leaving {
+    animation: detail-out var(--t-move) var(--ease-out) both;
+  }
+}
+:is(.menu, .popover, .shortcuts).leaving {
+  animation: fade-out var(--t-state) ease both;
+}
+
+.flipping {
+  position: relative;
+  z-index: 1;
+  transition: none;
+}
+:is(.group, .row, .disclosure-heading).flipping {
+  background-color: var(--page);
+}
+.flipping.cursor {
+  background: linear-gradient(var(--cursor), var(--cursor)) var(--page);
+}
+:is(.row.open, .detail, .create-form, .setup, .toast).flipping,
+.setup .flipping:not(.btn) {
+  background-color: var(--surface);
+}
+:is(.detail, .row) .flipping {
+  background: none;
+}
+.flipping-lead {
+  z-index: 2;
+}
+
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+/* The sides reach past the box: lists bleed into the page gutter. */
+@keyframes detail-in {
+  from {
+    clip-path: inset(0 -16px 100%);
+    opacity: 0.3;
+  }
+  to {
+    clip-path: inset(0 -16px);
+    opacity: 1;
+  }
+}
+@keyframes detail-out {
+  from {
+    clip-path: inset(0 -16px);
+  }
+  to {
+    clip-path: inset(0 -16px 100%);
+    opacity: 0.3;
+  }
+}
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(-2px);
+  }
+}
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@keyframes sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+}
+@keyframes sheet-out {
+  to {
+    transform: translateY(100%);
+  }
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+}
+@keyframes toast-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes dot-pop {
+  0% {
+    box-shadow: 0 0 0 0 rgba(212, 162, 78, 0.55);
+    transform: scale(0.5);
+  }
+  55% {
+    transform: scale(1.25);
+  }
+  100% {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    transform: none;
+  }
+}
+@keyframes updating-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
   }
 }
 
@@ -2482,16 +2590,6 @@ input[type="checkbox"].toggle:checked::after {
 .ptr {
   display: none;
 }
-@keyframes sheet-in {
-  from {
-    transform: translateY(100%);
-  }
-}
-@keyframes sheet-out {
-  to {
-    transform: translateY(100%);
-  }
-}
 
 /* Touch screens */
 
@@ -2727,9 +2825,8 @@ input[type="checkbox"].toggle:checked::after {
     color: var(--text);
     background: rgba(255, 255, 255, 0.06);
   }
-  .sheet-leaving {
-    pointer-events: none;
-    animation: sheet-out 260ms var(--ease-out) forwards;
+  :is(.menu, .popover).leaving {
+    animation: sheet-out var(--t-move) var(--ease-out) both;
   }
 }
 
@@ -2800,7 +2897,8 @@ input[type="checkbox"].toggle:checked::after {
   opacity: 1;
   transform: none;
 }
-.standalone .ptr.refreshing svg {
+.standalone .ptr.refreshing svg,
+.icon-btn.refreshing svg {
   animation: spin 700ms linear infinite;
 }
 
@@ -2852,7 +2950,7 @@ input[type="checkbox"].toggle:checked::after {
   .standalone .tab.active .tab-icon {
     color: var(--accent);
   }
-  .standalone .tab.active::after {
+  .standalone .tab::after {
     content: none;
   }
   .standalone .main {

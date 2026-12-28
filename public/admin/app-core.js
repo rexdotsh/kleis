@@ -1,3 +1,5 @@
+import { renderWithMotion } from "./app-motion.js";
+
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const USAGE_DETAIL_TTL_MS = 30_000;
 const DAILY_TOKEN_DAYS = 30;
@@ -78,7 +80,6 @@ const state = {
   dashboardAbort: null,
   showRevokedKeys: localStorage.getItem(REVOKED_KEYS_STORAGE_KEY) === "true",
   showFreeTier: localStorage.getItem(FREE_TIER_STORAGE_KEY) === "true",
-  enteringDetail: null,
   motionAnchor: null,
   usageDetails: new Map(),
   revealedKeyIds: new Set(),
@@ -148,26 +149,26 @@ async function api(path, options = {}) {
   return body;
 }
 
+let toastCount = 0;
+
 function toast(message, type = "success", action = null) {
   // Several requests failing together (say, offline) report the same error.
   for (const existing of $$("#toast-container .toast")) {
     if (
-      !existing.classList.contains("removing") &&
       existing.classList.contains(type) &&
       existing.firstChild?.textContent === message
     ) {
       return;
     }
   }
+  const container = $("#toast-container");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
+  el.dataset.flip = `toast:${++toastCount}`;
   const text = document.createElement("span");
   text.textContent = message;
   el.append(text);
-  const dismiss = () => {
-    el.classList.add("removing");
-    setTimeout(() => el.remove(), 180);
-  };
+  const dismiss = () => renderWithMotion(container, () => el.remove());
   if (action) {
     const button = document.createElement("button");
     button.className = "toast-action";
@@ -179,7 +180,7 @@ function toast(message, type = "success", action = null) {
     });
     el.append(button);
   }
-  $("#toast-container").appendChild(el);
+  renderWithMotion(container, () => container.append(el));
   setTimeout(dismiss, action ? 6000 : 3500);
 }
 
@@ -252,6 +253,7 @@ function sessionRequest() {
 function startUsageLoad(tab) {
   const load = { windowMs: state.windowMs };
   state.usageLoads[tab] = load;
+  $("#btn-refresh").classList.add("refreshing");
   const isLatest = () => state.usageLoads[tab] === load;
   return {
     windowMs: load.windowMs,
@@ -345,7 +347,8 @@ function showConfirm(
   { extrasHtml = "", danger = false } = {}
 ) {
   if (confirmResolve) resolveConfirm(false);
-  $("#toast-container").replaceChildren();
+  const toasts = $("#toast-container");
+  renderWithMotion(toasts, () => toasts.replaceChildren());
   return new Promise((resolve) => {
     confirmResolve = resolve;
     const popover = $("#confirm");
@@ -415,6 +418,8 @@ function invalidateSessionRequests() {
   resolveConfirm(false);
 }
 
+const isLoadingUsage = () => Object.values(state.usageLoads).some(Boolean);
+
 function logout() {
   state.sessionActive = false;
   invalidateSessionRequests();
@@ -435,7 +440,7 @@ function logout() {
   $("#accounts-filter").value = "";
   $("#keys-filter").value = "";
   $("#connect-link-label").value = "";
-  $("#login-gate").classList.remove("hidden");
+  $("#login-gate").hidden = false;
   $("#app").classList.remove("visible");
   $("#login-token").value = "";
   $("#login-error").textContent = "";
@@ -573,6 +578,7 @@ export {
   accountUsageForId,
   usageForKey,
   isKeyActive,
+  isLoadingUsage,
   modelsUrlForKey,
   usageMapFromList,
   trimmedOrNull,

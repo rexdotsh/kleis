@@ -2,7 +2,6 @@ import { renderAccounts } from "./app-accounts-render.js";
 import {
   $,
   api,
-  escapeHtml,
   keyById,
   mutation,
   parseCommaSeparatedList,
@@ -25,6 +24,7 @@ import {
   dateInputValue,
   maskKey,
   normalizeUsage,
+  renderListError,
   showLoading,
 } from "./app-render-shared.js";
 import {
@@ -101,9 +101,7 @@ async function loadKeys() {
     }
   } catch (e) {
     if (requestSeq !== state.keysRequestSeq) return;
-    if (!state.keysLoaded)
-      $("#keys-list").innerHTML =
-        `<div class="empty-state"><p class="err">${escapeHtml(e.message)}</p></div>`;
+    if (!state.keysLoaded) renderListError($("#keys-list"), e.message);
     toast(e.message, "error");
   } finally {
     load.finish();
