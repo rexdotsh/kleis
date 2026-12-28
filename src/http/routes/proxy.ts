@@ -19,7 +19,10 @@ import {
   readCodexLiveLimits,
 } from "../../providers/account-tracking/live-limits";
 import { prepareClaudeProxyRequest } from "../../providers/proxies/claude-proxy";
-import { isEventStreamResponse } from "../../providers/proxies/response";
+import {
+  decodeUpstreamResponse,
+  isEventStreamResponse,
+} from "../../providers/proxies/response";
 import {
   isCodexCompressedBodyRejection,
   namespaceCodexKey,
@@ -128,6 +131,7 @@ export const flushProxyFailureLogs = (): Promise<void> =>
 
 type BunFetchRequestInit = RequestInit & {
   timeout?: number | false;
+  decompress?: boolean;
 };
 
 const fetchProxyUpstream = async (input: {
@@ -146,6 +150,7 @@ const fetchProxyUpstream = async (input: {
     headers: input.headers,
     body: input.body,
     timeout: false,
+    decompress: false,
     signal: input.signal,
   };
   if (headerTimeout) {
@@ -153,7 +158,7 @@ const fetchProxyUpstream = async (input: {
   }
 
   try {
-    return await fetch(input.url, requestInit);
+    return decodeUpstreamResponse(await fetch(input.url, requestInit));
   } catch (error) {
     const timeoutError = headerTimeout?.error();
     if (timeoutError && !input.signal.aborted) throw timeoutError;
