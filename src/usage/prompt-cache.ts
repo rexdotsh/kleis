@@ -1,13 +1,10 @@
 import type { Provider } from "../db/schema";
 import {
-  isCodexContinuation,
-  isCodexInstructionItem,
-  readCodexSessionHeader,
-  transformCodexRequestBody,
-} from "../providers/proxies/codex-proxy";
+  readConversationRequest,
+  type ConversationRequest,
+} from "../domain/providers/conversation-request";
 import type { ProxyOperation } from "../providers/proxy-endpoints";
 import { logInfo } from "../utils/log";
-import { isObjectRecord } from "../utils/object";
 import type { TokenUsage } from "./token-usage";
 
 export type PromptCacheMissReason =
@@ -58,28 +55,14 @@ export const CLAUDE_SESSION_HEADERS = [
   "x-session-affinity",
   "x-session-id",
 ] as const;
-// Subagents in OpenCode, Claude Code and Codex send one of these. Claude Code
-// also sends a request class, which is "main" only for main-thread turns.
-// https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
-const SUBAGENT_HEADERS = [
-  "x-opencode-parent-session-id",
-  "x-parent-session-id",
-  "x-claude-code-agent-id",
-  "x-claude-code-parent-agent-id",
-  "x-openai-subagent",
-  "x-codex-parent-thread-id",
-] as const;
-const CLAUDE_CODE_REQUEST_CLASS_HEADER = "x-claude-code-request-class";
 
 export type PromptCacheRequest = {
+  affinity: ConversationRequest;
   conversation: bigint;
   session: bigint;
   provider: Provider;
   apiKeyId: string;
   model: string;
-  // Null when a Codex continuation inherits its instructions upstream.
-  system: bigint | null;
-  tools: bigint;
   ttlMs: number;
   isMain: boolean;
   isClassifiedMain: boolean;
@@ -94,7 +77,8 @@ type ConversationState = {
 };
 
 type SessionState = ConversationState &
-  Pick<PromptCacheRequest, "conversation" | "model" | "system" | "tools">;
+  Pick<PromptCacheRequest, "model"> &
+  Pick<ConversationRequest, "systemHash" | "toolsHash">;
 
 export type PromptCacheTurn = PromptCacheRequest & {
   startedAt: number;
@@ -122,16 +106,6 @@ export type PromptCacheMiss = {
   sessionHash: string;
 };
 
-const hashJson = (value: unknown): bigint =>
-  Bun.hash.wyhash(JSON.stringify(value) ?? "");
-
-const firstItem = (
-  items: unknown,
-  include: (item: unknown) => boolean = () => true
-): unknown => (Array.isArray(items) ? items.find(include) : items);
-
-const isCodexTask = (item: unknown): boolean => !isCodexInstructionItem(item);
-
 // A conversation is one session's turns with the same model, system prompt,
 // tools and first task item, so subagents and side requests in that session
 // keep their own. Codex requests are read as sent upstream.
@@ -145,53 +119,29 @@ export const readPromptCacheRequest = (
     operation?: ProxyOperation;
   }
 ): PromptCacheRequest | null => {
-  const claude = provider === "claude";
-  const session = claude
-    ? CLAUDE_SESSION_HEADERS.map((name) =>
-        input.headers.get(name)?.trim()
-      ).find(Boolean)
-    : readCodexSessionHeader(input.headers);
-  if (!session) {
-    return null;
-  }
-  const body = claude
-    ? input.body
-    : transformCodexRequestBody(input.body, input.operation);
-  if (!isObjectRecord(body)) {
-    return null;
-  }
-
-  const sessionHash = hashJson([input.apiKeyId, provider, session]);
-  const system = claude
-    ? hashJson(body.system)
-    : isCodexContinuation(body)
-      ? null
-      : hashJson(
-          Array.isArray(body.input)
-            ? body.input.filter(isCodexInstructionItem)
-            : null
-        );
-  const tools = hashJson(body.tools);
-  const requestClass = input.headers.get(CLAUDE_CODE_REQUEST_CLASS_HEADER);
+  const affinity = readConversationRequest(provider, input);
+  if (!affinity) return null;
+  const requestClass = input.headers.has("x-claude-code-compaction")
+    ? "compaction"
+    : input.headers.get("x-claude-code-request-class");
   return {
-    conversation: hashJson([
-      `${sessionHash}`,
-      input.model,
-      `${system}`,
-      `${tools}`,
-      claude ? firstItem(body.messages) : firstItem(body.input, isCodexTask),
-    ]),
-    session: sessionHash,
+    affinity,
+    conversation: Bun.hash.wyhash(
+      JSON.stringify([
+        affinity.id,
+        input.model,
+        affinity.systemHash,
+        affinity.toolsHash,
+        affinity.firstItemHash,
+      ])
+    ),
+    session: Bun.hash.wyhash(affinity.id),
     provider,
     apiKeyId: input.apiKeyId,
     model: input.model,
-    system,
-    tools,
-    ttlMs: claude ? CLAUDE_TTL_MS : CODEX_TTL_MS,
+    ttlMs: provider === "claude" ? CLAUDE_TTL_MS : CODEX_TTL_MS,
     isClassifiedMain: requestClass === "main",
-    isMain:
-      (requestClass ?? "main") === "main" &&
-      !SUBAGENT_HEADERS.some((name) => input.headers.has(name)),
+    isMain: (requestClass ?? "main") === "main" && !affinity.isSubagent,
   };
 };
 
@@ -217,12 +167,12 @@ const sessionMissReason = (
     return "account_changed";
   if (previous.model !== turn.model) return "model_changed";
   if (
-    previous.system !== null &&
-    turn.system !== null &&
-    previous.system !== turn.system
+    previous.systemHash !== null &&
+    turn.affinity.systemHash !== null &&
+    previous.systemHash !== turn.affinity.systemHash
   )
     return "system_changed";
-  if (previous.tools !== turn.tools) return "tools_changed";
+  if (previous.toolsHash !== turn.affinity.toolsHash) return "tools_changed";
   return "session_unknown";
 };
 
@@ -282,10 +232,10 @@ export const createPromptCacheTracker = () => {
       } else if (continuesSession) {
         remember(sessions, turn.session, {
           ...state,
-          conversation: turn.conversation,
           model: turn.model,
-          system: turn.system ?? previousSession?.system ?? null,
-          tools: turn.tools,
+          systemHash:
+            turn.affinity.systemHash ?? previousSession?.systemHash ?? null,
+          toolsHash: turn.affinity.toolsHash,
         });
       }
 
