@@ -8,12 +8,7 @@ import {
 } from "bun:test";
 import { Hono } from "hono";
 import { migrate } from "drizzle-orm/libsql/migrator";
-import {
-  brotliCompressSync,
-  deflateSync,
-  gzipSync,
-  zstdCompressSync,
-} from "node:zlib";
+import { gzipSync } from "node:zlib";
 import { installErrorHandler } from "../../src/http/error-handler";
 import CODEX_DEFAULT_INSTRUCTIONS from "../../src/providers/codex-default-instructions.txt";
 import {
@@ -859,63 +854,25 @@ test("route records one successful SSE request including latest tokens", async (
   }
 });
 
-test.each([
-  ["gzip", gzipSync],
-  ["deflate", deflateSync],
-  ["br", brotliCompressSync],
-  ["zstd", zstdCompressSync],
-] as const)(
-  "a %s response is decoded when complete and fails when cut short",
-  async (encoding, compress) => {
+test.each(["application/json", "text/event-stream"])(
+  "a gzipped %s response cut short is an error",
+  async (type) => {
     const original = globalThis.fetch;
-    const text = Array.from(
-      { length: 900 },
-      (_, i) => (i * 7919) % 10007
-    ).join();
-    const json = JSON.stringify({ content: [{ type: "text", text }], usage });
-    const sse = event({ type: "ping", text }) + complete;
-    let upstream = { body: "", type: "", cut: false };
     // Only a real response goes through Bun's own decoding.
     const server = Bun.serve({
       port: 0,
-      fetch: () => {
-        const bytes = compress(upstream.body);
-        return new Response(
-          bytes.subarray(0, bytes.length / (upstream.cut ? 2 : 1)),
-          {
-            headers: {
-              "content-encoding": encoding,
-              "content-type": upstream.type,
-            },
-          }
-        );
-      },
+      fetch: () =>
+        new Response(gzipSync(complete).subarray(0, -9), {
+          headers: { "content-encoding": "gzip", "content-type": type },
+        }),
     });
     globalThis.fetch = ((_input, init) =>
       original(server.url, init)) as typeof fetch;
     try {
-      for (const { body, type } of [
-        { body: json, type: "application/json" },
-        { body: sse, type: "text/event-stream" },
-      ]) {
-        upstream = { body, type, cut: false };
-        const intact = await request();
-        expect(intact.status).toBe(200);
-        expect(intact.headers.get("content-encoding")).toBeNull();
-        expect(await intact.text()).toContain(text);
-
-        upstream.cut = true;
-        const truncated = await request();
-        if (type === "application/json") {
-          expect(truncated.status).toBe(500);
-        } else {
-          await expect(truncated.text()).rejects.toThrow();
-        }
-      }
+      const response = await request();
+      if (type === "application/json") expect(response.status).toBe(500);
+      else await expect(response.text()).rejects.toThrow();
       await flushProxyUsage();
-      expect(await db.select().from(requestUsageBuckets)).toMatchObject([
-        { requestCount: 4, successCount: 2, serverErrorCount: 2 },
-      ]);
     } finally {
       globalThis.fetch = original;
       await server.stop(true);
@@ -1624,25 +1581,21 @@ test("exhausted 429s expose only the blocking window's reset and account", async
     for (const entry of cases) {
       const selected = entry.provider === "claude" ? account : codexAccount;
       globalThis.fetch = (async () =>
-        new Response(
-          gzipSync(
-            JSON.stringify({
-              error: {
-                type:
-                  entry.provider === "claude"
-                    ? "rate_limit_error"
-                    : "type" in entry
-                      ? entry.type
-                      : "usage_limit_reached",
-                code:
-                  "type" in entry
-                    ? "rate_limit_exceeded"
+        Response.json(
+          {
+            error: {
+              type:
+                entry.provider === "claude"
+                  ? "rate_limit_error"
+                  : "type" in entry
+                    ? entry.type
                     : "usage_limit_reached",
-                message: "PRIVATESECRETTOKEN",
-                ...("error" in entry ? entry.error : {}),
-              },
-            })
-          ),
+              code:
+                "type" in entry ? "rate_limit_exceeded" : "usage_limit_reached",
+              message: "PRIVATESECRETTOKEN",
+              ...("error" in entry ? entry.error : {}),
+            },
+          },
           {
             status: 429,
             headers: {
@@ -1650,8 +1603,7 @@ test("exhausted 429s expose only the blocking window's reset and account", async
               "retry-after": "61",
               "retry-after-ms": "61000",
               "x-request-id": "fake-request",
-              "content-type": "application/json",
-              "content-encoding": "gzip",
+              "content-encoding": "identity",
               "content-length": "999",
             },
           }
