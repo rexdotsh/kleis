@@ -11,8 +11,72 @@ const prepare = (bodyJson: unknown) =>
     metadata: null,
   });
 
+const addition = (definition: object) => ({
+  type: "tool_addition",
+  tool: { type: "tool_definition", definition },
+});
+
+const reference = (type: "tool_addition" | "tool_removal", name: string) => ({
+  type,
+  tool: { type: "tool_reference", name },
+});
+
+test("pi's inline references and redefinitions use the initial tool's name", () => {
+  const initial = { name: "read", input_schema: { type: "object" } };
+  const text = { type: "text", text: "use read" };
+  const update = (name: string) => ({
+    role: "system",
+    content: [
+      text,
+      reference("tool_removal", name),
+      reference("tool_addition", name),
+      addition({ ...initial, name, description: "read a file" }),
+    ],
+  });
+  const request = prepare({
+    system: [text],
+    tools: [initial],
+    messages: [update("read")],
+  });
+  expect(JSON.parse(request.bodyText)).toMatchObject({
+    system: expect.arrayContaining([text]),
+    tools: [{ ...initial, name: "mcp_Read" }],
+    messages: [update("mcp_Read")],
+  });
+});
+
+test("a fixed-name definition applies only from its position until redefinition", () => {
+  const call = (name: string) => ({ type: "tool_use", name, input: {} });
+  const fixed = addition({ type: "bash_20250124", name: "bash" });
+  const custom = (name: string) =>
+    addition({ name, input_schema: { type: "object" } });
+  const mcp = {
+    type: "tool_removal",
+    tool: { type: "mcp_tool_reference", server_name: "local", name: "bash" },
+  };
+  const request = prepare({
+    messages: [
+      { role: "assistant", content: [call("bash")] },
+      { role: "system", content: [fixed] },
+      { role: "assistant", content: [call("bash")] },
+      {
+        role: "system",
+        content: [reference("tool_removal", "bash"), custom("bash"), mcp],
+      },
+    ],
+  });
+  expect(JSON.parse(request.bodyText)).toMatchObject({
+    messages: [
+      { content: [call("mcp_Bash")] },
+      { content: [fixed] },
+      { content: [call("bash")] },
+      { content: [reference("tool_removal", "bash"), custom("mcp_Bash"), mcp] },
+    ],
+  });
+});
+
 test("case, prefix and length collisions stay distinct and round-trip through JSON and SSE", async () => {
-  const names = [
+  const initialNames = [
     "shell",
     "Shell",
     "mcp_Shell",
@@ -20,14 +84,22 @@ test("case, prefix and length collisions stay distinct and round-trip through JS
     "a".repeat(59),
     "a".repeat(60),
     "a".repeat(70),
-    `${"a".repeat(70)}b`,
   ];
+  const lateName = `${"a".repeat(70)}b`;
+  const names = [...initialNames, lateName];
+  const tool = (name: string) => ({ name, input_schema: { type: "object" } });
   const request = prepare({
-    tools: names.map((name) => ({ name, input_schema: { type: "object" } })),
+    tools: initialNames.map(tool),
+    messages: [{ role: "system", content: [addition(tool(lateName))] }],
   });
-  const upstream = (
-    JSON.parse(request.bodyText) as { tools: { name: string }[] }
-  ).tools.map((tool) => tool.name);
+  const body = JSON.parse(request.bodyText) as {
+    tools: { name: string }[];
+    messages: [{ content: [{ tool: { definition: { name: string } } }] }];
+  };
+  const upstream = [
+    ...body.tools.map((tool) => tool.name),
+    body.messages[0].content[0].tool.definition.name,
+  ];
   expect(new Set(upstream).size).toBe(names.length);
   expect(upstream.every((name) => name.length <= 64)).toBe(true);
   const content = upstream.map((name) => ({
