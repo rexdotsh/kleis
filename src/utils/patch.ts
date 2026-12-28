@@ -12,7 +12,5 @@ export const normalizeEditableText = (
   return value.length > 0 ? value : null;
 };
 
-export const resolvePatchedValue = <T>(
-  current: T,
-  patched: T | undefined
-): T => (patched === undefined ? current : patched);
+export const resolvePatchedValue = <T>(current: T, patched: T | undefined): T =>
+  patched === undefined ? current : patched;
