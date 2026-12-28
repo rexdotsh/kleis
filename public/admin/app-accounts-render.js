@@ -9,6 +9,7 @@ import {
   mutationAttributes,
   state,
   syncMutationControls,
+  shownWindow,
 } from "./app-core.js";
 import {
   CODEX_PLAN_LABELS,
@@ -51,6 +52,7 @@ import {
   usageFact,
   usageWindowLabel,
 } from "./app-render-shared.js";
+import { keysUsing } from "./app-routes.js";
 import {
   dailyTokensBodyHtml,
   hasDailyTokens,
@@ -136,8 +138,17 @@ function accountRowHtml(account, serving, grouped = false) {
   let dot = "off";
   if (serving)
     dot = issues[0]?.severity || (account.isPrimary ? "primary" : "");
-  const tokenNote = needsReauthorization(account)
-    ? "Needs reauthorization"
+  const deadline = reauthorizeDeadline(account);
+  let renewal = null;
+  if (needsReauthorization(account)) renewal = ["err", "Reauthorize"];
+  else if (deadline)
+    renewal = ["warn", `Reauthorize by ${shortDate(deadline)}`];
+  const renewHtml = renewal
+    ? `<button class="link small ${renewal[0]}" type="button" data-action="reauthorize-account" data-account-id="${account.id}">${escapeHtml(renewal[1])}</button>`
+    : "";
+  const keyCount = keysUsing(account.id).length;
+  const keysHtml = keyCount
+    ? `<button class="link small" type="button" data-action="show-keys" data-account-id="${account.id}" title="Show the keys that route here">${keyCount} key${keyCount === 1 ? "" : "s"}</button>`
     : "";
   const windows = rowWindows(account);
   const reset = decidingWindow(account);
@@ -152,16 +163,17 @@ function accountRowHtml(account, serving, grouped = false) {
       `<span class="${resetSeverity}">${escapeHtml(reset.label)} resets ${escapeHtml(countdown)}</span>`,
   ].filter(Boolean);
   const phoneParts = [
-    tokenNote && `<span class="err">${tokenNote}</span>`,
+    renewHtml,
     updating && UPDATING_HTML,
     updating
       ? `<span class="stale">${limitParts.join(" \u00b7 ")}</span>`
       : limitParts.join(" \u00b7 "),
+    keysHtml,
   ].filter(Boolean);
   const cursor = state.cursorAccountId === account.id ? " cursor" : "";
 
   return `<div class="row t-acc${open ? " open" : ""}${serving ? "" : " dim"}${cursor}" data-account-id="${account.id}" data-flip="account:${account.id}" tabindex="0" role="button" aria-expanded="${open}">
-    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${account.isPrimary ? '<span class="tag tag-primary">Primary</span>' : ""}${isFreeTierAccount(account) ? `<span class="tag">${grouped ? escapeHtml(providerName(account.provider)) : "Free"}</span>` : ""}${account.enabled === false ? '<span class="tag">Disabled</span>' : ""}${serving ? resetTagHtml(account) : ""}${wait?.timedOut ? UNCONFIRMED_TAG : ""}${tokenNote ? `<span class="token-note err small d">${tokenNote}</span>` : ""}</span>
+    <span class="name"><span class="dot ${dot}"></span><span class="ellipsis">${escapeHtml(name)}</span>${account.isPrimary ? '<span class="tag tag-primary">Primary</span>' : ""}${isFreeTierAccount(account) ? `<span class="tag">${grouped ? escapeHtml(providerName(account.provider)) : "Free"}</span>` : ""}${account.enabled === false ? '<span class="tag">Disabled</span>' : ""}${serving ? resetTagHtml(account) : ""}${wait?.timedOut ? UNCONFIRMED_TAG : ""}<span class="row-links d">${renewHtml}${keysHtml}</span></span>
     <span class="meters d${updating ? " stale" : ""}">${limitMetersHtml(account, windows)}</span>
     ${updating ? `<span class="num d reset muted">${UPDATING_HTML}</span>` : `<span class="num d reset ${resetSeverity || "muted"}">${reset ? `<small>${escapeHtml(reset.label)}</small> ` : ""}${escapeHtml(countdown)}</span>`}
     <span class="num">${requestsCellHtml(usage)}</span>
@@ -416,7 +428,7 @@ function accountDetailHtml(account) {
       ...limitFacts(account),
       tokenFact(account),
       reauthLinkFact(account),
-      usageFact(accountUsageForId(account.id), state.accountUsageWindowMs),
+      usageFact(accountUsageForId(account.id), shownWindow("accounts")),
       tokensFact(accountUsageForId(account.id)),
       accountFact(account),
     ].join("")}</div>
@@ -452,7 +464,7 @@ function groupHtml(provider, status, count) {
   const name = providerName(provider);
   return `<div class="group t-acc" data-flip="group:${provider}">
     <span class="group-name"><span class="cap">${escapeHtml(name)}</span><span class="muted small">${count}</span><button class="switch" type="button" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(name)} enabled" title="${enabled ? "Enabled" : "Disabled"}" data-action="toggle-provider" data-provider="${provider}" data-enabled="${enabled ? "false" : "true"}" ${mutationAttributes("toggle-provider", provider)}></button>${enabled ? "" : '<span class="tag">Disabled</span>'}</span>
-    ${accountColumnsHtml(`Requests ${escapeHtml(usageWindowLabel(state.accountUsageWindowMs))}`)}
+    ${accountColumnsHtml(`Requests ${escapeHtml(usageWindowLabel(shownWindow("accounts")))}`)}
   </div>`;
 }
 
@@ -497,7 +509,6 @@ function freeTierGroupHtml(accounts, statuses) {
 
 function renderAccounts() {
   renderAttention();
-  renderReauthorizeList();
   renderConnectLinks();
   const { accounts } = state;
   const filter = state.accountFilter.trim().toLowerCase();
@@ -512,7 +523,7 @@ function renderAccounts() {
 
   if (!accounts.length) {
     $("#accounts-list").innerHTML =
-      '<div class="empty-state"><p>No accounts connected yet.</p><button class="btn btn-primary btn-sm" type="button" data-action="go-connect">Connect an account</button></div>';
+      '<div class="empty-state"><p>No accounts connected yet.</p><button class="btn btn-primary btn-sm" type="button" data-action="add-account">Add an account</button></div>';
     return;
   }
   if (!matches.length) {
@@ -600,57 +611,6 @@ function accountMenuItems(account) {
       danger: true,
     },
   ];
-}
-
-function reauthorizeReason(account) {
-  const status = account.quota?.errorStatus;
-  if (tokenStatus(account.expiresAt).class === "expired") {
-    return `expired ${relativeTime(account.expiresAt)}`;
-  }
-  if (account.lastRefreshStatus && account.lastRefreshStatus !== "success") {
-    return account.provider === "claude" ? "rejected" : "refresh failed";
-  }
-  if (status === 401 || status === 403) return `rejected (${status})`;
-  const deadline = reauthorizeDeadline(account);
-  if (deadline) return `ends ${shortDate(deadline)}`;
-  return "no expiry recorded";
-}
-
-function renderReauthorizeList() {
-  const el = $("#reauthorize-list");
-  if (!el) return;
-  const accounts = state.accounts.filter(
-    (account) =>
-      (account.provider === "codex" || account.provider === "claude") &&
-      isAccountVisible(account, {
-        showFreeTier: state.showFreeTier,
-        usage: accountUsageForId(account.id),
-      })
-  );
-  if (!accounts.length) {
-    el.innerHTML = '<p class="muted list-note">No accounts to reauthorize.</p>';
-    return;
-  }
-  const due = (account) =>
-    needsReauthorization(account) || Boolean(reauthorizeDeadline(account));
-  const flagged = accounts.filter(due);
-  const others = accounts.filter((account) => !due(account));
-  const shown = state.showAllReauthorize ? [...flagged, ...others] : flagged;
-  const rows = shown.map((account) => {
-    const reason = flagged.includes(account)
-      ? reauthorizeReason(account)
-      : providerName(account.provider);
-    let severity = "";
-    if (needsReauthorization(account)) severity = "err";
-    else if (flagged.includes(account)) severity = "warn";
-    return `<button class="row reauth" type="button" aria-label="Reauthorize ${escapeHtml(accountName(account))}" data-action="reauthorize-account" data-account-id="${account.id}" ${mutationAttributes("reauthorize-account", account.id)}><span class="name"><span class="dot ${severity}"></span><span class="ellipsis">${escapeHtml(accountName(account))}</span></span><span class="small ${severity || "muted"}">${escapeHtml(reason)}</span>${icon("chev")}</button>`;
-  });
-  if (others.length) {
-    rows.push(
-      `<button class="row reauth" type="button" data-action="toggle-reauthorize-all"><span class="muted">${state.showAllReauthorize ? "Show fewer" : `${others.length} other account${others.length === 1 ? "" : "s"}`}</span><span></span>${icon("chev")}</button>`
-    );
-  }
-  el.innerHTML = rows.join("");
 }
 
 export { renderAccounts, renderConnectLinks, accountMenuItems };

@@ -14,8 +14,6 @@ import {
   $,
   $$,
   accountById,
-  cancelOAuthFlow,
-  clearReauthorization,
   copyToClipboard,
   escapeHtml,
   keyById,
@@ -24,13 +22,10 @@ import {
   runAction,
   setConfirmAnchor,
   state,
-  syncConnectControls,
-  updateOAuthProviderUI,
 } from "./app-core.js";
 import {
   LISTS,
   TABS,
-  WINDOW_CONTROLS,
   WINDOWS,
   accountActions,
   activeTab,
@@ -42,7 +37,11 @@ import {
   runRowShortcut,
   showAccount,
   showKey,
+  readLocation,
+  setWindow,
   stepWindow,
+  switchToTab,
+  syncWindowButtons,
   toggleAccount,
   toggleKey,
   toggleShortcuts,
@@ -57,9 +56,9 @@ import {
 } from "./app-keys-render.js";
 import {
   handleLogin,
-  reauthorizeAccount,
+  renderAddAccount,
   restoreSession,
-  startOAuth,
+  setSignIn,
 } from "./app-oauth.js";
 import {
   actionMutationAttributes,
@@ -69,7 +68,6 @@ import {
   hideDailyTokensTip,
   loadDashboard,
   showDailyTokensTip,
-  switchToTab,
 } from "./app-usage.js";
 import { renderDashboard } from "./app-usage-render.js";
 import { initPwa } from "./app-pwa.js";
@@ -226,10 +224,7 @@ $("#accounts-list").addEventListener("click", (event) => {
     const { action, accountId, provider, enabled } = button.dataset;
     if (action === "toggle-provider")
       runAction(toggleProvider(provider, enabled === "true"));
-    else if (action === "go-connect") {
-      clearReauthorization();
-      switchToTab("oauth");
-    } else runAction(accountActions[action]?.(accountId, button));
+    else runAction(accountActions[action]?.(accountId, button));
     return;
   }
   const linkedKey = event.target.closest(".usage-slot .row[data-key-id]");
@@ -397,17 +392,6 @@ $("#opencode-setup").addEventListener("click", (event) => {
     runAction(copyToClipboard(setupSnippet(key), button, "Commands copied"));
 });
 
-$("#reauthorize-list").addEventListener("click", (event) => {
-  const button = event.target.closest("button[data-action]");
-  if (!button) return;
-  if (button.dataset.action === "toggle-reauthorize-all") {
-    state.showAllReauthorize = !state.showAllReauthorize;
-    renderAccounts();
-  } else {
-    runAction(reauthorizeAccount(button.dataset.accountId));
-  }
-});
-
 $("#connect-link-form").addEventListener("submit", (event) => {
   event.preventDefault();
   runAction(createConnectLink());
@@ -460,55 +444,26 @@ $("#app").addEventListener("logout", () => {
   $("#menu").replaceChildren();
   delete $("#menu").dataset.title;
   renderOpenCodeSetup();
+  renderAddAccount();
 });
-$("#btn-refresh-accounts").addEventListener("click", () =>
-  runAction(loadAccounts())
-);
-$("#btn-refresh-keys").addEventListener("click", () => runAction(loadKeys()));
-$("#btn-refresh-dash").addEventListener("click", () =>
-  runAction(loadDashboard())
-);
+const refreshTab = () =>
+  ({ usage: loadDashboard, accounts: loadAccounts, keys: loadKeys })[
+    activeTab()
+  ]();
+$("#btn-refresh").addEventListener("click", () => runAction(refreshTab()));
 $("#btn-create-key").addEventListener("click", startCreateKey);
-$("#btn-oauth-start").addEventListener("click", () => runAction(startOAuth()));
 $("#btn-import-account").addEventListener("click", () =>
   runAction(importAccount())
 );
 
-for (const control of Object.values(WINDOW_CONTROLS)) {
-  $(control.selector).innerHTML = WINDOWS.map(
-    (windowMs) =>
-      `<button class="dash-window-btn${windowMs === state[control.field] ? " active" : ""}" data-window="${windowMs}" type="button">${usageWindowLabel(windowMs)}</button>`
-  ).join("");
-  $(control.selector).addEventListener("click", (event) => {
-    const button = event.target.closest(".dash-window-btn");
-    const windowMs = Number(button?.dataset.window);
-    if (!windowMs || windowMs === state[control.field]) return;
-    state[control.field] = windowMs;
-    control.sync();
-    runAction(control.load());
-  });
-}
-
-for (const group of $$(".seg[data-select]")) {
-  group.addEventListener("click", (event) => {
-    const option = event.target.closest("button[data-value]");
-    const select = $(`#${group.dataset.select}`);
-    if (!option || select.disabled || select.value === option.dataset.value) {
-      return;
-    }
-    select.value = option.dataset.value;
-    select.dispatchEvent(new Event("change"));
-    syncConnectControls();
-  });
-}
-
-$("#oauth-provider").addEventListener("change", updateOAuthProviderUI);
-$("#btn-oauth-clear-target").addEventListener("click", () => {
-  if (state.activeOAuth) return;
-  if ($("#btn-oauth-start").disabled) cancelOAuthFlow();
-  clearReauthorization();
+$("#window-selector").innerHTML = WINDOWS.map(
+  (windowMs) =>
+    `<button data-window="${windowMs}" type="button">${usageWindowLabel(windowMs)}</button>`
+).join("");
+$("#window-selector").addEventListener("click", (event) => {
+  const windowMs = Number(event.target.closest("button")?.dataset.window);
+  if (windowMs && windowMs !== state.windowMs) setWindow(windowMs);
 });
-updateOAuthProviderUI();
 
 for (const tab of $$(".tab")) {
   tab.id = `tab-${tab.dataset.tab}`;
@@ -572,21 +527,21 @@ document.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("hashchange", () => {
-  const tab = location.hash.slice(1);
-  if (!(state.sessionActive && TABS.includes(tab)) || tab === activeTab()) {
-    return;
+  if (!state.sessionActive) return;
+  const { tab, windowMs, adding } = readLocation();
+  if (tab !== activeTab()) {
+    closeMenu();
+    resolveConfirm(false);
   }
-  closeMenu();
-  resolveConfirm(false);
+  state.windowMs = windowMs;
+  syncWindowButtons();
   switchToTab(tab);
+  if (adding) setSignIn({});
 });
 
 initPwa({
   closeMenu: () => closeMenu({ restoreFocus: true }),
-  refresh: () =>
-    ({ usage: loadDashboard, accounts: loadAccounts, keys: loadKeys })[
-      activeTab()
-    ]?.(),
+  refresh: refreshTab,
 });
 
 runAction(restoreSession());
@@ -603,13 +558,13 @@ function handleShortcut(event) {
     toggleShortcuts();
     return true;
   }
-  if (/^[1-4]$/.test(key)) {
+  if (/^[1-3]$/.test(key)) {
     closeMenu();
     switchToTab(TABS[Number(key) - 1]);
     return true;
   }
   if (key === "[" || key === "]") {
-    stepWindow(tab, key === "]" ? 1 : -1);
+    stepWindow(key === "]" ? 1 : -1);
     return true;
   }
   if (tab !== "accounts" && tab !== "keys") return false;
@@ -619,7 +574,7 @@ function handleShortcut(event) {
   }
   if (key === "n") {
     if (tab === "keys") startCreateKey();
-    else switchToTab("oauth");
+    else setSignIn({});
     return true;
   }
   if (key === "j" || key === "ArrowDown") {

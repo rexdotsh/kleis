@@ -8,8 +8,8 @@ import {
   mutation,
   parseOptionalJsonObject,
   runAction,
+  startUsageLoad,
   state,
-  syncAccountWindowButtons,
   toast,
   trimmedOrNull,
   usageMapFromList,
@@ -32,7 +32,6 @@ import {
   pruneUsageDetails,
   renderOverviewWhenReady,
   requestUsageDetail,
-  switchToTab,
 } from "./app-usage.js";
 
 const RESET_CONFIRM_RELOAD_MS = 6000;
@@ -69,13 +68,14 @@ function awaitLimitsAfterReset(accountId, respondedAt) {
 
 async function loadAccounts() {
   const requestSeq = ++state.accountsRequestSeq;
+  const load = startUsageLoad("accounts");
   invalidateUsageDetails("account");
   invalidateUsageDetails("daily");
   if (!state.accounts.length) showLoading("accounts-list");
   try {
     const [accountsResult, usageResult] = await Promise.allSettled([
       api("/admin/accounts"),
-      api(`/admin/accounts/usage?windowMs=${state.accountUsageWindowMs}`),
+      api(`/admin/accounts/usage?windowMs=${load.windowMs}`),
     ]);
 
     if (accountsResult.status !== "fulfilled") {
@@ -111,22 +111,20 @@ async function loadAccounts() {
     pruneUsageDetails("daily", state.accountsById);
     state.providerStatuses = accountsResult.value.providers || [];
 
-    if (usageResult.status === "fulfilled") {
-      if (typeof usageResult.value.windowMs === "number") {
-        state.accountUsageWindowMs = usageResult.value.windowMs;
+    if (load.isCurrent()) {
+      if (usageResult.status === "fulfilled") {
+        state.accountUsageById = usageMapFromList(
+          usageResult.value.usage,
+          "providerAccountId"
+        );
+        load.markLoaded();
+      } else {
+        toast(
+          usageResult.reason?.message || "Failed to load account usage",
+          "error"
+        );
       }
-      state.accountUsageById = usageMapFromList(
-        usageResult.value.usage,
-        "providerAccountId"
-      );
-    } else {
-      toast(
-        usageResult.reason?.message || "Failed to load account usage",
-        "error"
-      );
     }
-
-    syncAccountWindowButtons();
 
     renderAccounts();
     if (state.keysLoaded) {
@@ -142,6 +140,8 @@ async function loadAccounts() {
     toast(e.message, "error");
     state.accountsLoaded = true;
     renderOverviewWhenReady();
+  } finally {
+    load.finish();
   }
 }
 
@@ -192,33 +192,35 @@ async function loadMissingQuotas(requestSeq, missingQuotas) {
 }
 
 async function loadAccountUsage() {
-  const requestSeq = ++state.accountUsageRequestSeq;
+  const load = startUsageLoad("accounts");
   try {
-    const usage = await api(
-      `/admin/accounts/usage?windowMs=${state.accountUsageWindowMs}`
-    );
-    if (requestSeq !== state.accountUsageRequestSeq) return;
-    if (typeof usage.windowMs === "number") {
-      state.accountUsageWindowMs = usage.windowMs;
-      syncAccountWindowButtons();
-    }
+    const usage = await api(`/admin/accounts/usage?windowMs=${load.windowMs}`);
+    if (!load.isCurrent()) return;
     const byId = usageMapFromList(usage.usage, "providerAccountId");
     const expanded = state.expandedAccountId;
     if (expanded && normalizeUsage(byId.get(expanded)).requestCount > 0)
-      await requestUsageDetail("account", expanded, { notify: false });
-    if (requestSeq !== state.accountUsageRequestSeq) return;
+      await requestUsageDetail("account", expanded, {
+        notify: false,
+        windowMs: load.windowMs,
+      });
+    if (!load.isCurrent()) return;
     state.accountUsageById = byId;
+    load.markLoaded();
     renderAccounts();
   } catch (e) {
-    if (requestSeq !== state.accountUsageRequestSeq) return;
-    toast(e.message, "error");
+    if (load.isCurrent()) toast(e.message, "error");
+  } finally {
+    load.finish();
   }
 }
 
-const markPrimary = (provider, id) => {
+// Keys without a pin follow the primary, so both lists change.
+const showPrimary = (provider, id) => {
   for (const account of state.accounts) {
     if (account.provider === provider) account.isPrimary = account.id === id;
   }
+  renderAccounts();
+  if (state.keysLoaded) renderKeys();
 };
 
 // Switches at once and rolls back if the server refuses; the toast offers
@@ -231,8 +233,7 @@ async function setPrimaryAction(request, id, { isUndo = false } = {}) {
       candidate.provider === account.provider && candidate.isPrimary
   );
   const name = account.label || account.accountId || id;
-  markPrimary(account.provider, id);
-  renderAccounts();
+  showPrimary(account.provider, id);
   document
     .querySelector(`#accounts-list [data-account-id="${id}"] .dot.primary`)
     ?.classList.add("pop");
@@ -250,8 +251,7 @@ async function setPrimaryAction(request, id, { isUndo = false } = {}) {
     );
   } catch (e) {
     if (!request.isCurrent()) return;
-    markPrimary(account.provider, previous?.id ?? null);
-    renderAccounts();
+    showPrimary(account.provider, previous?.id ?? null);
     toast(e.message, "error");
   }
 }
@@ -354,7 +354,7 @@ async function createConnectLinkAction(request) {
   const data = await request("/admin/accounts/connect-links", {
     method: "POST",
     body: JSON.stringify({
-      provider: $("#connect-link-provider").value,
+      provider: state.signIn.provider,
       label: input.value.trim(),
     }),
   });
@@ -471,7 +471,7 @@ async function saveAccountEditsAction(request) {
 }
 
 async function importAccountAction(request) {
-  const provider = $("#import-provider").value;
+  const { provider } = state.signIn;
   const accessToken = $("#import-access-token").value.trim();
   const refreshToken = $("#import-refresh-token").value.trim();
   const expiresAtRaw = $("#import-expires-at").value.trim();
@@ -522,7 +522,6 @@ async function importAccountAction(request) {
   });
   toast("Account imported");
   clearImportFields();
-  switchToTab("accounts");
   await loadAccounts();
 }
 

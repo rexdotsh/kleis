@@ -231,17 +231,6 @@
           <path d="M2.75 14c.6-2.9 2.7-4.5 5.25-4.5s4.65 1.6 5.25 4.5" />
         </g>
       </symbol>
-      <symbol id="i-plus" viewBox="0 0 16 16">
-        <g
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.25"
-          stroke-linecap="round"
-        >
-          <circle cx="8" cy="8" r="6.25" />
-          <path d="M8 5.25v5.5M5.25 8h5.5" />
-        </g>
-      </symbol>
     </svg>
 
     <div id="ptr" class="ptr" aria-hidden="true">
@@ -282,91 +271,45 @@
               </svg>
               <span>Keys</span>
             </button>
-            <button class="tab" data-tab="oauth" type="button">
-              <svg class="tab-icon" width="24" height="24" aria-hidden="true">
-                <use href="#i-plus"></use>
-              </svg>
-              <span>Connect</span>
-            </button>
           </nav>
           <div class="top-right">
-            <div class="top-ctl" data-for="usage">
-              <div
-                class="seg"
-                id="dash-window-selector"
-                role="group"
-                aria-label="Usage window"
-              ></div>
-              <button
-                id="btn-refresh-dash"
-                class="icon-btn"
-                type="button"
-                aria-label="Refresh"
-                title="Refresh"
-              >
-                <svg width="16" height="16" aria-hidden="true">
-                  <use href="#i-refresh"></use>
-                </svg>
-              </button>
-            </div>
-            <div class="top-ctl" data-for="accounts" hidden>
-              <label class="filter">
-                <input
-                  id="accounts-filter"
-                  type="search"
-                  placeholder="Filter accounts"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <span class="kbd" aria-hidden="true">/</span>
-              </label>
-              <div
-                class="seg"
-                id="accounts-window-selector"
-                role="group"
-                aria-label="Usage window"
-              ></div>
-              <button
-                id="btn-refresh-accounts"
-                class="icon-btn"
-                type="button"
-                aria-label="Refresh"
-                title="Refresh"
-              >
-                <svg width="16" height="16" aria-hidden="true">
-                  <use href="#i-refresh"></use>
-                </svg>
-              </button>
-            </div>
-            <div class="top-ctl" data-for="keys" hidden>
-              <label class="filter">
-                <input
-                  id="keys-filter"
-                  type="search"
-                  placeholder="Filter keys"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <span class="kbd" aria-hidden="true">/</span>
-              </label>
-              <div
-                class="seg"
-                id="keys-window-selector"
-                role="group"
-                aria-label="Usage window"
-              ></div>
-              <button
-                id="btn-refresh-keys"
-                class="icon-btn"
-                type="button"
-                aria-label="Refresh"
-                title="Refresh"
-              >
-                <svg width="16" height="16" aria-hidden="true">
-                  <use href="#i-refresh"></use>
-                </svg>
-              </button>
-            </div>
+            <label class="filter" data-for="accounts" hidden>
+              <input
+                id="accounts-filter"
+                type="search"
+                placeholder="Filter accounts"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <span class="kbd" aria-hidden="true">/</span>
+            </label>
+            <label class="filter" data-for="keys" hidden>
+              <input
+                id="keys-filter"
+                type="search"
+                placeholder="Key or account"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <span class="kbd" aria-hidden="true">/</span>
+            </label>
+            <div
+              class="seg"
+              id="window-selector"
+              role="group"
+              aria-label="Usage window"
+            ></div>
+            <button
+              id="btn-refresh"
+              class="icon-btn"
+              type="button"
+              aria-label="Refresh"
+              title="Refresh"
+            >
+              <svg width="16" height="16" aria-hidden="true">
+                <use href="#i-refresh"></use>
+              </svg>
+            </button>
           </div>
           <button
             id="btn-shortcuts"
@@ -400,7 +343,164 @@
           <div class="sh">
             <h2>Accounts</h2>
             <span id="accounts-count" class="muted"></span>
+            <div class="right">
+              <button
+                id="btn-add-account"
+                class="btn btn-primary"
+                type="button"
+                aria-expanded="false"
+                aria-controls="add-account"
+              >
+                Add account
+                <span class="kbd" aria-hidden="true">N</span>
+              </button>
+            </div>
           </div>
+          <section
+            id="add-account"
+            class="setup"
+            aria-labelledby="add-account-title"
+            hidden
+          >
+            <div class="setup-head">
+              <span id="add-account-title" class="setup-title"></span>
+              <div
+                id="add-account-provider"
+                class="seg"
+                role="radiogroup"
+                aria-label="Provider"
+              ></div>
+              <div class="right">
+                <button id="btn-close-add" class="link small" type="button">
+                  Close
+                </button>
+              </div>
+            </div>
+            <div class="add-account">
+              <form id="sign-in"></form>
+              <div data-new-account>
+                <div class="setup-title">Or send a link</div>
+                <p class="setup-note">
+                  Let someone add their own account, without admin access.
+                </p>
+                <form id="connect-link-form" class="field">
+                  <label class="field-label" for="connect-link-label">
+                    Label, shown on the link's page
+                  </label>
+                  <div class="connect-link-create">
+                    <input
+                      id="connect-link-label"
+                      class="field-input"
+                      type="text"
+                      maxlength="160"
+                      placeholder="sam"
+                      autocomplete="off"
+                      spellcheck="false"
+                      required
+                    />
+                    <button
+                      class="btn"
+                      type="submit"
+                      data-mutation="create-connect-link"
+                    >
+                      Create link
+                    </button>
+                  </div>
+                </form>
+                <div id="connect-links-list"></div>
+              </div>
+            </div>
+            <details class="collapsible" data-new-account>
+              <summary>Import tokens manually</summary>
+              <div class="collapsible-body">
+                <div class="field">
+                  <label class="field-label" for="import-access-token">
+                    Access token
+                  </label>
+                  <input
+                    id="import-access-token"
+                    class="field-input"
+                    type="text"
+                    placeholder="access token"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div id="import-refresh-field" class="field">
+                  <label class="field-label" for="import-refresh-token">
+                    Refresh token
+                  </label>
+                  <input
+                    id="import-refresh-token"
+                    class="field-input"
+                    type="text"
+                    placeholder="refresh token"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="import-expires-at">
+                    Expires at (unix seconds or ms)
+                  </label>
+                  <input
+                    id="import-expires-at"
+                    class="field-input"
+                    type="number"
+                    placeholder="1767225600000"
+                  />
+                  <div class="field-hint">
+                    Required for Claude; a token from
+                    <code>claude setup-token</code> lasts a year from when it
+                    was made. Codex defaults to one hour from now.
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="import-account-id">
+                    Account ID (optional)
+                  </label>
+                  <input
+                    id="import-account-id"
+                    class="field-input"
+                    type="text"
+                    placeholder="provider-specific account id"
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="import-label">
+                    Label (optional)
+                  </label>
+                  <input
+                    id="import-label"
+                    class="field-input"
+                    type="text"
+                    placeholder="my-main-account"
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="import-metadata">
+                    Metadata (JSON, optional)
+                  </label>
+                  <textarea
+                    id="import-metadata"
+                    class="field-input"
+                    placeholder='{"chatgptAccountId":"org_123"}'
+                  ></textarea>
+                  <div class="field-hint">
+                    Optional provider metadata. Leave empty for defaults.
+                  </div>
+                </div>
+                <button
+                  id="btn-import-account"
+                  data-mutation="import-account"
+                  class="btn btn-primary"
+                  type="button"
+                >
+                  Import account
+                </button>
+              </div>
+            </details>
+          </section>
           <div id="accounts-list" class="list"></div>
         </section>
 
@@ -427,278 +527,6 @@
           <div id="opencode-setup" hidden></div>
           <div id="keys-list" class="list"></div>
         </section>
-
-        <section id="panel-oauth" class="tab-panel">
-          <div class="connect">
-            <div class="connect-main">
-              <div class="sh"><h2>Connect an account</h2></div>
-              <p class="muted">
-                Sign in once. Kleis keeps the token and routes requests through
-                it.
-              </p>
-              <div
-                id="oauth-reauthorize-target"
-                class="oauth-target"
-                style="display:none"
-              >
-                <span id="oauth-reauthorize-label"></span>
-                <button
-                  id="btn-oauth-clear-target"
-                  class="btn btn-ghost btn-sm"
-                  type="button"
-                >
-                  Cancel
-                </button>
-              </div>
-              <div class="field">
-                <span class="field-label" id="oauth-provider-label"
-                  >Provider</span
-                >
-                <div
-                  class="seg seg-full"
-                  role="radiogroup"
-                  aria-labelledby="oauth-provider-label"
-                  data-select="oauth-provider"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked="false"
-                    data-value="codex"
-                  >
-                    Codex</button
-                  ><button
-                    type="button"
-                    role="radio"
-                    aria-checked="false"
-                    data-value="claude"
-                  >
-                    Claude
-                  </button>
-                </div>
-                <select id="oauth-provider" hidden>
-                  <option value="codex">Codex</option>
-                  <option value="claude">Claude</option>
-                </select>
-              </div>
-              <div id="oauth-codex-opts" class="field" style="display:none">
-                <span class="field-label" id="oauth-codex-mode-label"
-                  >Sign in with</span
-                >
-                <div
-                  class="seg seg-full"
-                  role="radiogroup"
-                  aria-labelledby="oauth-codex-mode-label"
-                  data-select="oauth-codex-mode"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked="false"
-                    data-value="browser"
-                  >
-                    Browser</button
-                  ><button
-                    type="button"
-                    role="radio"
-                    aria-checked="false"
-                    data-value="headless"
-                  >
-                    Device code
-                  </button>
-                </div>
-                <select id="oauth-codex-mode" hidden>
-                  <option value="browser">Browser</option>
-                  <option value="headless">Device code</option>
-                </select>
-                <div class="field-hint">
-                  Use a device code over SSH or on a remote machine.
-                </div>
-              </div>
-              <div id="oauth-claude-opts" class="field" style="display:none">
-                <div class="field-hint">
-                  Signs in on claude.ai for one year. Kleis never refreshes
-                  Claude sign-ins, so reauthorize before the year is up.
-                </div>
-              </div>
-              <button
-                id="btn-oauth-start"
-                data-mutation="start-oauth"
-                data-mutation-target="0"
-                class="btn btn-primary btn-block"
-                type="button"
-              >
-                Continue
-              </button>
-              <div id="oauth-flow-active" style="display:none"></div>
-              <details class="collapsible">
-                <summary>Import tokens manually</summary>
-                <div class="collapsible-body">
-                  <div class="field">
-                    <label class="field-label" for="import-provider">
-                      Provider
-                    </label>
-                    <select id="import-provider" class="field-input">
-                      <option value="codex">Codex</option>
-                      <option value="claude">Claude</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="import-access-token">
-                      Access token
-                    </label>
-                    <input
-                      id="import-access-token"
-                      class="field-input"
-                      type="text"
-                      placeholder="access token"
-                      autocomplete="off"
-                      spellcheck="false"
-                    />
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="import-refresh-token">
-                      Refresh token (Codex only)
-                    </label>
-                    <input
-                      id="import-refresh-token"
-                      class="field-input"
-                      type="text"
-                      placeholder="refresh token"
-                      autocomplete="off"
-                      spellcheck="false"
-                    />
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="import-expires-at">
-                      Expires at (unix seconds or ms)
-                    </label>
-                    <input
-                      id="import-expires-at"
-                      class="field-input"
-                      type="number"
-                      placeholder="1767225600000"
-                    />
-                    <div class="field-hint">
-                      Required for Claude; a token from
-                      <code>claude setup-token</code> lasts a year from when it
-                      was made. Codex defaults to one hour from now.
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="import-account-id">
-                      Account ID (optional)
-                    </label>
-                    <input
-                      id="import-account-id"
-                      class="field-input"
-                      type="text"
-                      placeholder="provider-specific account id"
-                    />
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="import-label">
-                      Label (optional)
-                    </label>
-                    <input
-                      id="import-label"
-                      class="field-input"
-                      type="text"
-                      placeholder="my-main-account"
-                    />
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="import-metadata">
-                      Metadata (JSON, optional)
-                    </label>
-                    <textarea
-                      id="import-metadata"
-                      class="field-input"
-                      placeholder='{"chatgptAccountId":"org_123"}'
-                    ></textarea>
-                    <div class="field-hint">
-                      Optional provider metadata. Leave empty for defaults.
-                    </div>
-                  </div>
-                  <button
-                    id="btn-import-account"
-                    data-mutation="import-account"
-                    class="btn btn-primary"
-                    type="button"
-                  >
-                    Import account
-                  </button>
-                </div>
-              </details>
-            </div>
-            <aside class="connect-side">
-              <div class="sh"><h2>Connect links</h2></div>
-              <p class="muted">
-                Let someone add their own account, without admin access.
-              </p>
-              <form id="connect-link-form" class="connect-link-form">
-                <div class="field">
-                  <span class="field-label" id="connect-link-provider-label"
-                    >Provider</span
-                  >
-                  <div
-                    class="seg seg-full"
-                    role="radiogroup"
-                    aria-labelledby="connect-link-provider-label"
-                    data-select="connect-link-provider"
-                  >
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked="false"
-                      data-value="codex"
-                    >
-                      Codex</button
-                    ><button
-                      type="button"
-                      role="radio"
-                      aria-checked="false"
-                      data-value="claude"
-                    >
-                      Claude
-                    </button>
-                  </div>
-                  <select id="connect-link-provider" hidden>
-                    <option value="codex">Codex</option>
-                    <option value="claude">Claude</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="connect-link-label">
-                    Label, shown on the link's page
-                  </label>
-                  <div class="connect-link-create">
-                    <input
-                      id="connect-link-label"
-                      class="field-input"
-                      type="text"
-                      maxlength="160"
-                      placeholder="sam"
-                      autocomplete="off"
-                      spellcheck="false"
-                      required
-                    />
-                    <button
-                      class="btn btn-primary"
-                      type="submit"
-                      data-mutation="create-connect-link"
-                    >
-                      Create link
-                    </button>
-                  </div>
-                </div>
-              </form>
-              <div id="connect-links-list" class="list"></div>
-              <div class="sh"><h2>Reauthorize</h2></div>
-              <div id="reauthorize-list" class="list"></div>
-            </aside>
-          </div>
-        </section>
       </main>
     </div>
 
@@ -715,7 +543,7 @@
       <section>
         <p class="cap">Anywhere</p>
         <dl>
-          <dt><kbd>1–4</kbd></dt>
+          <dt><kbd>1–3</kbd></dt>
           <dd>Switch tab</dd>
           <dt><kbd>&#91;</kbd><kbd>&#93;</kbd></dt>
           <dd>Shorter or longer window</dd>

@@ -1,4 +1,4 @@
-const DEFAULT_KEY_USAGE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const USAGE_DETAIL_TTL_MS = 30_000;
 const DAILY_TOKEN_DAYS = 30;
 const ADMIN_TOKEN_STORAGE_KEY = "kleis_admin_token";
@@ -25,20 +25,19 @@ const sessionState = () => ({
   accountsById: new Map(),
   providerStatuses: [],
   accountUsageById: new Map(),
-  accountUsageWindowMs: DEFAULT_KEY_USAGE_WINDOW_MS,
   keys: [],
   keysById: new Map(),
   keyUsageById: new Map(),
-  keyUsageWindowMs: DEFAULT_KEY_USAGE_WINDOW_MS,
   keysLoaded: false,
   keyFilter: "",
+  // Limits Keys to the ones that route to this account.
+  keyAccountId: null,
   accountFilter: "",
   expandedAccountId: null,
   // Accounts waiting for the limits read after a reset: the server time the
   // reset was answered, and whether the wait timed out.
   limitsUpdating: new Map(),
   pendingExpandedAccountId: null,
-  showAllReauthorize: false,
   expandedKeyId: null,
   pendingExpandedKeyId: null,
   cursorAccountId: null,
@@ -48,15 +47,16 @@ const sessionState = () => ({
   creatingKey: false,
   setupOpen: false,
   setupKeyId: null,
-  activeOAuth: null,
-  reauthorizeAccountId: null,
+  // The sign-in in the Add account panel, or null while the panel is closed.
+  // Every attempt is its own object, so a late answer to an abandoned one can
+  // be told apart and dropped.
+  signIn: null,
   // Reauthorize link URLs created this session, by account. The server only
   // returns a link's token when it is created.
   sharedReauthLinks: new Map(),
   connectLinks: [],
   // Like sharedReauthLinks, by connect link.
   sharedConnectLinks: new Map(),
-  dashboardWindowMs: DEFAULT_KEY_USAGE_WINDOW_MS,
   dashboardData: null,
   dashboardError: null,
   dashboardLoading: false,
@@ -68,22 +68,22 @@ const state = {
   ...sessionState(),
   token: readPersistedToken(),
   sessionActive: false,
+  // The selected time range, the range of the usage each tab shows, and the
+  // usage load each tab is waiting for.
+  windowMs: DEFAULT_WINDOW_MS,
+  loadedWindows: {},
+  usageLoads: {},
   sessionRequestSeq: 0,
   pendingMutations: new Map(),
   dashboardAbort: null,
-  accountUsageRequestSeq: 0,
-  keyUsageRequestSeq: 0,
   showRevokedKeys: localStorage.getItem(REVOKED_KEYS_STORAGE_KEY) === "true",
   showFreeTier: localStorage.getItem(FREE_TIER_STORAGE_KEY) === "true",
   enteringDetail: null,
   motionAnchor: null,
   usageDetails: new Map(),
-  visibleUsageDetails: new Map(),
   revealedKeyIds: new Set(),
-  oauthRequestSeq: 0,
   accountsRequestSeq: 0,
   keysRequestSeq: 0,
-  dashboardRequestSeq: 0,
 };
 
 const APP_ORIGIN = window.location.origin;
@@ -99,19 +99,6 @@ function setShowRevokedKeys(show) {
   state.showRevokedKeys = show;
   localStorage.setItem(REVOKED_KEYS_STORAGE_KEY, String(show));
 }
-
-function syncWindowButtons(selector, windowMs) {
-  for (const btn of $$(`${selector} .dash-window-btn`)) {
-    btn.classList.toggle("active", Number(btn.dataset.window) === windowMs);
-  }
-}
-
-const syncDashboardWindowButtons = () =>
-  syncWindowButtons("#dash-window-selector", state.dashboardWindowMs);
-const syncAccountWindowButtons = () =>
-  syncWindowButtons("#accounts-window-selector", state.accountUsageWindowMs);
-const syncKeyWindowButtons = () =>
-  syncWindowButtons("#keys-window-selector", state.keyUsageWindowMs);
 
 const prefetchTimers = new Map();
 
@@ -259,6 +246,34 @@ function sessionRequest() {
   return request;
 }
 
+// Every request for a tab's usage starts here, alone or with the tab's list.
+// Its result only counts while it is the tab's last one and its range is
+// still selected.
+function startUsageLoad(tab) {
+  const load = { windowMs: state.windowMs };
+  state.usageLoads[tab] = load;
+  const isLatest = () => state.usageLoads[tab] === load;
+  return {
+    windowMs: load.windowMs,
+    isLatest,
+    isCurrent: () => isLatest() && load.windowMs === state.windowMs,
+    markLoaded() {
+      state.loadedWindows[tab] = load.windowMs;
+    },
+    finish() {
+      if (isLatest()) state.usageLoads[tab] = null;
+    },
+  };
+}
+
+// The range of the usage a tab shows, which trails the selected one while a
+// load is running or after it failed.
+const shownWindow = (tab) => state.loadedWindows[tab] ?? state.windowMs;
+
+// The breakdown of an account's or a key's usage over the range its row shows.
+const usageDetail = (kind, id) =>
+  state.usageDetails.get(`${kind}:${id}:${shownWindow(`${kind}s`)}`);
+
 function runMutation(operation, target, run) {
   const key = mutationKey(operation, target);
   const existing = state.pendingMutations.get(key);
@@ -377,58 +392,6 @@ async function copyToClipboard(text, btn, confirmation = "Copied") {
   }
 }
 
-function syncConnectControls() {
-  for (const group of $$(".seg[data-select]")) {
-    const select = $(`#${group.dataset.select}`);
-    for (const option of group.querySelectorAll("button")) {
-      const selected = option.dataset.value === select.value;
-      option.classList.toggle("on", selected);
-      option.setAttribute("aria-checked", String(selected));
-      option.disabled = select.disabled;
-    }
-  }
-}
-
-function clearReauthorization() {
-  if (state.activeOAuth) return;
-  state.reauthorizeAccountId = null;
-  $("#oauth-reauthorize-target").style.display = "none";
-  $("#oauth-reauthorize-label").textContent = "";
-  $("#oauth-provider").disabled = false;
-  $("#oauth-codex-mode").disabled = false;
-  $("#btn-oauth-clear-target").disabled = false;
-  syncConnectControls();
-}
-
-function updateOAuthProviderUI() {
-  if (state.activeOAuth) return;
-  const p = $("#oauth-provider").value;
-  clearReauthorization();
-  $("#oauth-codex-opts").style.display = p === "codex" ? "block" : "none";
-  $("#oauth-claude-opts").style.display = p === "claude" ? "block" : "none";
-}
-
-// Starting over keeps the account being reauthorized, so the next sign-in
-// still renews it.
-function restartOAuthFlow() {
-  state.oauthRequestSeq++;
-  $("#btn-oauth-start").dataset.mutationTarget = String(state.oauthRequestSeq);
-  state.activeOAuth = null;
-  $("#oauth-flow-active").style.display = "none";
-  $("#oauth-flow-active").innerHTML = "";
-  setButtonBusy($("#btn-oauth-start"), false);
-  $("#btn-oauth-start").style.display = "";
-  $("#oauth-provider").disabled = Boolean(state.reauthorizeAccountId);
-  $("#oauth-codex-mode").disabled = false;
-  $("#btn-oauth-clear-target").disabled = false;
-  syncConnectControls();
-}
-
-function cancelOAuthFlow() {
-  restartOAuthFlow();
-  clearReauthorization();
-}
-
 function clearImportFields() {
   for (const field of $$('input[id^="import-"], textarea[id^="import-"]')) {
     field.value = "";
@@ -438,19 +401,17 @@ function clearImportFields() {
 function invalidateSessionRequests() {
   state.sessionRequestSeq++;
   state.dashboardAbort?.abort();
-  state.dashboardRequestSeq++;
   state.accountsRequestSeq++;
   state.keysRequestSeq++;
-  state.accountUsageRequestSeq++;
-  state.keyUsageRequestSeq++;
+  state.loadedWindows = {};
+  state.usageLoads = {};
   state.pendingMutations.clear();
   syncMutationControls();
   state.usageDetails.clear();
-  state.visibleUsageDetails.clear();
   for (const timer of prefetchTimers.values()) clearTimeout(timer);
   prefetchTimers.clear();
   setButtonBusy($("#login-btn"), false);
-  cancelOAuthFlow();
+  state.signIn = null;
   resolveConfirm(false);
 }
 
@@ -465,7 +426,7 @@ function logout() {
   clearImportFields();
   for (const el of $$(`
     #dash-content, #attention, #accounts-list, #accounts-count,
-    #keys-list, #keys-count, #reauthorize-list, #connect-links-list,
+    #keys-list, #keys-count, #connect-links-list,
     #confirm-message, #confirm-extras, #toast-container
   `)) {
     el.replaceChildren();
@@ -474,8 +435,6 @@ function logout() {
   $("#accounts-filter").value = "";
   $("#keys-filter").value = "";
   $("#connect-link-label").value = "";
-  syncDashboardWindowButtons();
-  syncAccountWindowButtons();
   $("#login-gate").classList.remove("hidden");
   $("#app").classList.remove("visible");
   $("#login-token").value = "";
@@ -576,6 +535,7 @@ function parseOptionalJsonObject(raw, fieldLabel) {
 }
 
 export {
+  DEFAULT_WINDOW_MS,
   USAGE_DETAIL_TTL_MS,
   DAILY_TOKEN_DAYS,
   FREE_TIER_CURSOR_ID,
@@ -588,9 +548,6 @@ export {
   setShowFreeTier,
   $,
   $$,
-  syncDashboardWindowButtons,
-  syncAccountWindowButtons,
-  syncKeyWindowButtons,
   prefetchTimers,
   api,
   toast,
@@ -600,16 +557,14 @@ export {
   syncMutationControls,
   sessionRequest,
   runMutation,
+  startUsageLoad,
+  shownWindow,
+  usageDetail,
   mutation,
   setConfirmAnchor,
   resolveConfirm,
   copyToClipboard,
-  syncConnectControls,
   clearImportFields,
-  clearReauthorization,
-  updateOAuthProviderUI,
-  restartOAuthFlow,
-  cancelOAuthFlow,
   invalidateSessionRequests,
   logout,
   escapeHtml,
